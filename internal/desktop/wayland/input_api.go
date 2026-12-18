@@ -1,0 +1,322 @@
+//go:build linux
+
+package wayland
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/nathabonfim59/fazai/internal/desktop"
+	"github.com/nathabonfim59/fazai/internal/wl/wire"
+)
+
+var _ desktop.Input = (*Input)(nil)
+
+// NewInput returns an Input that connects lazily on first use.
+func NewInput() *Input { return &Input{start: time.Now()} }
+
+func isFinite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// interpolatePath returns a short eased path so the pointer visibly glides (and so apps that need
+// motion events before a click, like menus with hover state, see some).
+func interpolatePath(from, to desktop.Point) ([]desktop.Point, time.Duration) {
+	dist := math.Hypot(to.X-from.X, to.Y-from.Y)
+	if !isFinite(dist) || dist < 1 {
+		return []desktop.Point{to}, 0
+	}
+	totalMS := 35 + 26*math.Log1p(dist)
+	steps := int(math.Round(totalMS / 12))
+	steps = max(5, min(20, steps))
+	pts := make([]desktop.Point, 0, steps)
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		e := 1 - math.Pow(1-t, 3) // ease-out cubic
+		pts = append(pts, desktop.Point{X: from.X + (to.X-from.X)*e, Y: from.Y + (to.Y-from.Y)*e})
+	}
+	pts[len(pts)-1] = to
+	return pts, time.Duration(totalMS/float64(steps)) * time.Millisecond
+}
+
+// run opens the session, runs fn under a deadline, and confirms with a roundtrip so protocol
+// errors surface as errors.
+func (e *Input) run(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.session(ctx); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = e.conn.SetDeadline(deadline)
+	if e.OnActive != nil {
+		e.OnActive(true)
+		defer e.OnActive(false)
+	}
+	err := fn()
+	if rtErr := e.conn.Roundtrip(e.handleEvent); rtErr != nil {
+		e.reset()
+		if err == nil {
+			err = rtErr
+		}
+	}
+	return err
+}
+
+func linuxButton(b desktop.Button) uint32 {
+	switch b {
+	case desktop.ButtonRight:
+		return btnRight
+	case desktop.ButtonMiddle:
+		return btnMiddle
+	}
+	return btnLeft
+}
+
+// Move glides the pointer to p.
+func (e *Input) Move(ctx context.Context, p desktop.Point) error {
+	return e.run(ctx, func() error {
+		_, err := e.moveTo(ctx, p)
+		return err
+	})
+}
+
+// Click moves to p and clicks count times.
+func (e *Input) Click(ctx context.Context, p desktop.Point, b desktop.Button, count int) error {
+	if count < 1 || count > 3 {
+		return fmt.Errorf("wayland: click count %d out of range", count)
+	}
+	return e.run(ctx, func() error {
+		ptr, err := e.moveTo(ctx, p)
+		if err != nil {
+			return err
+		}
+		code := linuxButton(b)
+		for i := 0; i < count; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := e.button(ptr, code, true); err != nil {
+				return err
+			}
+			if err := e.button(ptr, code, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Drag presses at from, glides to to, and releases.
+func (e *Input) Drag(ctx context.Context, from, to desktop.Point) error {
+	return e.run(ctx, func() error {
+		if _, _, _, _, _, err := e.pointerFor(to); err != nil {
+			return err
+		}
+		ptr, err := e.moveTo(ctx, from)
+		if err != nil {
+			return err
+		}
+		if err := e.button(ptr, btnLeft, true); err != nil {
+			return err
+		}
+		// Small pause so toolkits register a press before motion (drag thresholds).
+		_ = sleepContext(ctx, 40*time.Millisecond)
+		end, err := e.moveTo(ctx, to)
+		if err != nil {
+			_ = e.button(ptr, btnLeft, false)
+			return err
+		}
+		return e.button(end, btnLeft, false)
+	})
+}
+
+// Scroll moves to p and scrolls: positive dy down, positive dx right (Wayland's own convention).
+func (e *Input) Scroll(ctx context.Context, p desktop.Point, dx, dy int) error {
+	return e.run(ctx, func() error {
+		ptr, err := e.moveTo(ctx, p)
+		if err != nil {
+			return err
+		}
+		sent := false
+		for _, s := range []struct {
+			axis uint32
+			n    int
+		}{{axisVertical, dy}, {axisHorizontal, dx}} {
+			if s.n == 0 {
+				continue
+			}
+			sent = true
+			if err := e.conn.Send(ptr, vpAxisSource, (&wire.Args{}).U32(axisSourceWheel)); err != nil {
+				return err
+			}
+			if err := e.conn.Send(ptr, vpAxisDiscrete, (&wire.Args{}).U32(e.now()).U32(s.axis).Fixed(float64(s.n)*scrollStepValue).I32(int32(s.n))); err != nil {
+				return err
+			}
+		}
+		if sent {
+			return e.conn.Send(ptr, vpFrame, nil)
+		}
+		return nil
+	})
+}
+
+// Keys presses a chord and releases it in reverse order.
+func (e *Input) Keys(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return errors.New("wayland: no keys")
+	}
+	type kk struct{ kc, mod uint32 }
+	codes := make([]kk, 0, len(keys))
+	for _, k := range keys {
+		kc, mod, ok := baseKeycode(k)
+		if !ok {
+			return fmt.Errorf("wayland: unknown key %q", k)
+		}
+		codes = append(codes, kk{kc, mod})
+	}
+	return e.run(ctx, func() error {
+		if err := e.uploadKeymap(e.baseKeymap()); err != nil {
+			return err
+		}
+		pressed := 0
+		var err error
+		for _, k := range codes {
+			if err = e.baseKey(k.kc, k.mod, true); err != nil {
+				break
+			}
+			pressed++
+		}
+		for i := pressed - 1; i >= 0; i-- {
+			if rerr := e.baseKey(codes[i].kc, codes[i].mod, false); rerr != nil && err == nil {
+				err = rerr
+			}
+		}
+		return err
+	})
+}
+
+// Type types text exactly, independent of the user's keyboard layout.
+func (e *Input) Type(ctx context.Context, text string) error {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	maps, err := buildKeymaps(text)
+	if err != nil {
+		return err
+	}
+	return e.run(ctx, func() error {
+		if e.mods != 0 {
+			for _, k := range []string{"shift", "rshift", "ctrl", "rctrl", "alt", "ralt", "super", "rsuper"} {
+				if kc, mod, ok := baseKeycode(k); ok {
+					_ = e.baseKey(kc, mod, false)
+				}
+			}
+		}
+		_, err := e.typeText(ctx, text, maps)
+		return err
+	})
+}
+
+// ReleaseAll releases every modifier and mouse button fazai could hold.
+func (e *Input) ReleaseAll(ctx context.Context) error {
+	return e.run(ctx, func() error {
+		if err := e.uploadKeymap(e.baseKeymap()); err != nil {
+			return err
+		}
+		for _, k := range []string{"shift", "rshift", "ctrl", "rctrl", "alt", "ralt", "super", "rsuper"} {
+			if kc, mod, ok := baseKeycode(k); ok {
+				if err := e.baseKey(kc, mod, false); err != nil {
+					return err
+				}
+			}
+		}
+		for _, o := range e.outputs {
+			if o.pointer != 0 {
+				for _, b := range []uint32{btnLeft, btnRight, btnMiddle} {
+					if err := e.button(o.pointer, b, false); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// typeText types text in order. Base-layout characters have the same keycode in every keymap;
+// other characters switch to the keymap that carries them, after a roundtrip so the focused
+// client has applied the keys typed with the previous one.
+func (e *Input) typeText(ctx context.Context, text string, maps []xkbKeymap) (int, error) {
+	cur := -1
+	for i, km := range maps {
+		if km.text == e.keymapText {
+			cur = i
+		}
+	}
+	if cur < 0 {
+		if err := e.uploadKeymap(maps[0].text); err != nil {
+			return 0, err
+		}
+		cur = 0
+	}
+	typed := 0
+	for _, r := range text {
+		if err := ctx.Err(); err != nil {
+			return typed, err
+		}
+		kc, ok := baseRuneKeycode(r)
+		if !ok {
+			if kc, ok = maps[cur].chars[r]; !ok {
+				for i, km := range maps {
+					if c, has := km.chars[r]; has {
+						if err := e.conn.Roundtrip(e.handleEvent); err != nil {
+							return typed, err
+						}
+						if err := e.uploadKeymap(km.text); err != nil {
+							return typed, err
+						}
+						cur, kc, ok = i, c, true
+						break
+					}
+				}
+			}
+		}
+		if !ok {
+			return typed, fmt.Errorf("wayland: no keycode for %U", r)
+		}
+		if err := e.key(kc, true); err != nil {
+			return typed, err
+		}
+		if err := e.key(kc, false); err != nil {
+			return typed + 1, err
+		}
+		typed++
+		if err := sleepContext(ctx, textKeyDelay); err != nil {
+			return typed, err
+		}
+	}
+	return typed, nil
+}
+
+func (e *Input) baseKeymap() string {
+	maps, _ := buildKeymaps("")
+	return maps[0].text
+}
