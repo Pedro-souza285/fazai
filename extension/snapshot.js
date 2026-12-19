@@ -11,6 +11,7 @@
   const MAX_LABEL_CHARS = 100;
   const MAX_CONTEXT_CHARS = 160;
   const MAX_TEXT_NODES = 64;
+  const MAX_VISIBLE_TEXT_NODES = 3000;
   const MAX_NAME_REFERENCES = 8;
   const MAX_LABEL_ELEMENTS = 4;
   const MAX_LABELLEDBY_CHARS = 256;
@@ -238,33 +239,67 @@
 
   function indent(depth) { return "  ".repeat(Math.min(Math.max(depth, 0), 12)); }
 
-  function visibleText(root, maxChars) {
+  function visibleText(root, maxChars, maxNodes = MAX_TEXT_NODES) {
+    const charLimit = Math.max(1, Math.min(Math.floor(Number(maxChars) || MAX_LABEL_CHARS), MAX_OUTPUT_CHARS));
+    const nodeLimit = Math.max(1, Math.min(Math.floor(Number(maxNodes) || MAX_TEXT_NODES), MAX_VISIBLE_TEXT_NODES));
     if (root.nodeType === ELEMENT_NODE && skipTextElement(root)) return "";
-    const parts = [];
-    let nodes = 0;
-    let chars = 0;
     const frames = [];
     pushTextFrame(frames, root);
+    const parts = [];
+    const reasons = [];
+    let used = 0;
+    let nodes = 0;
+    let textTruncated = false;
 
-    while (frames.length > 0 && nodes < MAX_TEXT_NODES && chars < maxChars) {
+    while (frames.length > 0) {
       const frame = frames[frames.length - 1];
       if (frame.index >= frame.nodes.length) {
         frames.pop();
         continue;
       }
+      if (nodes >= nodeLimit) {
+        reasons.push("node limit reached");
+        break;
+      }
       const node = frame.nodes[frame.index++];
       nodes += 1;
       if (node.nodeType === TEXT_NODE) {
-        const text = clipText(node.nodeValue, maxChars);
-        if (text) {
-          parts.push(text);
-          chars += text.length + 1;
+        const raw = String(node.nodeValue || "");
+        const boundedRaw = raw.slice(0, charLimit * 4 + 1);
+        if (boundedRaw.length < raw.length) textTruncated = true;
+        const normalized = boundedRaw.replace(/\s+/gu, " ").trim();
+        if (!normalized) continue;
+        const chars = Array.from(normalized);
+        if (chars.length > charLimit) textTruncated = true;
+        const text = chars.length > charLimit ? chars.slice(0, charLimit).join("") : normalized;
+        const addition = Array.from(`${parts.length > 0 ? " " : ""}${text}`);
+        const remaining = charLimit - used;
+        if (addition.length > remaining) {
+          textTruncated = true;
+          if (remaining > 0) {
+            parts.push(addition.slice(0, remaining).join(""));
+            used += remaining;
+          }
+          break;
         }
+        parts.push(addition.join(""));
+        used += addition.length;
       } else if (node.nodeType === ELEMENT_NODE && !skipTextElement(node)) {
         pushTextFrame(frames, node);
       }
     }
-    return clipText(parts.join(" "), maxChars);
+
+    if (textTruncated) reasons.unshift("text limit reached");
+    const result = parts.join("");
+    if (reasons.length === 0) return result;
+    const markerChars = Array.from(` … truncated: ${reasons.join("; ")}`);
+    const resultChars = Array.from(result);
+    if (markerChars.length >= charLimit) return markerChars.slice(0, charLimit).join("");
+    if (resultChars.length + markerChars.length <= charLimit) {
+      return result + markerChars.join("");
+    }
+    const keep = Math.max(0, charLimit - markerChars.length);
+    return resultChars.slice(0, keep).join("") + markerChars.join("");
   }
 
   function pushTextFrame(frames, node) {
@@ -468,5 +503,5 @@
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   }
 
-  globalThis.fazaiSnapshot = Object.freeze({ createSnapshotState, isVisible });
+  globalThis.fazaiSnapshot = Object.freeze({ createSnapshotState, isVisible, visibleText });
 })();
