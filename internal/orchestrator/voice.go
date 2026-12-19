@@ -56,7 +56,7 @@ func (c *Controller) startDictation(tr *turn, dctx context.Context, lang string)
 			c.bounded(func(ctx context.Context) {
 				if err := d.Cancel(ctx); err != nil {
 					c.mu.Lock()
-					c.noticeLocked("Couldn't discard the recording in Hex")
+					c.problemLocked("Couldn't discard the recording in Hex")
 					c.mu.Unlock()
 				}
 			})

@@ -1,0 +1,18 @@
+# systemd --user unit for the fazai daemon.
+# Install: /usr/lib/systemd/user/fazai.service (the package does this).
+# Start in your session with:
+#   systemctl --user enable --now fazai
+# The unit is not enabled automatically; it also only makes sense inside a
+# graphical Wayland session (it binds to graphical-session.target).
+[Unit]
+Description=fazai voice computer-use assistant (daemon)
+Documentation=https://github.com/nathabonfim59/fazai
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/fazai daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

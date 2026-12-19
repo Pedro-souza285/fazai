@@ -303,7 +303,7 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 		// The stop result below (or the dropped result of an ended turn) hides the error, but
 		// the command may still be running: tell the user, without the diagnostics. A failure
 		// that isn't a stop already shows in its step.
-		c.noticeLocked(strayCmdNotice)
+		c.problemLocked(strayCmdNotice) // after Close began: in Close's error
 	}
 	if !c.currentLocked(tr) {
 		return interrupted(cl)

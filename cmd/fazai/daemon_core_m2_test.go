@@ -1059,6 +1059,7 @@ func TestCoreCloseReportsA11yCloseFailure(t *testing.T) {
 
 func TestNewCoreOwnsALazyAtspiBackend(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	c, err := newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
 	if err != nil {
 		t.Fatal(err)

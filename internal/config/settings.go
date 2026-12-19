@@ -1,10 +1,11 @@
 // Package config stores fazai's settings under the XDG config directory
-// ($XDG_CONFIG_HOME/fazai/settings.json, default ~/.config; M3 adds history under
-// XDG_STATE_HOME). Files are 0600 inside a 0700 directory, and writes go through a temp
-// file + rename: a symlinked settings.json is replaced, never written through, and a crash
-// never leaves a half-written file. Symlinks are never followed: a symlinked settings.json
+// ($XDG_CONFIG_HOME/fazai/settings.json, default ~/.config) and conversation history
+// under the XDG state directory ($XDG_STATE_HOME/fazai/history/, default
+// ~/.local/state). Files are 0600 inside a 0700 directory, and writes go through a temp
+// file + rename: a symlinked file is replaced, never written through, and a crash
+// never leaves a half-written file. Symlinks are never followed: a symlinked file
 // is rejected on load (alongside FIFOs and other non-regular files, without blocking) and
-// replaced on save, and a symlinked config dir makes the save fail rather than write
+// replaced on save, and a symlinked final dir makes the save fail rather than write
 // outside the configured location.
 package config
 
@@ -31,11 +32,14 @@ const maxSettingsSize = 1 << 20
 // Dirs overrides the directories a Store uses. An empty field resolves to its XDG default.
 type Dirs struct {
 	Config string // settings; default $XDG_CONFIG_HOME/fazai or ~/.config/fazai
+	State  string // history; default $XDG_STATE_HOME/fazai or ~/.local/state/fazai
 }
 
-// Store keeps fazai's on-disk state.
+// Store keeps fazai's on-disk state. Store is not safe for concurrent use; the
+// orchestrator serializes calls through its persistence worker.
 type Store struct {
 	configDir string
+	stateDir  string
 }
 
 // New resolves dirs to the directories the Store will use. An injected dir must be
@@ -45,7 +49,11 @@ func New(dirs Dirs) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{configDir: cfg}, nil
+	st, err := xdgDir(dirs.State, "XDG_STATE_HOME", ".local/state")
+	if err != nil {
+		return nil, err
+	}
+	return &Store{configDir: cfg, stateDir: st}, nil
 }
 
 func xdgDir(injected, env, fallback string) (string, error) {
@@ -77,7 +85,7 @@ func (s *Store) SettingsPath() string {
 // file and the problem.
 func (s *Store) LoadSettings() (core.Settings, error) {
 	path := s.SettingsPath()
-	data, err := readSettingsFile(path)
+	data, err := readPrivateFile(path, maxSettingsSize)
 	if errors.Is(err, fs.ErrNotExist) {
 		return core.DefaultSettings(), nil
 	}
@@ -94,11 +102,11 @@ func (s *Store) LoadSettings() (core.Settings, error) {
 	return set, nil
 }
 
-// readSettingsFile reads path without following symlinks and without ever blocking:
-// O_NOFOLLOW rejects a symlinked settings.json outright, O_NONBLOCK keeps a FIFO open from
+// readPrivateFile reads path without following symlinks and without ever blocking:
+// O_NOFOLLOW rejects a symlinked file outright, O_NONBLOCK keeps a FIFO open from
 // waiting on a writer, and the regular-file check plus the bounded reader keep races and
 // growth from escaping the size cap.
-func readSettingsFile(path string) ([]byte, error) {
+func readPrivateFile(path string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {
 		return nil, fmt.Errorf("config: %s is a symlink", path)
@@ -114,12 +122,12 @@ func readSettingsFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("config: %s is not a regular file", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSettingsSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
-	if len(data) > maxSettingsSize {
-		return nil, fmt.Errorf("config: %s is too large (limit %d bytes)", path, maxSettingsSize)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("config: %s is too large (limit %d bytes)", path, limit)
 	}
 	return data, nil
 }
@@ -162,31 +170,40 @@ func (s *Store) SaveSettings(set core.Settings) error {
 	if len(data) > maxSettingsSize {
 		return fmt.Errorf("config: encoded settings are %d bytes, over the %d-byte limit", len(data), maxSettingsSize)
 	}
-	if err := os.MkdirAll(s.configDir, 0o700); err != nil {
-		return fmt.Errorf("config: create settings dir: %w", err)
+	return writePrivateFile(s.configDir, s.SettingsPath(), ".settings-*.tmp", "settings", data)
+}
+
+// writePrivateFile writes data to path atomically and privately: a 0600 temp file in dir
+// is synced, renamed over path (replacing any symlink rather than writing through it), and
+// the directory is synced. dir itself must be a real directory — a symlink or other
+// non-directory is rejected so writes cannot land outside the configured location.
+// kind ("settings", "history") names the file class in errors.
+func writePrivateFile(dir, path, tmpPattern, kind string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("config: create %s dir: %w", kind, err)
 	}
-	info, err := os.Lstat(s.configDir)
+	info, err := os.Lstat(dir)
 	if err != nil {
-		return fmt.Errorf("config: stat settings dir: %w", err)
+		return fmt.Errorf("config: stat %s dir: %w", kind, err)
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("config: settings dir %s is a symlink; replace it with a real directory", s.configDir)
+		return fmt.Errorf("config: %s dir %s is a symlink; replace it with a real directory", kind, dir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("config: %s is not a directory", s.configDir)
+		return fmt.Errorf("config: %s is not a directory", dir)
 	}
-	if err := os.Chmod(s.configDir, 0o700); err != nil {
-		return fmt.Errorf("config: secure settings dir: %w", err)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("config: secure %s dir: %w", kind, err)
 	}
-	tmp, err := os.CreateTemp(s.configDir, ".settings-*.tmp")
+	tmp, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
-		return fmt.Errorf("config: create temp settings file: %w", err)
+		return fmt.Errorf("config: create temp %s file: %w", kind, err)
 	}
 	tmpName := tmp.Name()
 	cleanup := func(err error) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: write settings: %w", err)
+		return fmt.Errorf("config: write %s: %w", kind, err)
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		return cleanup(err)
@@ -199,14 +216,14 @@ func (s *Store) SaveSettings(set core.Settings) error {
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: write settings: %w", err)
+		return fmt.Errorf("config: write %s: %w", kind, err)
 	}
-	if err := os.Rename(tmpName, s.SettingsPath()); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: replace %s: %w", s.SettingsPath(), err)
+		return fmt.Errorf("config: replace %s: %w", path, err)
 	}
-	if err := syncDir(s.configDir); err != nil {
-		return fmt.Errorf("config: finish settings write: %w", err)
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("config: finish %s write: %w", kind, err)
 	}
 	return nil
 }

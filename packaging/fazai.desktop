@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=fazai
+GenericName=Voice computer-use assistant
+Comment=Speak to Claude through Hex dictation; it sees your Wayland screen and acts
+Exec=fazai
+Icon=audio-input-microphone
+Terminal=false
+StartupNotify=false
+Categories=Utility;Accessibility;
+Keywords=voice;assistant;claude;wayland;
