@@ -2,12 +2,14 @@ package tray
 
 import (
 	"bytes"
+	"image/color"
 	"math"
 	"sync"
 	"testing"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
+	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
 
 var testStates = []core.State{
@@ -50,32 +52,16 @@ func bytesAt(pm Pixmap, x, y int) (a, r, g, b uint8) {
 	return pm.Data[off], pm.Data[off+1], pm.Data[off+2], pm.Data[off+3]
 }
 
-func rgbAt(pm Pixmap, x, y int) style.RGB {
-	_, r, g, b := bytesAt(pm, x, y)
-	return style.RGB{R: r, G: g, B: b}
+func nrgba(c style.RGB) color.NRGBA {
+	return color.NRGBA{R: c.R, G: c.G, B: c.B, A: 0xff}
+}
+
+func ratio(a, b style.RGB) float64 {
+	return uitest.ContrastRatio(nrgba(a), nrgba(b))
 }
 
 func pixelNear(pm Pixmap, nx, ny float64) (int, int) {
 	return int(nx * float64(pm.Width)), int(ny * float64(pm.Height))
-}
-
-func relativeLuminance(c style.RGB) float64 {
-	lin := func(v uint8) float64 {
-		s := float64(v) / 255
-		if s <= 0.04045 {
-			return s / 12.92
-		}
-		return math.Pow((s+0.055)/1.055, 2.4)
-	}
-	return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
-}
-
-func contrastRatio(a, b style.RGB) float64 {
-	la, lb := relativeLuminance(a), relativeLuminance(b)
-	if la < lb {
-		la, lb = lb, la
-	}
-	return (la + 0.05) / (lb + 0.05)
 }
 
 // TestComponentTokensMeetContrast checks every shape token used by the tray icon against
@@ -84,8 +70,11 @@ func contrastRatio(a, b style.RGB) float64 {
 func TestComponentTokensMeetContrast(t *testing.T) {
 	plate := style.HUDPlate
 	check := func(name string, c style.RGB) {
-		if got := contrastRatio(c, plate); got < 3 {
-			t.Errorf("%s %s vs plate %s contrast %.2f, want at least 3", name, c.Hex(), plate.Hex(), got)
+		got := ratio(c, plate)
+		t.Logf("%s %s vs plate %s = %.2f:1", name, c.Hex(), plate.Hex(), got)
+		if got < uitest.MinComponentContrast {
+			t.Errorf("%s %s vs plate %s contrast %.2f, want at least %.1f",
+				name, c.Hex(), plate.Hex(), got, uitest.MinComponentContrast)
 		}
 	}
 	for _, state := range testStates[1:] {
@@ -191,7 +180,7 @@ func bestBlend(pm Pixmap, target style.RGB, region func(nx, ny float64) bool) (c
 			if tc > coverage {
 				coverage = tc
 				pixel = px
-				contrast = contrastRatio(px, plate)
+				contrast = ratio(px, plate)
 				exact = px == target
 				ok = true
 			}
@@ -238,6 +227,7 @@ func TestRenderedComponentPixels(t *testing.T) {
 	const minCoverage = 0.70
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Logf("%s token %s vs plate %s = %.2f:1", tc.name, tc.target.Hex(), style.HUDPlate.Hex(), ratio(tc.target, style.HUDPlate))
 			for _, size := range iconSizes {
 				pixmaps := Snapshot{State: tc.state, Yolo: tc.yolo}.Pixmaps()
 				pm := pixmapOf(t, pixmaps, size)
@@ -246,13 +236,15 @@ func TestRenderedComponentPixels(t *testing.T) {
 					t.Errorf("%dpx: no representative pixel for %s vs plate", size, tc.name)
 					continue
 				}
+				t.Logf("%dpx: representative pixel %s coverage %.2f vs plate %s = %.2f:1",
+					size, px.Hex(), cov, style.HUDPlate.Hex(), contrast)
 				if cov < minCoverage {
 					t.Errorf("%dpx: max coverage %.2f for %s (%s), want at least %.2f",
 						size, cov, tc.name, px.Hex(), minCoverage)
 				}
-				if contrast < 3 {
-					t.Errorf("%dpx: representative pixel %s (coverage %.2f) vs plate contrast %.2f, want at least 3",
-						size, px.Hex(), cov, contrast)
+				if contrast < uitest.MinComponentContrast {
+					t.Errorf("%dpx: representative pixel %s (coverage %.2f) vs plate contrast %.2f, want at least %.1f",
+						size, px.Hex(), cov, contrast, uitest.MinComponentContrast)
 				}
 				if cov >= 0.999 && !exact {
 					t.Errorf("%dpx: fully covered pixel %s for %s, want exact %s",
@@ -342,7 +334,7 @@ func TestYoloMarkerAtAllSizes(t *testing.T) {
 			}
 
 			cov, px, contrast, _, ok := bestBlend(on, style.HUDMuted, yoloRegion)
-			if !ok || cov < 0.5 || contrast < 3 {
+			if !ok || cov < 0.5 || contrast < uitest.MinComponentContrast {
 				t.Errorf("%s %dpx: Yolo marker coverage %.2f pixel %s contrast %.2f ok %v; want strong marker pixel",
 					state, size, cov, px.Hex(), contrast, ok)
 			}
@@ -463,7 +455,8 @@ func TestUnknownStateHasNoCacheGrowth(t *testing.T) {
 }
 
 // TestPixmapsConcurrent checks that concurrent worker calls converge on one cached byte
-// slice per key without panics or differing pixels.
+// slice per key without panics or differing pixels. Two workers request the same key at
+// the same time, so a concurrent cache miss for one key is exercised alongside others.
 func TestPixmapsConcurrent(t *testing.T) {
 	resetIconCache()
 	t.Cleanup(resetIconCache)
@@ -471,32 +464,44 @@ func TestPixmapsConcurrent(t *testing.T) {
 	snaps := []Snapshot{
 		{State: core.StateIdle},
 		{State: core.StateListening},
+		{State: core.StateListening}, // same key as worker 1, released together below
 		{State: core.StateActing, Yolo: true},
-		{State: core.StateWaiting},
+	}
+	seen := map[Snapshot]bool{}
+	for _, s := range snaps {
+		seen[s] = true
 	}
 	const workers = 4
 	results := make([][]Pixmap, workers)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
+			<-start
 			for i := 0; i < 4; i++ {
-				results[w] = snaps[w%len(snaps)].Pixmaps()
+				results[w] = snaps[w].Pixmaps()
 			}
 		}(w)
 	}
+	close(start)
 	wg.Wait()
 
-	if got := cacheLen(); got != len(snaps)*len(iconSizes) {
-		t.Errorf("cache has %d entries after concurrent calls, want %d", got, len(snaps)*len(iconSizes))
+	if got, want := cacheLen(), len(seen)*len(iconSizes); got != want {
+		t.Errorf("cache has %d entries after concurrent calls, want %d", got, want)
 	}
 	for w, got := range results {
-		want := snaps[w%len(snaps)].Pixmaps()
+		want := snaps[w].Pixmaps()
 		for i := range want {
 			if &got[i].Data[0] != &want[i].Data[0] {
 				t.Errorf("worker %d %dpx: non-canonical cache slice", w, want[i].Width)
 			}
+		}
+	}
+	for i := range results[1] {
+		if &results[1][i].Data[0] != &results[2][i].Data[0] {
+			t.Errorf("same-key workers %dpx: different cache slices", results[1][i].Width)
 		}
 	}
 }
