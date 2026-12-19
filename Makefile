@@ -16,7 +16,7 @@ test:
 	$(GO) test -count=1 $(PKGS)
 
 race:
-	@pk=$$($(GO) list $(RACE_PKGS) 2>/dev/null); CGO_ENABLED=1 $(GO) test -race -count=1 $$pk
+	@pk=$$($(GO) list $(RACE_PKGS) 2>/dev/null); if [ -n "$$pk" ]; then CGO_ENABLED=1 $(GO) test -race -count=1 $$pk; fi
 
 build:
 	$(GO) build -trimpath -ldflags "-s -w -X main.version=$$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o bin/fazai ./cmd/fazai
