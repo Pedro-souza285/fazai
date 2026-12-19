@@ -95,7 +95,6 @@ type Registry struct {
 	snap    *a11ySnap // latest accessibility snapshot in this generation
 	snapRev uint64    // bumps on every recorded accessibility snapshot
 	snapSeq uint64    // monotonic sequence assigned when an elements capture starts
-	snapRec uint64    // highest snapSeq recorded in this generation
 	gen     uint64    // bumps on Reset
 	rev     uint64    // bumps on every recorded shot
 }
@@ -133,7 +132,6 @@ func (r *Registry) Reset() {
 	r.shots = map[string]shot{}
 	r.last = ""
 	r.snap = nil
-	r.snapRec = 0
 	r.gen++
 	r.mu.Unlock()
 }

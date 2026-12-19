@@ -44,27 +44,39 @@ func (r *Registry) beginA11yCapture(gen uint64) (uint64, error) {
 	return r.snapSeq, nil
 }
 
-// recordA11ySnap validates and stores the latest accessibility snapshot under the registry lock.
-// Canceled contexts, reset generations and late captures superseded by a newer capture are
-// rejected without modifying the stored snapshot.
-func (r *Registry) recordA11ySnap(ctx context.Context, gen, seq uint64, snap desktop.A11ySnapshot) error {
+// buildA11yNodes validates a snapshot's metadata and nodes and clones slice fields so later
+// caller mutations cannot corrupt cached snapshot state.
+func buildA11yNodes(snap desktop.A11ySnapshot) (map[int]desktop.A11yNode, error) {
 	if strings.TrimSpace(snap.ID) == "" {
-		return errors.New("tools: elements: snapshot has empty id")
+		return nil, errors.New("tools: elements: snapshot has empty id")
 	}
 	nodes := make(map[int]desktop.A11yNode, len(snap.Nodes))
 	for _, n := range snap.Nodes {
 		if n.Ref < 0 {
-			return fmt.Errorf("tools: elements: negative element ref %d in snapshot %q", n.Ref, snap.ID)
+			return nil, fmt.Errorf("tools: elements: negative element ref %d in snapshot %q", n.Ref, snap.ID)
+		}
+		if n.Parent < -1 {
+			return nil, fmt.Errorf("tools: elements: invalid parent ref %d on element %d in snapshot %q", n.Parent, n.Ref, snap.ID)
+		}
+		if n.Depth < 0 {
+			return nil, fmt.Errorf("tools: elements: negative depth %d on element %d in snapshot %q", n.Depth, n.Ref, snap.ID)
 		}
 		if _, dup := nodes[n.Ref]; dup {
-			return fmt.Errorf("tools: elements: duplicate element ref %d in snapshot %q", n.Ref, snap.ID)
+			return nil, fmt.Errorf("tools: elements: duplicate element ref %d in snapshot %q", n.Ref, snap.ID)
 		}
 		cp := n
 		cp.States = append([]string(nil), n.States...)
 		cp.Actions = append([]string(nil), n.Actions...)
 		nodes[n.Ref] = cp
 	}
+	return nodes, nil
+}
 
+// recordA11ySnap commits a validated accessibility snapshot as the final step of elements after
+// the response text has been built. Canceled contexts, reset generations and any capture whose
+// sequence is no longer the latest begun capture (whether a newer capture finished or is still
+// in flight) are rejected without modifying the stored snapshot.
+func (r *Registry) recordA11ySnap(ctx context.Context, gen, seq uint64, snap desktop.A11ySnapshot, nodes map[int]desktop.A11yNode) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -73,11 +85,10 @@ func (r *Registry) recordA11ySnap(ctx context.Context, gen, seq uint64, snap des
 	if gen != r.gen {
 		return errors.New("tools: conversation reset during accessibility snapshot")
 	}
-	if seq < r.snapRec {
+	if seq != r.snapSeq {
 		return errors.New("tools: accessibility snapshot superseded by a newer capture")
 	}
 	r.snapRev++
-	r.snapRec = seq
 	r.snap = &a11ySnap{
 		id:     snap.ID,
 		app:    snap.App,
@@ -203,10 +214,16 @@ func prepareElements(r *Registry, _ context.Context, args map[string]any) (Prepa
 			if err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: elements: %w", err)
 			}
-			if err := r.recordA11ySnap(ctx, gen, seq, snap); err != nil {
+			nodes, err := buildA11yNodes(snap)
+			if err != nil {
 				return mcp.CallResult{}, err
 			}
-			return textResult(formatA11ySnapshot(snap)), nil
+			// Build the response before the final ctx/gen/seq commit, mirroring screenshot.
+			text := formatA11ySnapshot(snap)
+			if err := r.recordA11ySnap(ctx, gen, seq, snap, nodes); err != nil {
+				return mcp.CallResult{}, err
+			}
+			return textResult(text), nil
 		},
 	}, nil
 }
@@ -256,14 +273,15 @@ func clickElementDef() *toolDef {
 		name: "click_element",
 		desc: "Perform an accessibility action on an element from the latest elements snapshot " +
 			"(uses snapshot id and ref, not screenshot pixels). If action is omitted, picks the " +
-			"element's default action (click/press/activate/jump/toggle).",
+			"element's default action only when one of click/press/activate/jump/toggle is " +
+			"available; otherwise specify action explicitly.",
 		args: append([]argSpec{
 			{name: "snapshot", typ: "string", required: true, desc: "Snapshot id from the latest elements call"},
 			{name: "ref", typ: "integer", required: true, nonNegative: true, desc: "Element ref from that snapshot"},
-			{name: "action", typ: "string", desc: "Action name from the element's actions list; omit for its default action"},
+			{name: "action", typ: "string", desc: "Action name from the element's actions list; omit only for click/press/activate/jump/toggle"},
 		}, metaArgs()...),
 		mutates: true,
-		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
+		prepare: func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error) {
 			if r.deps.A11y == nil {
 				return Prepared{}, errors.New("tools: accessibility is unavailable")
 			}
@@ -271,11 +289,14 @@ func clickElementDef() *toolDef {
 			if err != nil {
 				return Prepared{}, err
 			}
+			if hasState(node.States, "disabled") {
+				return Prepared{}, fmt.Errorf("tools: click_element: ref %d (%s) is disabled", node.Ref, nodeSummary(node))
+			}
 			action, err := resolveA11yAction(node, args)
 			if err != nil {
 				return Prepared{}, err
 			}
-			target := nodeTarget(node)
+			target := r.resolveNodeTarget(ctx, node)
 			display := elementDisplay(node, argStr(args, "label"))
 			actual := fmt.Sprintf("action %q on %s", action, elementDesc(snap, node))
 			if target != nil {
@@ -314,7 +335,7 @@ func setTextDef() *toolDef {
 			{name: "text", typ: "string", required: true, desc: "Exact replacement text to set on the element"},
 		}, metaArgs()...),
 		mutates: true,
-		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
+		prepare: func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error) {
 			if r.deps.A11y == nil {
 				return Prepared{}, errors.New("tools: accessibility is unavailable")
 			}
@@ -322,11 +343,14 @@ func setTextDef() *toolDef {
 			if err != nil {
 				return Prepared{}, err
 			}
+			if hasState(node.States, "disabled") {
+				return Prepared{}, fmt.Errorf("tools: set_text: ref %d (%s) is disabled", node.Ref, nodeSummary(node))
+			}
 			if !hasState(node.States, "editable") {
 				return Prepared{}, fmt.Errorf("tools: set_text: ref %d (%s) is not editable", node.Ref, nodeSummary(node))
 			}
 			text := argStr(args, "text")
-			target := nodeTarget(node)
+			target := r.resolveNodeTarget(ctx, node)
 			display := elementDisplay(node, argStr(args, "label"))
 			actual := fmt.Sprintf("set text %q on %s", text, elementDesc(snap, node))
 			if target != nil {
@@ -392,7 +416,8 @@ func resolveA11yAction(node desktop.A11yNode, args map[string]any) (string, erro
 			}
 		}
 	}
-	return avail[0], nil
+	return "", fmt.Errorf("tools: click_element: ref %d has no default action (available: %s); specify \"action\" explicitly",
+		node.Ref, strings.Join(avail, ", "))
 }
 
 func validBounds(r desktop.Rect) bool {
@@ -405,6 +430,26 @@ func nodeTarget(n desktop.A11yNode) *desktop.Point {
 	}
 	c := n.Bounds.Center()
 	return &c
+}
+
+// resolveNodeTarget computes a node's desktop logical center for overlay pulsing. When Screen is
+// available, it omits the target if the center falls outside every known output (or if outputs
+// cannot be queried) so ambiguous/offscreen AT-SPI extents never produce a bogus pulse.
+func (r *Registry) resolveNodeTarget(ctx context.Context, n desktop.A11yNode) *desktop.Point {
+	p := nodeTarget(n)
+	if p == nil {
+		return nil
+	}
+	if r.deps.Screen != nil {
+		outs, err := r.deps.Screen.Outputs(ctx)
+		if err != nil || len(outs) == 0 {
+			return nil
+		}
+		if _, ok := desktop.OutputAt(outs, *p); !ok {
+			return nil
+		}
+	}
+	return p
 }
 
 func copyPoint(p *desktop.Point) *desktop.Point {
@@ -456,15 +501,23 @@ func elementDesc(snap *a11ySnap, n desktop.A11yNode) string {
 	if n.Role != "" || n.Name != "" {
 		fmt.Fprintf(&b, " (%s)", nodeSummary(n))
 	}
-	if snap.app != "" || snap.window != "" {
+	if snap.app != "" || snap.window != "" || snap.pid > 0 {
 		b.WriteString(" in ")
-		if snap.window != "" {
+		switch {
+		case snap.window != "" && snap.app != "" && snap.pid > 0:
+			fmt.Fprintf(&b, "%q (%s pid %d)", snap.window, snap.app, snap.pid)
+		case snap.window != "" && snap.app != "":
+			fmt.Fprintf(&b, "%q (%s)", snap.window, snap.app)
+		case snap.window != "" && snap.pid > 0:
+			fmt.Fprintf(&b, "%q (pid %d)", snap.window, snap.pid)
+		case snap.window != "":
 			fmt.Fprintf(&b, "%q", snap.window)
-			if snap.app != "" {
-				fmt.Fprintf(&b, " (%s)", snap.app)
-			}
-		} else {
+		case snap.app != "" && snap.pid > 0:
+			fmt.Fprintf(&b, "%s (pid %d)", snap.app, snap.pid)
+		case snap.app != "":
 			b.WriteString(snap.app)
+		default:
+			fmt.Fprintf(&b, "pid %d", snap.pid)
 		}
 	}
 	fmt.Fprintf(&b, " [snapshot %s]", snap.id)

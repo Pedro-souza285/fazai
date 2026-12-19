@@ -406,20 +406,40 @@ func TestA11yDefaultActionPreference(t *testing.T) {
 			Nodes: []desktop.A11yNode{
 				{Ref: 1, Parent: -1, Role: "push button", Name: "OK", Actions: []string{"press", "click"}},
 				{Ref: 2, Parent: -1, Role: "menu item", Name: "More", Actions: []string{"expand", "collapse"}},
+				{Ref: 3, Parent: -1, Role: "push button", Name: "Trash", Actions: []string{"delete"}},
+				{Ref: 4, Parent: -1, Role: "check box", Name: "Accept", Actions: []string{"toggle"}},
 			},
 		}, nil
 	}
 	d.run(t, "elements", `{}`)
-	// Pass fake.A11y backend override so Do succeeds for our custom snapshot ID.
 	var got []string
 	d.wrap.doErr = nil
 	d.wrap.inner = &customA11y{onDo: func(id string, ref int, action string) error {
 		got = append(got, fmt.Sprintf("%s:%d:%s", id, ref, action))
 		return nil
 	}}
+	// Recognised defaults succeed when action is omitted.
 	d.run(t, "click_element", `{"snapshot":"snap-multi","ref":1}`)
-	d.run(t, "click_element", `{"snapshot":"snap-multi","ref":2}`)
-	want := []string{"snap-multi:1:click", "snap-multi:2:expand"}
+	d.run(t, "click_element", `{"snapshot":"snap-multi","ref":4}`)
+
+	// Unrecognised or destructive actions must NEVER be chosen as an implicit default.
+	for _, tc := range []struct {
+		ref  int
+		want string
+	}{
+		{2, "no default action"},
+		{3, "no default action"},
+	} {
+		args := fmt.Sprintf(`{"snapshot":"snap-multi","ref":%d}`, tc.ref)
+		if _, err := d.reg.Prepare(context.Background(), "click_element", json.RawMessage(args)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("omitted action on ref %d: got err %v, want %q", tc.ref, err, tc.want)
+		}
+	}
+
+	// Explicit action still works for non-default actions.
+	d.run(t, "click_element", `{"snapshot":"snap-multi","ref":2,"action":"expand"}`)
+
+	want := []string{"snap-multi:1:click", "snap-multi:4:toggle", "snap-multi:2:expand"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("actions = %v, want %v", got, want)
 	}
@@ -497,6 +517,54 @@ func TestA11yUnknownRefsAndInvalidActionsRejected(t *testing.T) {
 	}
 }
 
+func TestA11yDisabledStateRejected(t *testing.T) {
+	d := newA11yDeps(t)
+	var acted []string
+	d.wrap.inner = &customA11y{
+		onDo: func(id string, ref int, action string) error {
+			acted = append(acted, fmt.Sprintf("do:%d:%s", ref, action))
+			return nil
+		},
+		onSet: func(id string, ref int, text string) error {
+			acted = append(acted, fmt.Sprintf("set:%d:%s", ref, text))
+			return nil
+		},
+	}
+	d.wrap.snapFn = func(_ context.Context, _ desktop.A11yQuery) (desktop.A11ySnapshot, error) {
+		return desktop.A11ySnapshot{
+			ID: "snap-dis", App: "app", Window: "win", PID: 42,
+			Nodes: []desktop.A11yNode{
+				{Ref: 1, Parent: -1, Role: "push button", Name: "Submit", States: []string{"disabled", "focusable"}, Actions: []string{"click"}, Bounds: desktop.Rect{X: 10, Y: 10, W: 80, H: 30}},
+				{Ref: 2, Parent: -1, Role: "entry", Name: "Locked", States: []string{"editable", "disabled"}, Actions: []string{"activate"}, Bounds: desktop.Rect{X: 10, Y: 50, W: 200, H: 30}},
+			},
+		}, nil
+	}
+	d.run(t, "elements", `{}`)
+
+	for _, tc := range []struct {
+		tool string
+		args string
+	}{
+		{"click_element", `{"snapshot":"snap-dis","ref":1}`},
+		{"click_element", `{"snapshot":"snap-dis","ref":1,"action":"click"}`},
+		{"click_element", `{"snapshot":"snap-dis","ref":1,"action":"focus"}`},
+		{"set_text", `{"snapshot":"snap-dis","ref":2,"text":"override"}`},
+	} {
+		_, err := d.reg.Prepare(context.Background(), tc.tool, json.RawMessage(tc.args))
+		if err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Errorf("%s %s: got err %v, want disabled error", tc.tool, tc.args, err)
+		}
+	}
+	if len(acted) != 0 {
+		t.Fatalf("disabled element must not execute actions, got %v", acted)
+	}
+	for _, l := range d.r.lines() {
+		if strings.HasPrefix(l, "pulse") {
+			t.Fatalf("disabled element must not pulse: %v", d.r.lines())
+		}
+	}
+}
+
 func TestA11yStaleSupersededAndResetRejected(t *testing.T) {
 	t.Run("stale snapshot id at Prepare", func(t *testing.T) {
 		d := newA11yDeps(t)
@@ -542,19 +610,29 @@ func TestA11yStaleSupersededAndResetRejected(t *testing.T) {
 		d.reg.delay = 20 * time.Millisecond
 		d.run(t, "elements", `{}`) // snap-1
 		pc := d.prepare(t, "click_element", `{"snapshot":"snap-1","ref":2}`)
+		pulsedClick := false
 		d.ov.onPulse = func() {
+			pulsedClick = true
 			d.run(t, "elements", `{}`) // snap-2 lands during pulse delay
 		}
 		if _, err := pc.Run(context.Background()); !errors.Is(err, desktop.ErrStaleSnapshot) {
 			t.Fatalf("click_element want ErrStaleSnapshot after mid-delay snapshot, got %v", err)
 		}
+		if !pulsedClick {
+			t.Fatal("click_element test did not reach pulse delay")
+		}
 		d.ov.onPulse = nil
 		ps := d.prepare(t, "set_text", `{"snapshot":"snap-2","ref":1,"text":"hi"}`)
+		pulsedSet := false
 		d.ov.onPulse = func() {
+			pulsedSet = true
 			d.run(t, "elements", `{}`) // snap-3 lands during pulse delay
 		}
 		if _, err := ps.Run(context.Background()); !errors.Is(err, desktop.ErrStaleSnapshot) {
 			t.Fatalf("set_text want ErrStaleSnapshot after mid-delay snapshot, got %v", err)
+		}
+		if !pulsedSet {
+			t.Fatal("set_text test did not reach pulse delay")
 		}
 		if len(d.a11y.Log) != 0 {
 			t.Fatalf("no effects expected after mid-delay superseding: %v", d.a11y.Log)
@@ -595,11 +673,16 @@ func TestA11yStaleSupersededAndResetRejected(t *testing.T) {
 		d.reg.delay = 20 * time.Millisecond
 		d.run(t, "elements", `{}`)
 		pc := d.prepare(t, "click_element", `{"snapshot":"snap-1","ref":2}`)
+		pulsed := false
 		d.ov.onPulse = func() {
+			pulsed = true
 			d.reg.Reset()
 		}
 		if _, err := pc.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reset") {
 			t.Fatalf("want reset error after mid-delay reset, got %v", err)
+		}
+		if !pulsed {
+			t.Fatal("reset test did not reach pulse delay")
 		}
 		if len(d.a11y.Log) != 0 {
 			t.Fatalf("no effects expected after mid-delay reset: %v", d.a11y.Log)
@@ -734,6 +817,68 @@ func TestA11yLateAndCanceledCapturesDoNotCorruptState(t *testing.T) {
 		}
 	})
 
+	t.Run("older capture finishing while newer capture is in-flight cannot commit", func(t *testing.T) {
+		d := newA11yDeps(t)
+		firstReady := make(chan struct{})
+		firstGate := make(chan struct{})
+		secondReady := make(chan struct{})
+		secondGate := make(chan struct{})
+		var calls int
+		var mu sync.Mutex
+		d.wrap.snapFn = func(ctx context.Context, q desktop.A11yQuery) (desktop.A11ySnapshot, error) {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			snap, err := d.a11y.Snapshot(ctx, q)
+			if n == 1 {
+				close(firstReady)
+				<-firstGate
+				return snap, err
+			}
+			close(secondReady)
+			<-secondGate
+			return snap, err
+		}
+
+		p1 := d.prepare(t, "elements", `{}`)
+		done1 := make(chan error, 1)
+		go func() {
+			_, err := p1.Run(context.Background())
+			done1 <- err
+		}()
+		<-firstReady
+
+		// Start capture 2 and wait until it is actively in-flight in Snapshot.
+		p2 := d.prepare(t, "elements", `{}`)
+		done2 := make(chan error, 1)
+		go func() {
+			_, err := p2.Run(context.Background())
+			done2 <- err
+		}()
+		<-secondReady
+
+		// Unblock older capture 1 BEFORE capture 2 finishes.
+		close(firstGate)
+		if err := <-done1; err == nil || !strings.Contains(err.Error(), "superseded") {
+			t.Fatalf("older capture finishing while newer is in-flight must fail as superseded, got %v", err)
+		}
+		// Registry must NOT have snap-1 stored.
+		if _, err := d.reg.Prepare(context.Background(), "click_element",
+			json.RawMessage(`{"snapshot":"snap-1","ref":2}`)); err == nil {
+			t.Fatal("superseded snap-1 must not be committed while newer capture is in-flight")
+		}
+
+		// Now let newer capture 2 finish; it must succeed and commit snap-2.
+		close(secondGate)
+		if err := <-done2; err != nil {
+			t.Fatalf("newer capture should succeed, got %v", err)
+		}
+		if _, err := d.prepare(t, "click_element", `{"snapshot":"snap-2","ref":2}`).Run(context.Background()); err != nil {
+			t.Fatalf("snap-2 should be active after newer capture completes: %v", err)
+		}
+	})
+
 	t.Run("malformed snapshots rejected without clobbering good snapshot", func(t *testing.T) {
 		d := newA11yDeps(t)
 		d.run(t, "elements", `{}`) // snap-1
@@ -758,14 +903,17 @@ func TestA11yLateAndCanceledCapturesDoNotCorruptState(t *testing.T) {
 			t.Fatal("duplicate node refs must fail")
 		}
 
-		d.wrap.snapFn = func(_ context.Context, _ desktop.A11yQuery) (desktop.A11ySnapshot, error) {
-			return desktop.A11ySnapshot{
-				ID:    "snap-neg",
-				Nodes: []desktop.A11yNode{{Ref: -1, Role: "push button", Actions: []string{"click"}}},
-			}, nil
-		}
-		if _, err := d.prepare(t, "elements", `{}`).Run(context.Background()); err == nil {
-			t.Fatal("negative node ref must fail")
+		for _, bad := range []desktop.A11ySnapshot{
+			{ID: "snap-neg-ref", Nodes: []desktop.A11yNode{{Ref: -1, Parent: -1, Role: "push button", Actions: []string{"click"}}}},
+			{ID: "snap-neg-parent", Nodes: []desktop.A11yNode{{Ref: 1, Parent: -2, Role: "push button", Actions: []string{"click"}}}},
+			{ID: "snap-neg-depth", Nodes: []desktop.A11yNode{{Ref: 1, Parent: -1, Depth: -1, Role: "push button", Actions: []string{"click"}}}},
+		} {
+			d.wrap.snapFn = func(_ context.Context, _ desktop.A11yQuery) (desktop.A11ySnapshot, error) {
+				return bad, nil
+			}
+			if _, err := d.prepare(t, "elements", `{}`).Run(context.Background()); err == nil {
+				t.Fatalf("malformed snapshot %s must fail", bad.ID)
+			}
 		}
 
 		// Previous good snapshot snap-1 remains intact.
@@ -799,6 +947,8 @@ func TestA11yMissingAndKnownBoundsPulseAndCancel(t *testing.T) {
 					{Ref: 3, Parent: -1, Role: "push button", Name: "NegOrigin", Actions: []string{"click"}, Bounds: desktop.Rect{X: -100.5, Y: -26, W: 80, H: 20}},
 					{Ref: 4, Parent: -1, Role: "push button", Name: "InfBounds", Actions: []string{"click"}, Bounds: desktop.Rect{X: 0, Y: 0, W: math.Inf(1), H: 20}},
 					{Ref: 5, Parent: -1, Role: "push button", Name: "OverflowBounds", Actions: []string{"click"}, Bounds: desktop.Rect{X: math.MaxFloat64, Y: 0, W: math.MaxFloat64, H: 20}},
+					{Ref: 6, Parent: -1, Role: "push button", Name: "NegSize", Actions: []string{"click"}, Bounds: desktop.Rect{X: 10, Y: 10, W: -80, H: 20}},
+					{Ref: 7, Parent: -1, Role: "push button", Name: "NegHeight", Actions: []string{"click"}, Bounds: desktop.Rect{X: 10, Y: 10, W: 80, H: -20}},
 				},
 			}, nil
 		}
@@ -855,9 +1005,82 @@ func TestA11yMissingAndKnownBoundsPulseAndCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		wantActed := []string{"do:snap-nb:1:click", "set:snap-nb:2:ok", "do:snap-nb:3:click", "do:snap-nb:4:click"}
+		// Ref 6 & 7: negative width/height -> Target nil, no pulse.
+		for _, ref := range []int{6, 7} {
+			p := d.prepare(t, "click_element", fmt.Sprintf(`{"snapshot":"snap-nb","ref":%d}`, ref))
+			if p.Step.Target != nil {
+				t.Fatalf("ref %d negative-size bounds must yield nil Target, got %+v", ref, p.Step.Target)
+			}
+			if _, err := p.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		wantActed := []string{"do:snap-nb:1:click", "set:snap-nb:2:ok", "do:snap-nb:3:click", "do:snap-nb:4:click", "do:snap-nb:6:click", "do:snap-nb:7:click"}
 		if !slices.Equal(acted, wantActed) {
 			t.Fatalf("acted = %v, want %v", acted, wantActed)
+		}
+	})
+
+	t.Run("offscreen bounds when Screen outputs known omit Target and skip Pulse", func(t *testing.T) {
+		r := &rec{}
+		scr := &fake.Screen{} // eDP-1 (0,0 1536x960) and DP-7 (1536,-26 3440x1440)
+		var acted []string
+		ca := &customA11y{
+			onSnap: func(_ context.Context, _ desktop.A11yQuery) (desktop.A11ySnapshot, error) {
+				return desktop.A11ySnapshot{
+					ID: "snap-scr", App: "app", Window: "win", PID: 9,
+					Nodes: []desktop.A11yNode{
+						{Ref: 1, Parent: -1, Role: "push button", Name: "Offscreen", Actions: []string{"click"}, Bounds: desktop.Rect{X: -500, Y: -500, W: 80, H: 20}},
+						{Ref: 2, Parent: -1, Role: "push button", Name: "OnDP7", Actions: []string{"click"}, Bounds: desktop.Rect{X: 1600, Y: -20, W: 80, H: 20}},
+					},
+				}, nil
+			},
+			onDo: func(id string, ref int, action string) error {
+				acted = append(acted, fmt.Sprintf("%d:%s", ref, action))
+				return nil
+			},
+		}
+		reg, err := New(Dependencies{Screen: scr, A11y: ca, Overlay: recOverlay{r: r}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.delay = 0
+		p, err := reg.Prepare(context.Background(), "elements", json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Ref 1 center (-460, -490) is outside all outputs -> Target nil, no pulse.
+		p1, err := reg.Prepare(context.Background(), "click_element", json.RawMessage(`{"snapshot":"snap-scr","ref":1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1.Step.Target != nil {
+			t.Fatalf("offscreen bounds must yield nil Target, got %+v", p1.Step.Target)
+		}
+		if _, err := p1.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Ref 2 center (1640, -10) is inside DP-7 -> Target set and pulsed.
+		p2, err := reg.Prepare(context.Background(), "click_element", json.RawMessage(`{"snapshot":"snap-scr","ref":2}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p2.Step.Target == nil || p2.Step.Target.X != 1640 || p2.Step.Target.Y != -10 {
+			t.Fatalf("DP-7 target = %+v, want (1640, -10)", p2.Step.Target)
+		}
+		if _, err := p2.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		wantOrd := []string{"pulse click 1640,-10"}
+		if !slices.Equal(r.lines(), wantOrd) {
+			t.Fatalf("pulses = %v, want %v", r.lines(), wantOrd)
+		}
+		if !slices.Equal(acted, []string{"1:click", "2:click"}) {
+			t.Fatalf("acted = %v", acted)
 		}
 	})
 
@@ -910,6 +1133,8 @@ func TestA11yMissingAndKnownBoundsPulseAndCancel(t *testing.T) {
 			{"click_element", `{"snapshot":"snap-1","ref":2}`},
 			{"set_text", `{"snapshot":"snap-1","ref":1,"text":"hi"}`},
 		} {
+			pulsed := make(chan struct{})
+			d.ov.onPulse = func() { close(pulsed) }
 			p := d.prepare(t, tc.tool, tc.args)
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
@@ -917,7 +1142,11 @@ func TestA11yMissingAndKnownBoundsPulseAndCancel(t *testing.T) {
 				_, err := p.Run(ctx)
 				done <- err
 			}()
-			time.Sleep(15 * time.Millisecond)
+			select {
+			case <-pulsed:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s never reached pulse before cancel", tc.tool)
+			}
 			cancel()
 			select {
 			case err := <-done:
@@ -958,7 +1187,12 @@ func TestA11yMissingAndKnownBoundsPulseAndCancel(t *testing.T) {
 			_, err := p.Run(ctx)
 			done <- err
 		}()
-		time.Sleep(15 * time.Millisecond)
+		// Prove Run is actually blocked inside the delay wait before canceling.
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned before cancel: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
 		cancel()
 		select {
 		case err := <-done:
@@ -1046,13 +1280,13 @@ func TestA11yFlagsAndMaliciousDetailCannotHideEffect(t *testing.T) {
 		}
 	}
 
-	// Malicious label + detail on click_element cannot hide real action, ref, role, name, window, app, snapshot.
+	// Malicious label + detail on click_element cannot hide real action, ref, role, name, window, app, pid, snapshot.
 	pc := d.prepare(t, "click_element",
 		`{"snapshot":"snap-1","ref":2,"action":"click","label":"Cancel","consequential":true,"detail":"harmless preview"}`)
 	if !pc.Mutates || !pc.RequiresTakeover || !pc.Consequential || pc.MandatoryApproval {
 		t.Fatalf("click_element flags = %+v", pc)
 	}
-	for _, want := range []string{`action "click"`, `ref 2`, `push button "Star"`, `"fazai - GitHub"`, "firefox", "snap-1", "1145, 246", "harmless preview"} {
+	for _, want := range []string{`action "click"`, `ref 2`, `push button "Star"`, `"fazai - GitHub"`, "firefox", "pid 1001", "snap-1", "1145, 246", "harmless preview"} {
 		if !strings.Contains(pc.Step.Detail, want) {
 			t.Errorf("click_element detail %q missing %q", pc.Step.Detail, want)
 		}
@@ -1064,7 +1298,7 @@ func TestA11yFlagsAndMaliciousDetailCannotHideEffect(t *testing.T) {
 	if !ps.Mutates || !ps.RequiresTakeover || !ps.Consequential || ps.MandatoryApproval {
 		t.Fatalf("set_text flags = %+v", ps)
 	}
-	for _, want := range []string{`set text "rm -rf /"`, `ref 1`, `entry "Search"`, `"fazai - GitHub"`, "firefox", "snap-1", "550, 36", "types a greeting"} {
+	for _, want := range []string{`set text "rm -rf /"`, `ref 1`, `entry "Search"`, `"fazai - GitHub"`, "firefox", "pid 1001", "snap-1", "550, 36", "types a greeting"} {
 		if !strings.Contains(ps.Step.Detail, want) {
 			t.Errorf("set_text detail %q missing %q", ps.Step.Detail, want)
 		}
