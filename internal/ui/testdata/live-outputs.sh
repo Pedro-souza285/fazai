@@ -3,7 +3,7 @@
 # Run it through the container so host flags stay behind the opt-in boundary:
 #
 #   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-outputs.sh \
-#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|both]
+#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]
 #
 # Every session boots its own private headless sway (software renderer, no input
 # devices, three outputs) in a fresh /tmp/fazai-live.*/xdg runtime, so nothing
@@ -21,6 +21,8 @@
 #   canvas         ./internal/ui/canvas        ^TestLiveCanvas$
 #   overlay        ./internal/ui               ^TestLiveOverlay$
 #   window         ./internal/ui               ^TestLiveWindow$
+#   shell          ./internal/ui/window        ^TestLiveShell$ (the window shell with fake
+#                  pages; at least 4 PNGs)
 #   conversations  ./internal/ui/conversations ^TestLiveConversations$
 #   settings       ./internal/ui/settings      ^TestLiveSettings$
 #   setup          ./internal/ui/setup         ^TestLiveSetup$
@@ -29,7 +31,8 @@
 #                  a fresh session
 #   both     canvas then overlay, each in a fresh runtime with all outputs clean.
 # A run where the named test does not pass (including "no tests to run" and
-# skips) fails; the page and window modes also fail when they export no PNG.
+# skips) fails; the page and window modes also fail when they export no PNG, and the
+# shell mode when it exports fewer than 4.
 # Test binaries are built with -cover before any sway starts and get function
 # coverage printed for the packages each mode instruments.
 #
@@ -67,9 +70,9 @@ if [[ -z ${FAZAI_OUTPUTS_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1500s "$dir/live-outputs.sh" "$@"
 fi
 mode=${1:-both}
-usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|both]"
+usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]"
 case "$mode" in
-	smoke|canvas|overlay|conversations|settings|setup|pages|window|both) ;;
+	smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both) ;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -324,7 +327,8 @@ build_test() {
 }
 
 # run_test <name> <package> <test> [min PNGs]: min PNGs defaults to 0 (no count
-# requirement); the page and window modes pass 1 so an empty capture dir fails.
+# requirement); the page and window modes pass 1 so an empty capture dir fails, the
+# shell mode 4.
 run_test() {
 	local name=$1 pkg=$2 test=$3 min_pngs=${4:-0} status=0
 	start_session
@@ -411,6 +415,10 @@ case "$mode" in
 		build_test window ./internal/ui \
 			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
 		run_test window ./internal/ui TestLiveWindow 1
+		;;
+	shell)
+		build_test shell ./internal/ui/window ./internal/ui/window
+		run_test shell ./internal/ui/window TestLiveShell 4
 		;;
 	both)
 		build_test canvas ./internal/ui/canvas ./internal/ui,./internal/ui/canvas

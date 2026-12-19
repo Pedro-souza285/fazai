@@ -38,6 +38,7 @@ const (
 	ClassRow         = "fz-row"
 	ClassSelected    = "fz-selected" // the current nav item or the selected list row
 	ClassPrimary     = "fz-primary"  // on a button: the one primary action per page
+	ClassSegment     = "fz-segment"  // on a button: one segment of a segmented control
 	ClassFocus       = "fz-focus"    // a custom focusable box that shows the keyboard ring
 	ClassHairline    = "fz-hairline" // decorative separator
 )
@@ -149,8 +150,17 @@ func windowTokens() map[string]string {
 
 		"@fz_win_control_h":       px(controlH),
 		"@fz_win_control_pad_x":   px(Space12),
+		"@fz_win_segment_pad_x":   px(Space8),
 		"@fz_win_entry_content_h": px(controlH - 2),
 		"@fz_win_entry_pad_x":     px(Space8),
+
+		"@fz_win_disabled_opacity": strconv.FormatFloat(DisabledOpacity, 'f', -1, 64),
+
+		// Window controls: an IconSize icon padded to a TitleButton square.
+		"@fz_win_titlebutton_content": px(IconSize),
+		"@fz_win_titlebutton_icon":    px(IconSize),
+		"@fz_win_titlebutton_pad":     px((TitleButton - IconSize) / 2),
+		"@fz_win_titlebutton_gap":     px(Space4),
 
 		"@fz_win_radius_md": px(RadiusMD),
 		"@fz_win_radius_lg": px(RadiusLG),
@@ -195,6 +205,15 @@ func windowTokens() map[string]string {
 // controlH is the height of buttons and entries in the window: the compact end of the
 // 28-32 range.
 const controlH = RowHCompact
+
+// DisabledOpacity fades a disabled button as a whole. It is the clearly faded value that
+// still keeps every button label at 4.5:1 on its own fill, composited over the panel, the
+// base and a card in both appearances: at 0.5 the light secondary button falls to ~3.3:1.
+const DisabledOpacity = 0.65
+
+// TitleButton is the square a window control (close, minimize, maximize) fills in the
+// sidebar's brand row: three of them and their gaps leave the name room in SidebarW.
+const TitleButton = Space24
 
 // rowPadY is half of what a row title, the tight gap and a description leave of RowHDescribed.
 func rowPadY() int {
