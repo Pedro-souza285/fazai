@@ -64,7 +64,6 @@ type Participant struct {
 	beforeHandle coreglib.SignalHandle
 	updateHandle coreglib.SignalHandle
 	updating     bool
-	suppressing  bool
 	pending      *pendingApply
 	timer        coreglib.SourceHandle
 	registered   bool
@@ -140,9 +139,8 @@ func (p *Participant) apply(ignore bool, done func(error)) {
 		done(errClosed)
 		return
 	}
-	p.suppressing = ignore
 	p.attachSurface()
-	p.syncLayoutHook()
+	p.syncLayoutHook(ignore)
 	p.finishPending(nil)
 
 	p.pending = &pendingApply{ignore: ignore, done: done}
@@ -176,7 +174,8 @@ func (p *Participant) prepareNative() {
 		return
 	}
 	p.attachSurface()
-	p.syncLayoutHook()
+	suppressed := p.reg.PointerSuppressed()
+	p.syncLayoutHook(suppressed)
 	// A mapped native surface forces its input region through commitPending so the
 	// double-buffered write is committed and confirmed by the compositor. Writing here
 	// first would only make commitPending repeat the same region write.
@@ -187,7 +186,7 @@ func (p *Participant) prepareNative() {
 	// Before the first visible commit, writing the double-buffered region is enough:
 	// that commit carries it atomically. An unmapped pending apply still gets its
 	// region written so the first frame after it maps starts with the right shape.
-	ignore := p.suppressing
+	ignore := suppressed
 	if p.pending != nil {
 		ignore = p.pending.ignore
 	}
@@ -200,10 +199,6 @@ func (p *Participant) prepareNative() {
 		} else {
 			slog.Warn("pointergtk: prepare input region", "err", err)
 		}
-		return
-	}
-	if p.pending != nil {
-		p.commitPending()
 	}
 }
 
@@ -237,15 +232,14 @@ func (p *Participant) attachSurface() {
 	p.wayland = castWayland(surface)
 	p.mappedHandle = surface.NotifyProperty("mapped", p.mappedChanged)
 	p.clock = frameClock(surface)
-	p.syncLayoutHook()
 }
 
 // syncLayoutHook connects the native layout hook only while this participant's suppression
 // has actually been pushed. Idle native layouts then never call into the participant or
 // take the coordinator lock; restoration, teardown and surface replacement remove it. It
 // must run on the GTK main thread.
-func (p *Participant) syncLayoutHook() {
-	if p.closed || p.surface == nil || !p.suppressing {
+func (p *Participant) syncLayoutHook(ignore bool) {
+	if p.closed || p.surface == nil || !ignore {
 		p.removeLayoutHook()
 		return
 	}
