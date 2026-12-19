@@ -170,15 +170,15 @@ async function chromeCall(control, description, thunk) {
 }
 
 function raceControl(promise, control) {
-  checkControl(control);
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer;
+    let abortAttached = false;
     const cleanup = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-      if (control.signal) {
+      if (abortAttached) {
         control.signal.removeEventListener('abort', onAbort);
       }
     };
@@ -192,8 +192,18 @@ function raceControl(promise, control) {
     };
     const fail = (reason) => finish(reject, controlErrorFor(reason));
     const onAbort = () => fail('cancelled');
+    Promise.resolve(promise).then(
+      (value) => finish(resolve, value),
+      (error) => finish(reject, error),
+    );
+    const reason = stopReason(control);
+    if (reason) {
+      fail(reason);
+      return;
+    }
     if (control.signal) {
       control.signal.addEventListener('abort', onAbort, { once: true });
+      abortAttached = true;
     }
     const endAt = Math.min(control.deadlineMs, control.timeoutAt);
     const delay = Math.max(0, Math.min(endAt - Date.now(), 2147483647));
@@ -203,10 +213,6 @@ function raceControl(promise, control) {
     if (timer && typeof timer === 'object' && typeof timer.unref === 'function') {
       timer.unref();
     }
-    Promise.resolve(promise).then(
-      (value) => finish(resolve, value),
-      (error) => finish(reject, error),
-    );
   });
 }
 
@@ -254,7 +260,7 @@ function requiredHTTPURL(value, name) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${name} must be an http(s) URL`);
   }
-  return value;
+  return parsed.href;
 }
 
 function isHTTPTarget(url) {
@@ -364,23 +370,30 @@ async function listTabs(chrome, control) {
     .filter((win) => win && win.type === 'normal' && Number.isSafeInteger(win.id) && win.id >= 0)
     .map((win) => win.id));
   const tabs = await chromeCall(control, 'Chrome tab list', () => chrome.tabs.query({}));
-  const all = (Array.isArray(tabs) ? tabs : [])
-    .filter(validTab)
-    .filter((tab) => normalWindowIDs.has(tab.windowId))
-    .map((tab) => ({
+  const shown = [];
+  const lines = [''];
+  let total = 0;
+  for (const tab of Array.isArray(tabs) ? tabs : []) {
+    if (!validTab(tab) || !normalWindowIDs.has(tab.windowId)) {
+      continue;
+    }
+    total += 1;
+    if (shown.length >= MAX_INVENTORY_TABS) {
+      continue;
+    }
+    const item = {
       tab_id: tab.id,
       window_id: tab.windowId,
       title: cleanListText(tab.title, 300),
       url: cleanListText(tab.url, 1000),
       active: tab.active === true,
-    }));
-  const shown = all.slice(0, MAX_INVENTORY_TABS);
-  const lines = [`${all.length} ${all.length === 1 ? 'tab' : 'tabs'}`];
-  for (const item of shown) {
-    lines.push(`tab ${item.tab_id} window ${item.window_id} active=${item.active} title="${item.title}" url=${item.url}`);
+    };
+    shown.push(item);
+    lines.push(`tab ${item.tab_id} window ${item.window_id} active=${item.active} title=${JSON.stringify(item.title)} url=${JSON.stringify(item.url)}`);
   }
+  lines[0] = `${total} ${total === 1 ? 'tab' : 'tabs'}`;
   let text = lines.join('\n');
-  let truncated = all.length > shown.length;
+  let truncated = total > shown.length;
   if (text.length > MAX_INVENTORY_CHARS) {
     text = text.slice(0, MAX_INVENTORY_CHARS - 12).replace(/\n[^\n]*$/, '');
     truncated = true;
@@ -391,7 +404,7 @@ async function listTabs(chrome, control) {
   return {
     text,
     tabs: shown,
-    total: all.length,
+    total,
   };
 }
 
@@ -646,7 +659,14 @@ async function forwardContent(chrome, tab, method, args, control, requireActive)
     result.tab_id = tab.id;
     rememberSnapshot(control.connection, result.snapshot_id, tab);
   } else if (method === 'text') {
+    if (result.url !== tab.url) {
+      throw new Error('Text URL does not match the active tab');
+    }
     await requireActiveTarget(chrome, tab, control);
+  } else if (method === 'wait') {
+    if (result.url !== tab.url) {
+      throw new Error('Wait URL changed during the command');
+    }
   }
   return result;
 }
@@ -729,6 +749,13 @@ function validateContentReply(response, method) {
     }
     return { text, snapshot_id: snapshotID, url };
   }
+  if (method === 'text' || method === 'wait') {
+    const url = response.result.url;
+    if (typeof url !== 'string' || url.length === 0 || url.length > MAX_URL_CHARS) {
+      throw new Error(`${method === 'text' ? 'Text' : 'Wait'} result URL is invalid`);
+    }
+    return { text, url };
+  }
   return { text };
 }
 
@@ -788,17 +815,15 @@ function waitArguments(args) {
 async function waitForCommand(chrome, args, control) {
   const { tabID, selector, url, timeoutMS } = waitArguments(args);
   const waitControl = controlWithTimeout(control, timeoutMS);
-  let tab = await resolveTab(chrome, tabID, waitControl);
-  requireHTTPPage(tab);
   await waitForTabState(chrome, tabID, url, waitControl);
-  tab = await resolveTab(chrome, tabID, waitControl);
-  requireHTTPPage(tab);
+  const tab = await resolveTab(chrome, tabID, waitControl);
   if (tab.status !== 'complete') {
     throw new Error('Target tab navigation is not complete');
   }
   if (url && tab.url !== url) {
     throw new Error('Target tab URL did not match');
   }
+  requireHTTPPage(tab);
   const urlBeforeSelector = tab.url;
   if (selector) {
     await forwardContent(chrome, tab, 'wait', {
@@ -807,10 +832,10 @@ async function waitForCommand(chrome, args, control) {
     }, waitControl, false);
   }
   const finalTab = await resolveTab(chrome, tabID, waitControl);
-  requireHTTPPage(finalTab);
   if (finalTab.status !== 'complete') {
     throw new Error('Target tab navigation is not complete');
   }
+  requireHTTPPage(finalTab);
   if (selector && finalTab.url !== urlBeforeSelector) {
     throw new Error('Target tab URL changed after waiting');
   }

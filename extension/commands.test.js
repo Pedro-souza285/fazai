@@ -588,7 +588,7 @@ test('selector wait forwards to content and rejects a page URL change afterwards
   });
   chrome.state.onSendMessage = () => {
     chrome.state.tabs[0].url = 'https://changed.test/';
-    return Promise.resolve({ result: { text: 'visible' } });
+    return Promise.resolve({ result: { text: 'visible', url: 'https://example.test/' } });
   };
   await assert.rejects(dispatch(chrome, 'wait', {
     tab_id: 10,
@@ -637,7 +637,9 @@ test('wait rejects when the target tab is removed and cleans listeners', async (
 
 test('text without a ref reads the active tab and text with a ref requires its pair', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
-  chrome.state.onSendMessage = () => Promise.resolve({ result: { text: 'rendered text' } });
+  chrome.state.onSendMessage = () => Promise.resolve({
+    result: { text: 'rendered text', url: 'https://example.test/' },
+  });
   const result = await dispatch(chrome, 'text', {}, context());
   assert.equal(result.text, 'rendered text');
   assert.equal(chrome.state.sent[0].message.method, 'text');
@@ -874,4 +876,123 @@ test('cancellation after window focus prevents tab activation', async () => {
   finishFocus(clone(chrome.state.windows[0]));
   await assert.rejects(operation, /Cancelled/);
   assert.equal(tabUpdates, 0);
+});
+
+test('text rejects content result URLs that do not match the captured tab', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  chrome.state.onSendMessage = () => Promise.resolve({
+    result: { text: 'rendered', url: 'https://other.test/' },
+  });
+  await assert.rejects(dispatch(chrome, 'text', {}, context({})), /URL/);
+  chrome.state.onSendMessage = () => Promise.resolve({ result: { text: 'rendered' } });
+  await assert.rejects(dispatch(chrome, 'text', {}, context({})), /URL/);
+});
+
+test('selector wait rejects content result URLs that do not match the captured tab', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  chrome.state.onSendMessage = () => Promise.resolve({
+    result: { text: 'visible', url: 'https://other.test/' },
+  });
+  await assert.rejects(dispatch(chrome, 'wait', {
+    tab_id: 10,
+    selector: '#ready',
+    timeout_ms: 1000,
+  }, context({})), /URL/);
+  chrome.state.onSendMessage = () => Promise.resolve({ result: { text: 'visible' } });
+  await assert.rejects(dispatch(chrome, 'wait', {
+    tab_id: 10,
+    selector: '#ready',
+    timeout_ms: 1000,
+  }, context({})), /URL/);
+});
+
+test('wait normalizes user URLs and allows a URL wait from a loading chrome://newtab tab', async () => {
+  const chrome = makeChrome({
+    tabs: [tab(10, 'chrome://newtab/', { active: false, status: 'loading' })],
+  });
+  const operation = dispatch(chrome, 'wait', {
+    tab_id: 10,
+    url: 'https://done.test',
+    timeout_ms: 1000,
+  }, context({}));
+  const state = observe(operation);
+  await tick();
+  assert.equal(state(), 'pending');
+  chrome.state.tabs[0].url = 'https://done.test/';
+  chrome.state.tabs[0].status = 'complete';
+  chrome.emitUpdated(10, { status: 'complete' }, clone(chrome.state.tabs[0]));
+  const result = await operation;
+  assert.equal(result.url, 'https://done.test/');
+
+  const withSelector = makeChrome({
+    tabs: [tab(10, 'chrome://newtab/', { active: false, status: 'loading' })],
+  });
+  withSelector.state.onSendMessage = () => Promise.resolve({
+    result: { text: 'visible', url: 'https://done.test/' },
+  });
+  const selectorOperation = dispatch(withSelector, 'wait', {
+    tab_id: 10,
+    url: 'https://done.test',
+    selector: '#ready',
+    timeout_ms: 1000,
+  }, context({}));
+  await tick();
+  withSelector.state.tabs[0].url = 'https://done.test/';
+  withSelector.state.tabs[0].status = 'complete';
+  withSelector.emitUpdated(10, { status: 'complete' }, clone(withSelector.state.tabs[0]));
+  const selectorResult = await selectorOperation;
+  assert.equal(selectorResult.url, 'https://done.test/');
+  assert.equal(withSelector.state.sent[0].message.method, 'wait');
+  assert.equal(withSelector.state.sent[0].message.args.selector, '#ready');
+
+  const restricted = makeChrome({
+    tabs: [tab(10, 'chrome://newtab/', { active: false, status: 'complete' })],
+  });
+  await assert.rejects(dispatch(restricted, 'wait', {
+    tab_id: 10,
+    selector: '#ready',
+    timeout_ms: 1000,
+  }, context({})), /Browser-internal/);
+  assert.equal(restricted.state.sent.length, 0);
+});
+
+test('wait cleans up listeners when control cancels before event wait attaches handlers', async () => {
+  const chrome = makeChrome({
+    tabs: [tab(10, 'https://example.test/', { active: false, status: 'loading' })],
+  });
+  const controller = new AbortController();
+  const originalAdd = chrome.tabs.onUpdated.addListener.bind(chrome.tabs.onUpdated);
+  chrome.tabs.onUpdated.addListener = (fn) => {
+    originalAdd(fn);
+    controller.abort();
+  };
+  const unhandled = [];
+  const onUnhandled = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await assert.rejects(dispatch(chrome, 'wait', {
+      tab_id: 10,
+      url: 'https://example.test/',
+      timeout_ms: 1000,
+    }, context({}, controller.signal)), /Cancelled/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(unhandled.length, 0);
+    assert.equal(chrome.tabs.onUpdated.size(), 0);
+    assert.equal(chrome.tabs.onRemoved.size(), 0);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('tabs inventory quotes titles and URLs safely', async () => {
+  const title = 'quote "and" backslash \\ tab';
+  const url = 'https://example.test/?q="quoted"&x=\\';
+  const chrome = makeChrome({
+    tabs: [tab(10, url, { title, active: true })],
+  });
+  const result = await dispatch(chrome, 'tabs', {}, context({}));
+  assert.equal(result.text.includes(`title=${JSON.stringify(title)}`), true);
+  assert.equal(result.text.includes(`url=${JSON.stringify(url)}`), true);
 });
