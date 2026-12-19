@@ -221,7 +221,7 @@ func TestLiveNiriPassThrough(t *testing.T) {
 			t.Errorf("destroy receiving window: %v", err)
 		}
 	}
-	t.Cleanup(destroyRecv)
+	defer destroyRecv()
 
 	in := wayland.NewInput()
 	t.Cleanup(func() {
