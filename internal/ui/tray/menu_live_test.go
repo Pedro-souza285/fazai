@@ -374,8 +374,8 @@ func TestLiveTrayMenuUpdateSignals(t *testing.T) {
 	}
 
 	rev, _ := callMenuLayout(t, trayMenuObject(conn), 0, 0, nil)
-	if rev != 3 {
-		t.Fatalf("revision after two property updates = %d, want 3", rev)
+	if rev != 1 {
+		t.Fatalf("layout revision after property-only updates = %d, want unchanged initial revision 1", rev)
 	}
 	if err := menu.update(Snapshot{State: core.StateThinking, Yolo: true}); err != nil {
 		t.Fatalf("repeat thinking update: %v", err)
