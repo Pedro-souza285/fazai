@@ -222,6 +222,40 @@ func activeLines(s string) []string {
 	return out
 }
 
+// TestBindsCopyNamesPackagingKeys links the visible shortcut hints to the packaging binds:
+// the combo niri binds to each fazai command must appear verbatim in the copy describing
+// that action. TestBindsMatchPackaging pins only the snippet, so this still fails when the
+// snippet matches packaging but the page names an old shortcut.
+func TestBindsCopyNamesPackagingKeys(t *testing.T) {
+	data, err := os.ReadFile("../../../packaging/niri-binds.kdl")
+	if err != nil {
+		t.Fatalf("packaging/niri-binds.kdl not readable: %v", err)
+	}
+	// Each ctl command a bind can spawn maps to the copy that names its shortcut.
+	hints := map[string]copybook.Key{
+		`"ctl" "talk"`:       copybook.SetupBindsTalk,
+		`"ctl" "show" "hud"`: copybook.SetupBindsType,
+	}
+	seen := make(map[string]bool, len(hints))
+	for _, line := range activeLines(string(data)) {
+		combo, _, _ := strings.Cut(line, " ")
+		for cmd, key := range hints {
+			if !strings.Contains(line, cmd) {
+				continue
+			}
+			seen[cmd] = true
+			if text := copybook.Text(key); !strings.Contains(text, combo) {
+				t.Errorf("%s is bound to %s, but %s = %q", cmd, combo, key, text)
+			}
+		}
+	}
+	for cmd := range hints {
+		if !seen[cmd] {
+			t.Errorf("no active packaging binding spawns %s", cmd)
+		}
+	}
+}
+
 // englishSetup pins every Setup key to its exact English copy, so no UI literal lives
 // outside the copybook.
 var englishSetup = map[copybook.Key]string{
@@ -238,8 +272,8 @@ var englishSetup = map[copybook.Key]string{
 	copybook.SetupRecheck:        "Check again",
 	copybook.SetupBindsTitle:     "niri keyboard shortcuts",
 	copybook.SetupBindsIntro:     "Paste inside the binds {} section of ~/.config/niri/config.kdl, then reload.",
-	copybook.SetupBindsTalk:      "Press Mod+Space to start listening. Press it again to send.",
-	copybook.SetupBindsType:      "Mod+Shift+Space opens the HUD to type a request.",
+	copybook.SetupBindsTalk:      "Press Mod+Alt+Space to start listening. Press it again to send.",
+	copybook.SetupBindsType:      "Mod+Alt+Return opens the HUD to type a request.",
 	copybook.SetupBindsCopy:      "Copy bindings",
 	copybook.SetupBindsCopied:    "Bindings copied",
 	copybook.SetupA11yCopyBinds:  "Copy niri keyboard shortcuts",

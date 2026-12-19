@@ -33,8 +33,8 @@ const (
 	// press again to send. SetupBindsType names the text shortcut.
 	SetupBindsTitle    Key = "niri keyboard shortcuts"
 	SetupBindsIntro    Key = "Paste inside the binds {} section of ~/.config/niri/config.kdl, then reload."
-	SetupBindsTalk     Key = "Press Mod+Space to start listening. Press it again to send."
-	SetupBindsType     Key = "Mod+Shift+Space opens the HUD to type a request."
+	SetupBindsTalk     Key = "Press Mod+Alt+Space to start listening. Press it again to send."
+	SetupBindsType     Key = "Mod+Alt+Return opens the HUD to type a request."
 	SetupBindsCopy     Key = "Copy bindings"
 	SetupBindsCopied   Key = "Bindings copied"
 	SetupA11yCopyBinds Key = "Copy niri keyboard shortcuts"
