@@ -33,11 +33,14 @@ func (s *Surface) PointerSuppressed() bool {
 // PassThrough empties the input region of every registered participant,
 // waits for all of them to acknowledge, runs fn on the calling goroutine
 // with no coordinator lock held, and restores regions when the last caller
-// releases. Concurrent and nested calls share one suppression session.
-// It returns the acquisition failure, ctx.Err on cancellation, or
-// ErrShutdown on or after Close. Suppression is independent of the
-// visibility suppression done by HideForCapture and needs no compositor
-// roundtrip: every changed mapped surface acknowledges individually.
+// releases. The restore pass reaches every participant that was pushed,
+// even one whose confirmation failed, since its region may have been
+// applied before the failure was reported. Concurrent and nested calls
+// share one suppression session. PassThrough returns the acquisition or
+// restoration failure, ctx.Err on cancellation, or ErrShutdown on or after
+// Close. Suppression is independent of the visibility suppression done by
+// HideForCapture and needs no compositor roundtrip: every changed mapped
+// surface acknowledges individually.
 func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) error {
 	// API sketch for phase 2 M1b: real suppression lands with the fix.
 	if err := ctx.Err(); err != nil {

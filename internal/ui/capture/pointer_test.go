@@ -11,10 +11,12 @@ package capture
 // Contract exercised here: one dispatched suppress pass and one dispatched
 // restore pass per session on the UI main thread; each apply carries a done
 // the participant calls exactly once; fn runs only after every participant
-// acknowledges; the last release waits for restore acknowledgments;
-// concurrent and nested callers share one session; stale or late dones are
-// consumed without mutating state; unregistration resolves outstanding
-// applies; suppression is independent of HideForCapture visibility.
+// acknowledges; the restore pass reaches every participant that was pushed,
+// even one whose confirmation failed; the last release waits for restore
+// acknowledgments; concurrent and nested callers share one session; stale
+// or late dones are consumed without mutating state; unregistration
+// resolves outstanding applies; suppression is independent of
+// HideForCapture visibility.
 
 import (
 	"context"
@@ -35,12 +37,18 @@ func startPass(c *Coordinator, ctx context.Context, fn func() error) <-chan erro
 
 func receivePass(t *testing.T, result <-chan error) error {
 	t.Helper()
+	return receiveWithin(t, result, "PassThrough")
+}
+
+func receiveWithin[T any](t *testing.T, ch <-chan T, description string) T {
+	t.Helper()
 	select {
-	case err := <-result:
-		return err
+	case v := <-ch:
+		return v
 	case <-time.After(testTimeout):
-		t.Fatal("timed out waiting for PassThrough")
-		return nil
+		t.Fatalf("timed out waiting for %s", description)
+		var zero T
+		return zero
 	}
 }
 
@@ -96,6 +104,13 @@ func waitApplies(t *testing.T, p *fakePointer, n int) {
 	}
 }
 
+func wantApplies(t *testing.T, p *fakePointer, want []bool) {
+	t.Helper()
+	if got := p.applied(); !slices.Equal(got, want) {
+		t.Fatalf("applies = %v, want %v", got, want)
+	}
+}
+
 func TestPassThroughSuppressesWaitsForAcksAndRestores(t *testing.T) {
 	loop := newManualLoop()
 	c := newTestCoordinator(t, loop.dispatch, func() {})
@@ -112,12 +127,8 @@ func TestPassThroughSuppressesWaitsForAcksAndRestores(t *testing.T) {
 		return nil
 	})
 	loop.runNext(t) // one suppress pass reaches every participant
-	if got := p1.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("participant 1 applies = %v, want [true]", got)
-	}
-	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("participant 2 applies = %v, want [true]", got)
-	}
+	wantApplies(t, p1, []bool{true})
+	wantApplies(t, p2, []bool{true})
 	select {
 	case <-fnRan:
 		t.Fatal("fn ran before the first acknowledgment")
@@ -133,12 +144,8 @@ func TestPassThroughSuppressesWaitsForAcksAndRestores(t *testing.T) {
 	waitSignal(t, fnRan, "capture fn")
 
 	loop.runNext(t) // one restore pass on final release
-	if got := p1.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("participant 1 applies = %v, want [true false]", got)
-	}
-	if got := p2.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("participant 2 applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p1, []bool{true, false})
+	wantApplies(t, p2, []bool{true, false})
 	select {
 	case err := <-result:
 		t.Fatalf("PassThrough returned before restore acknowledgments: %v", err)
@@ -192,9 +199,7 @@ func TestPassThroughCancelWhileWaiting(t *testing.T) {
 	called := false
 	result := startPass(c, ctx, func() error { called = true; return nil })
 	loop.runNext(t) // suppress pass
-	if got := p.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("applies = %v, want [true]", got)
-	}
+	wantApplies(t, p, []bool{true})
 	cancel()
 	if err := receivePass(t, result); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
@@ -202,6 +207,12 @@ func TestPassThroughCancelWhileWaiting(t *testing.T) {
 	if called {
 		t.Fatal("fn called after cancellation")
 	}
+
+	// The canceled waiter's release still restores what was pushed.
+	loop.runNext(t) // restore pass
+	wantApplies(t, p, []bool{true, false})
+	p.complete(t, 0, nil) // the stale suppress done is inert
+	p.complete(t, 1, nil) // restore ack
 }
 
 func TestPassThroughQueuedSuppressAfterCancel(t *testing.T) {
@@ -256,25 +267,19 @@ func TestPassThroughOverlappingWaitersShareSession(t *testing.T) {
 		return nil
 	})
 	waitSignal(t, secondFnRan, "second fn")
-	if got := p.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("second waiter reapplied suppression: %v", got)
-	}
+	wantApplies(t, p, []bool{true})
 	if err := receivePass(t, second); err != nil {
 		t.Fatalf("second PassThrough: %v", err)
 	}
 	// A non-final release must not restore.
-	if got := p.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("non-final release restored: %v", got)
-	}
+	wantApplies(t, p, []bool{true})
 	if len(loop.queue) != 0 {
 		t.Fatal("a non-final release dispatched a restore")
 	}
 
 	close(firstRelease)
 	loop.runNext(t) // the final release restores once
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 	p.complete(t, 1, nil)
 	if err := receivePass(t, first); err != nil {
 		t.Fatalf("first PassThrough: %v", err)
@@ -301,10 +306,10 @@ func TestPassThroughNestedSharesSession(t *testing.T) {
 	})
 	loop.runNext(t)
 	p.complete(t, 0, nil)
-	if got := <-innerApplies; got != 1 {
+	if got := receiveWithin(t, innerApplies, "nested fn"); got != 1 {
 		t.Fatalf("nested fn saw %d applies, want 1", got)
 	}
-	if got := <-innerApplies; got != 1 {
+	if got := receiveWithin(t, innerApplies, "post-nested applies"); got != 1 {
 		t.Fatalf("nested release changed applies: %d", got)
 	}
 	loop.runNext(t) // only the outermost release restores
@@ -312,9 +317,7 @@ func TestPassThroughNestedSharesSession(t *testing.T) {
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
 	}
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 }
 
 func TestPassThroughFailedCallbackNeverCallsFn(t *testing.T) {
@@ -327,29 +330,25 @@ func TestPassThroughFailedCallbackNeverCallsFn(t *testing.T) {
 	setPointer(t, s2, failing.handler)
 	errBoom := errors.New("region update failed")
 
+	waiting1 := &observedContext{Context: context.Background(), waiting: make(chan struct{})}
+	waiting2 := &observedContext{Context: context.Background(), waiting: make(chan struct{})}
 	var firstCalled, secondCalled atomic.Bool
-	first := startPass(c, context.Background(), func() error {
-		firstCalled.Store(true)
-		return nil
-	})
-	second := startPass(c, context.Background(), func() error {
-		secondCalled.Store(true)
-		return nil
-	})
+	first := startPass(c, waiting1, func() error { firstCalled.Store(true); return nil })
+	second := startPass(c, waiting2, func() error { secondCalled.Store(true); return nil })
 	loop.runNext(t) // the shared suppress pass
+	waitSignal(t, waiting1.waiting, "first waiter")
+	waitSignal(t, waiting2.waiting, "second waiter")
 	ok.complete(t, 0, nil)
 	failing.complete(t, 0, errBoom)
 
-	// The failure is shared by every waiter; the last release still restores
-	// the participant that did suppress.
+	// The restore pass reaches every participant that was pushed, including
+	// the failed one: its region may have been applied before the failure
+	// was reported.
 	loop.runNext(t) // restore pass
-	if got := ok.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("succeeded participant applies = %v, want [true false]", got)
-	}
-	if got := failing.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("failed participant applies = %v, want [true]", got)
-	}
+	wantApplies(t, ok, []bool{true, false})
+	wantApplies(t, failing, []bool{true, false})
 	ok.complete(t, 1, nil)
+	failing.complete(t, 1, nil)
 	if err := receivePass(t, first); !errors.Is(err, errBoom) {
 		t.Fatalf("first PassThrough error = %v, want %v", err, errBoom)
 	}
@@ -373,13 +372,88 @@ func TestPassThroughFnErrorRestoresAndPropagates(t *testing.T) {
 	loop.runNext(t)
 	p.complete(t, 0, nil)
 	loop.runNext(t) // restore even on fn error
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 	p.complete(t, 1, nil)
 	if err := receivePass(t, result); !errors.Is(err, fnErr) {
 		t.Fatalf("error = %v, want fn error", err)
 	}
+}
+
+func TestPassThroughRestoreFailurePropagates(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p1, p2 := &fakePointer{}, &fakePointer{}
+	s1 := registerTestSurface(t, c, func(bool) {})
+	s2 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s1, p1.handler)
+	setPointer(t, s2, p2.handler)
+	errBoom := errors.New("region restore failed")
+
+	result := startPass(c, context.Background(), func() error { return nil })
+	loop.runNext(t)
+	p1.complete(t, 0, nil)
+	p2.complete(t, 0, nil)
+	loop.runNext(t) // restore pass
+	p1.complete(t, 1, nil)
+	p2.complete(t, 1, errBoom)
+	if err := receivePass(t, result); !errors.Is(err, errBoom) {
+		t.Fatalf("error = %v, want restore failure", err)
+	}
+}
+
+func TestPassThroughAcquireDuringPendingRestore(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	firstFnRan := make(chan struct{})
+	releaseFn := make(chan struct{})
+	first := startPass(c, context.Background(), func() error {
+		close(firstFnRan)
+		<-releaseFn
+		return nil
+	})
+	loop.runNext(t) // suppress pass 1
+	p.complete(t, 0, nil)
+	waitSignal(t, firstFnRan, "first fn")
+	close(releaseFn)
+	loop.runNext(t) // restore pass 1, still unacknowledged
+	wantApplies(t, p, []bool{true, false})
+
+	// A new acquisition while the previous restore is in flight must
+	// re-suppress and wait for a fresh acknowledgment.
+	secondFnRan := make(chan struct{})
+	second := startPass(c, context.Background(), func() error {
+		close(secondFnRan)
+		return nil
+	})
+	loop.runNext(t) // suppress pass 2
+	wantApplies(t, p, []bool{true, false, true})
+	select {
+	case <-secondFnRan:
+		t.Fatal("fn ran before the new suppress pass was acknowledged")
+	default:
+	}
+	p.complete(t, 1, nil) // the superseded restore ack is stale and inert
+	select {
+	case <-secondFnRan:
+		t.Fatal("a stale restore ack finished the new session")
+	default:
+	}
+	p.complete(t, 2, nil)
+	waitSignal(t, secondFnRan, "second fn")
+	if err := receivePass(t, first); err != nil {
+		t.Fatalf("first PassThrough: %v", err)
+	}
+
+	loop.runNext(t) // restore pass 2
+	p.complete(t, 3, nil)
+	if err := receivePass(t, second); err != nil {
+		t.Fatalf("second PassThrough: %v", err)
+	}
+	wantApplies(t, p, []bool{true, false, true, false})
 }
 
 func TestPassThroughStaleAcknowledgment(t *testing.T) {
@@ -395,16 +469,12 @@ func TestPassThroughStaleAcknowledgment(t *testing.T) {
 		return nil
 	})
 	loop.runNext(t) // suppress pass reaches the old handler
-	if got := old.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("old applies = %v, want [true]", got)
-	}
+	wantApplies(t, old, []bool{true})
 
 	// Replacing the participant mid-apply re-pushes the intent to the new
 	// handler and makes the outstanding apply stale.
 	setPointer(t, s, current.handler)
-	if got := current.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("current applies = %v, want [true]", got)
-	}
+	wantApplies(t, current, []bool{true})
 
 	// A stale done is consumed without finishing the session or mutating
 	// state.
@@ -418,12 +488,8 @@ func TestPassThroughStaleAcknowledgment(t *testing.T) {
 	waitSignal(t, fnRan, "capture fn")
 
 	loop.runNext(t) // restore pass reaches the current handler only
-	if got := current.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("current applies = %v, want [true false]", got)
-	}
-	if got := old.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("old applies = %v, want [true]", got)
-	}
+	wantApplies(t, current, []bool{true, false})
+	wantApplies(t, old, []bool{true})
 	current.complete(t, 1, nil)
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
@@ -450,9 +516,7 @@ func TestPassThroughLateRegistration(t *testing.T) {
 	p2 := &fakePointer{}
 	s2 := registerTestSurface(t, c, func(bool) {})
 	setPointer(t, s2, p2.handler)
-	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("late participant applies = %v, want [true]", got)
-	}
+	wantApplies(t, p2, []bool{true})
 	p1.complete(t, 0, nil)
 	select {
 	case <-fnStarted:
@@ -467,21 +531,15 @@ func TestPassThroughLateRegistration(t *testing.T) {
 	p3 := &fakePointer{}
 	s3 := registerTestSurface(t, c, func(bool) {})
 	setPointer(t, s3, p3.handler)
-	if got := p3.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("post-barrier participant applies = %v, want [true]", got)
-	}
+	wantApplies(t, p3, []bool{true})
 	p3.complete(t, 0, nil)
 	close(releaseFn)
 
 	loop.runNext(t) // final restore reaches every suppressed participant
-	for i, p := range []*fakePointer{p1, p2, p3} {
-		if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-			t.Fatalf("participant %d applies = %v, want [true false]", i, got)
-		}
+	for _, p := range []*fakePointer{p1, p2, p3} {
+		wantApplies(t, p, []bool{true, false})
+		p.complete(t, 1, nil)
 	}
-	p1.complete(t, 1, nil)
-	p2.complete(t, 1, nil)
-	p3.complete(t, 1, nil)
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
 	}
@@ -512,12 +570,8 @@ func TestPassThroughUnregisterConsumesPendingApply(t *testing.T) {
 	p2.complete(t, 0, nil)
 
 	loop.runNext(t) // restore reaches only the live participant
-	if got := p1.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("live participant applies = %v, want [true false]", got)
-	}
-	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("unregistered participant applies = %v, want [true]", got)
-	}
+	wantApplies(t, p1, []bool{true, false})
+	wantApplies(t, p2, []bool{true})
 	p1.complete(t, 1, nil)
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
@@ -544,15 +598,14 @@ func TestPassThroughIndependentOfHideForCapture(t *testing.T) {
 		<-releasePassFn
 		return nil
 	})
+	loop.runNext(t) // pointer suppress pass first, so no FIFO assumption below
+	wantApplies(t, p, []bool{true})
+
 	hideFnRan := make(chan struct{})
 	hideResult := startHide(c, context.Background(), func() error {
 		close(hideFnRan)
 		return nil
 	})
-	loop.runNext(t) // pointer suppress pass, queued first
-	if got := p.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("pointer applies = %v, want [true]", got)
-	}
 	loop.runNext(t) // hide batch: unmap + compositor sync
 	waitSignal(t, hideFnRan, "hide fn")
 	loop.runNext(t) // hide release restores visibility
@@ -563,9 +616,7 @@ func TestPassThroughIndependentOfHideForCapture(t *testing.T) {
 		t.Fatalf("visibility changes = %v, want [false true]", got)
 	}
 	// Pointer suppression is untouched and still waits for its own acks.
-	if got := p.applied(); !slices.Equal(got, []bool{true}) {
-		t.Fatalf("pointer applies = %v, want [true]", got)
-	}
+	wantApplies(t, p, []bool{true})
 	select {
 	case <-passFnRan:
 		t.Fatal("pointer fn ran without acknowledgment")
@@ -576,9 +627,7 @@ func TestPassThroughIndependentOfHideForCapture(t *testing.T) {
 	waitSignal(t, passFnRan, "pass fn")
 	close(releasePassFn)
 	loop.runNext(t) // pointer restore
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("pointer applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 	p.complete(t, 1, nil)
 	if err := receivePass(t, passResult); err != nil {
 		t.Fatalf("PassThrough: %v", err)
@@ -696,7 +745,7 @@ func TestPointerSuppressed(t *testing.T) {
 		t.Fatal("not suppressed while PassThrough was acquiring")
 	}
 	p.complete(t, 0, nil)
-	if !<-suppressedInFn {
+	if !receiveWithin(t, suppressedInFn, "fn suppression state") {
 		t.Fatal("PointerSuppressed false inside fn")
 	}
 	loop.runNext(t)
@@ -759,9 +808,7 @@ func TestPassThroughSkipsNonParticipants(t *testing.T) {
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
 	}
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 }
 
 func TestPassThroughSynchronousAcknowledgment(t *testing.T) {
@@ -777,9 +824,7 @@ func TestPassThroughSynchronousAcknowledgment(t *testing.T) {
 	if err := c.PassThrough(context.Background(), func() error { return nil }); err != nil {
 		t.Fatalf("PassThrough: %v", err)
 	}
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 }
 
 func TestPassThroughNilFn(t *testing.T) {
@@ -797,7 +842,5 @@ func TestPassThroughNilFn(t *testing.T) {
 	if err := receivePass(t, result); err != nil {
 		t.Fatalf("PassThrough: %v", err)
 	}
-	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
-		t.Fatalf("applies = %v, want [true false]", got)
-	}
+	wantApplies(t, p, []bool{true, false})
 }
