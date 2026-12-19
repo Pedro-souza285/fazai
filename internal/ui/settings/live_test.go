@@ -540,6 +540,27 @@ func testLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Home did not focus the first row")
 	}
+	firstRow, secondRow := p.picker.rows[0], p.picker.rows[1]
+	if !pickerDispatchKey(t, p, gdk.KEY_Down, 0) {
+		t.Fatal("within-page Down was not handled")
+	}
+	if p.picker.page != 0 {
+		t.Fatalf("within-page Down went to page %d, want 0", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if p.picker.rows[0] != firstRow || p.picker.rows[1] != secondRow || !secondRow.btn.IsFocus() {
+		t.Error("within-page Down moved more than focus")
+	}
+	if !pickerDispatchKey(t, p, gdk.KEY_Up, 0) {
+		t.Fatal("within-page Up was not handled")
+	}
+	if p.picker.page != 0 {
+		t.Fatalf("within-page Up went to page %d, want 0", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if p.picker.rows[0] != firstRow || p.picker.rows[1] != secondRow || !firstRow.btn.IsFocus() {
+		t.Error("within-page Up moved more than focus")
+	}
 	if !pickerDispatchKey(t, p, gdk.KEY_Page_Down, 0) {
 		t.Fatal("Page Down was not handled")
 	}
@@ -572,7 +593,11 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireModelPressed(t, p, "vision-02")
 
 	// The paging buttons are keyboard-accessible controls; a boundary never leaves focus on
-	// a button it just disabled.
+	// a button it just disabled. Focus on the Next button is recorded before sensitivity
+	// changes and moved to the first row of the last page.
+	if !p.picker.next.GrabFocus() {
+		t.Fatal("the Next button did not take focus")
+	}
 	for i := 0; p.picker.page < 2; i++ {
 		if i >= 3 {
 			t.Fatalf("Next did not reach the last page: still page %d", p.picker.page)
@@ -582,6 +607,9 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireRowCount(t, p, 7)
 	if p.picker.next.Sensitive() || p.picker.next.IsFocus() {
 		t.Errorf("at the last page Next sensitive %v focused %v", p.picker.next.Sensitive(), p.picker.next.IsFocus())
+	}
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("the last Next left focus off the first row of the last page")
 	}
 	activate(t, w, "previous model page", p.picker.prev)
 	if p.picker.page != 1 {
@@ -789,6 +817,55 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireText(t, c, p, "light picker catalog status", p.picker.catalogStatus, style.Light.Base)
 	requireModelPressed(t, p, provider)
 	p.root.SetMarginEnd(0)
+
+	// An external settings change can reach the controller before its EvSettings event.
+	// Save rebases untouched fields from it while keeping the edited Language draft, then
+	// resyncs the widgets so the later echo has nothing left to fix.
+	ext := ctl.Controller.Settings()
+	ext.Agent = core.AgentCodex
+	ext.Model = "gpt-vision"
+	ext.Approvals = core.ApproveEverything
+	if err := ctl.Controller.UpdateSettings(ext); err != nil {
+		t.Fatal(err)
+	}
+	p.language.SetText("en-US")
+	if !p.save.Sensitive() {
+		t.Fatal("editing Language did not make the form dirty")
+	}
+	updates = ctl.updates
+	activate(t, w, "save over the external change", p.save)
+	if ctl.updates != updates+1 {
+		t.Fatalf("rebase save made %d updates, want %d", ctl.updates, updates+1)
+	}
+	stored = ctl.Controller.Settings()
+	if stored.Agent != core.AgentCodex || stored.Model != "gpt-vision" || stored.Approvals != core.ApproveEverything ||
+		stored.Language != "en-US" || stored.Effort != "high" {
+		t.Errorf("rebased save stored %+v, want Codex gpt-vision, every change, en-US and high effort", stored)
+	}
+	requirePressed(t, "rebased agent choice", p.agent, string(core.AgentCodex))
+	requirePressed(t, "rebased approval choice", p.approvals, string(core.ApproveEverything))
+	requirePressed(t, "effort after rebase", p.effort, "high")
+	if got := p.language.Text(); got != "en-US" {
+		t.Errorf("edited Language widget %q, want en-US", got)
+	}
+	if p.effortRow.Visible() != true || p.effortSep.Visible() != true {
+		t.Error("rebasing to Codex did not show the effort row")
+	}
+	requireRowCount(t, p, 1)
+	requireModelPressed(t, p, "gpt-vision")
+	if p.st.dirty() || p.save.Sensitive() || !p.status.Visible() || p.failure.Visible() {
+		t.Errorf("after rebase save: dirty %v Save %v Applied %v failure %v",
+			p.st.dirty(), p.save.Sensitive(), p.status.Visible(), p.failure.Visible())
+	}
+	p.Apply(core.Event{Kind: core.EvSettings})
+	requirePressed(t, "agent after echo", p.agent, string(core.AgentCodex))
+	requirePressed(t, "approvals after echo", p.approvals, string(core.ApproveEverything))
+	if got := p.language.Text(); got != "en-US" {
+		t.Errorf("Language after echo %q, want en-US", got)
+	}
+	requireRowCount(t, p, 1)
+	requireModelPressed(t, p, "gpt-vision")
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
 }
 
 // requireRequests asserts the exact model requests made, in order: repaints and cached
