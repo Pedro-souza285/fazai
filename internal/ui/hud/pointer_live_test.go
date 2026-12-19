@@ -10,6 +10,7 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
@@ -68,9 +69,36 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	diag := func(region layout.Rect, sx, sy int) string {
 		return hudPointerDiag(h, presses, seatCaps(), region, sx, sy)
 	}
+	m := h.model
+	apply := func(ev core.Event) {
+		m.Apply(ev)
+		h.Refresh()
+	}
+	const conv = "pointer-live"
+	const beforeID = "ap-pointer-before"
+	const suppressedID = "ap-pointer-suppressed"
+	ask := func(id string) {
+		m.Apply(core.Event{Kind: core.EvState, Conversation: conv, Turn: 1, State: core.StateWaiting})
+		m.Apply(core.Event{Kind: core.EvApprovalRequested, Conversation: conv, Turn: 1, Approval: &core.Approval{
+			ID: id, StepID: "step-" + id, Title: "Star this repository?",
+			Detail:  "Click “Star” on github.com/nathabonfim59/fazai",
+			Risk:    "Changes something on your GitHub account",
+			Expires: time.Now().Add(5 * time.Minute),
+		}})
+		h.Refresh()
+		l.settle(nil)
+		if h.scene.Shape != layout.Panel || !h.scene.HasApproval || !h.scene.Approval.Enabled || h.scene.Approval.ID != id {
+			t.Fatalf("approval %s scene %+v, want enabled waiting panel", id, h.scene)
+		}
+	}
 
-	island := layout.Scene{Shape: layout.Island, StateClass: "fazai-thinking", Label: "Thinking"}
-	l.show(island, nil)
+	// Real hudmodel transitions: a thinking turn shows the island, then a waiting
+	// approval opens the panel whose right extension holds the probe.
+	apply(core.Event{Kind: core.EvState, Conversation: conv, Turn: 1, State: core.StateThinking})
+	l.settle(nil)
+	if h.scene.Shape != layout.Island {
+		t.Fatalf("thinking scene shape %d, want island %d (%+v)", h.scene.Shape, layout.Island, h.scene)
+	}
 	requireHUDPlacement(t, h, env)
 	first := h.region
 	if first.Empty() {
@@ -87,9 +115,7 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	clickHUD(l, in, "HUD island baseline", islandPoint)
 	expectHUDPresses(l, &presses, 1, "HUD island baseline press", diag(first, baseX, baseY))
 
-	panel := layout.Scene{Shape: layout.Panel, StateClass: "fazai-error", Label: "Error", Close: true,
-		Error: "The request failed and the error panel is open."}
-	l.show(panel, nil)
+	ask(beforeID)
 	panelRegion := h.region
 	if panelRegion == first || panelRegion.W <= first.W {
 		t.Fatalf("HUD panel region %+v, want wider than island %+v", panelRegion, first)
@@ -129,16 +155,29 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 			probeX, first.X+first.W, first)
 	}
 	panelDiag := diag(panelRegion, probeX, probeY)
+	requireHUDAwayFromControls(t, h, probeX, probeY, panelDiag)
 	pick := requireHUDPick(t, h, probeX, probeY, "panel probe before suppression", panelDiag)
 	t.Logf("HUD stage panel control: surface=(%d,%d) on-screen=%+v panelScreen=%+v islandScreen=%+v pick=%s; %s",
 		probeX, probeY, probe, panelScreen, islandScreen, hudWidgetTag(pick), panelDiag)
 
-	// Control: the exact same panel point must hit before any suppression.
+	// Control: the exact same panel point must hit before any suppression and must not
+	// answer or dismiss the live question.
 	clickHUD(l, in, "HUD panel control before suppression", probe)
 	expectHUDPresses(l, &presses, 2, "HUD panel pre-suppression control press", panelDiag)
+	if v := m.View(); !v.HasApproval || v.Approval.ID != beforeID || !h.scene.Answerable(beforeID) {
+		t.Fatalf("control click changed the live approval: view approval %+v scene %+v; %s", v.Approval, h.scene, panelDiag)
+	}
 
-	// Return to the island so the old bounds are the island again before suppressing.
-	l.show(island, nil)
+	// Return to the island through real events so the old bounds are the island again
+	// before suppressing.
+	allowed := true
+	m.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: conv, Turn: 1, Approval: &core.Approval{ID: beforeID, Allowed: &allowed}})
+	m.Apply(core.Event{Kind: core.EvState, Conversation: conv, Turn: 1, State: core.StateThinking})
+	h.Refresh()
+	l.settle(nil)
+	if h.scene.Shape != layout.Island || h.scene.HasApproval {
+		t.Fatalf("remorph thinking scene %+v, want island without approval", h.scene)
+	}
 	islandAgain := h.region
 	islandAgainScreen := hudScreenRect(t, h, islandAgain)
 	t.Logf("HUD stage remorph island: region=%+v screen=%+v probe surface=(%d,%d) screen=(%d,%d); %s",
@@ -177,7 +216,7 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 		}
 	})
 
-	l.show(panel, nil)
+	ask(suppressedID)
 	moved := h.region
 	if moved == first || moved.W <= first.W {
 		t.Fatalf("HUD motion during suppression: region %+v, want wider than island %+v", moved, first)
@@ -199,6 +238,9 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	if presses != 2 {
 		t.Fatalf("HUD received %d presses while suppressed, want still 2; %s", presses, movedDiag)
 	}
+	if v := m.View(); !v.HasApproval || v.Approval.ID != suppressedID || !h.scene.Answerable(suppressedID) {
+		t.Fatalf("suppressed miss changed live approval: view %+v scene %+v; %s", v.Approval, h.scene, movedDiag)
+	}
 	t.Logf("HUD stage restore release: %s", movedDiag)
 	close(release)
 	var passErr error
@@ -218,6 +260,9 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	t.Logf("HUD stage restored probe: %s", diag(h.region, probeX, probeY))
 	clickHUD(l, in, "HUD restored panel probe", probe)
 	expectHUDPresses(l, &presses, 3, "HUD restored newest-region press", diag(h.region, probeX, probeY))
+	if v := m.View(); !v.HasApproval || v.Approval.ID != suppressedID || !h.scene.Answerable(suppressedID) {
+		t.Fatalf("restored click changed live approval: view %+v scene %+v; %s", v.Approval, h.scene, diag(h.region, probeX, probeY))
+	}
 }
 
 func gtkPressCounter(h *HUD, presses *int) (*gtk.GestureClick, coreglib.SignalHandle) {
@@ -270,6 +315,31 @@ func requireHUDPlacement(t *testing.T, h *HUD, env uitest.OutputEnv) {
 	}
 	if p.Monitor.Scale() != want.Scale {
 		t.Fatalf("the HUD monitor scale is %v, want %v", p.Monitor.Scale(), want.Scale)
+	}
+}
+
+// requireHUDAwayFromControls fails if the surface-local probe lies on any mapped control.
+func requireHUDAwayFromControls(t *testing.T, h *HUD, x, y int, diag string) {
+	t.Helper()
+	for _, c := range []struct {
+		name string
+		b    *gtk.Button
+	}{
+		{"deny", h.w.deny}, {"allow", h.w.allow}, {"close", h.w.close},
+		{"stop", h.w.stop}, {"resume", h.w.resume}, {"expand", h.w.expand},
+	} {
+		if c.b == nil || !c.b.Mapped() {
+			continue
+		}
+		r, ok := c.b.ComputeBounds(h.w.win)
+		if !ok || r.Width() <= 0 || r.Height() <= 0 {
+			continue
+		}
+		if float64(x) >= float64(r.X()) && float64(x) < float64(r.X()+r.Width()) &&
+			float64(y) >= float64(r.Y()) && float64(y) < float64(r.Y()+r.Height()) {
+			t.Fatalf("probe surface (%d,%d) hits %s control at %.1f,%.1f %.1fx%.1f; %s",
+				x, y, c.name, float64(r.X()), float64(r.Y()), float64(r.Width()), float64(r.Height()), diag)
+		}
 	}
 }
 
