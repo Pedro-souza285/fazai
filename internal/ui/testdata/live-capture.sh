@@ -231,8 +231,10 @@ if [[ $mode == tests || $mode == both ]]; then
 		-test.coverprofile="$cover_prof" >"$test_log" 2>&1 || test_status=$?
 	cat "$test_log"
 	if [[ -s $cover_prof ]]; then
-		echo "live-capture: coverage (internal/ui + internal/ui/hud):" >&2
-		go tool cover -func="$cover_prof" >&2 || true
+		# Boat merges stdout+stderr by read timing: keep this on stdout so it
+		# can't split a PNG base64 line still draining from the pipe.
+		echo "live-capture: coverage (internal/ui + internal/ui/hud):"
+		go tool cover -func="$cover_prof" 2>&1 || true
 	fi
 	# Export captured scenes even when the test binary fails so diagnostics
 	# survive; a failed export fails the run after the rest was emitted.
@@ -265,8 +267,10 @@ if [[ $mode == widgets || $mode == both ]]; then
 		-test.coverprofile="$widgets_cover" >"$widgets_log" 2>&1 || widgets_status=$?
 	cat "$widgets_log"
 	if [[ -s $widgets_cover ]]; then
-		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows + TestReplyHeights):" >&2
-		go tool cover -func="$widgets_cover" >&2 || true
+		# Same fd as the widget PNG blocks cat'ed above: a stderr line here
+		# landed inside base64 at byte 48173 on Boat and broke extraction.
+		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows + TestReplyHeights):"
+		go tool cover -func="$widgets_cover" 2>&1 || true
 	fi
 	((widgets_status == 0)) || die "live widget tests failed (exit $widgets_status)"
 	missing=""
