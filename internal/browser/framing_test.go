@@ -297,6 +297,10 @@ func TestFramingReadUTF8AndJSONValidation(t *testing.T) {
 		{"unterminated object", []byte(`{"a":`), "JSON"},
 		{"whitespace only", []byte(" \n\t "), "JSON object"},
 		{"leading comment", []byte(`/*x*/{"a":1}`), "JSON object"},
+		{"leading NBSP", []byte("\u00a0{\"a\":1}"), "JSON object"},
+		{"trailing NBSP", []byte("{\"a\":1}\u00a0"), "JSON"},
+		{"leading vertical tab", []byte("\v{\"a\":1}"), "JSON object"},
+		{"trailing vertical tab", []byte("{\"a\":1}\v"), "JSON"},
 		{"invalid utf8", []byte{'{', '"', 'a', '"', ':', '"', 0xff, '"', '}'}, "UTF-8"},
 		{"invalid utf8 scalar", []byte{0xff}, "UTF-8"},
 	}
@@ -317,7 +321,7 @@ func TestFramingReadUTF8AndJSONValidation(t *testing.T) {
 
 	valid := [][]byte{
 		[]byte(`{}`),
-		[]byte("  {\"a\":1}\n"),
+		[]byte(" \t\r\n{\"a\":1}\n\t "),
 		[]byte(`{"text":"olá 東京 🚀"}`),
 		[]byte(`{"nested":{"x":[true,null,1.5]}}`),
 	}

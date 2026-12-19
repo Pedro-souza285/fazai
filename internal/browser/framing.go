@@ -1,7 +1,6 @@
 package browser
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -83,17 +82,27 @@ func writeNativeFrame(out io.Writer, message any, limit int) error {
 }
 
 // validateJSONObject rejects scalars, arrays, null, invalid JSON and trailing data, accepting only
-// one complete JSON object with optional surrounding whitespace.
+// one complete JSON object with optional JSON whitespace (space, tab, CR, LF) around it.
 func validateJSONObject(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	i := 0
+	for i < len(data) && isJSONWhitespace(data[i]) {
+		i++
+	}
+	if i == len(data) || data[i] != '{' {
 		return errors.New("expected a single JSON object")
 	}
+	if json.Valid(data) {
+		return nil
+	}
 	var object map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &object); err != nil {
+	if err := json.Unmarshal(data, &object); err != nil {
 		return err
 	}
-	return nil
+	return errors.New("invalid JSON")
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func writeFull(out io.Writer, p []byte) error {
