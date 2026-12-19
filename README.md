@@ -97,6 +97,11 @@ HUD cancels the current turn (or bind `fazai ctl cancel` to a key, see
 
 `FAZAI_SOCKET` overrides the daemon socket (`$XDG_RUNTIME_DIR/fazai/fazai.sock`).
 
+Debug logs: the UI logs through GLib, so its DEBUG lines appear only with
+`G_MESSAGES_DEBUG=all` (e.g. `G_MESSAGES_DEBUG=all fazai daemon`, or
+`systemctl --user edit fazai` and add `Environment=G_MESSAGES_DEBUG=all`; then
+`journalctl --user -u fazai -f`).
+
 ## Safety
 
 - Touching your own mouse or keyboard pauses the agent immediately; Esc cancels.
