@@ -16,13 +16,13 @@ import (
 // next newline so the stream resynchronizes.
 const MaxMessageBytes = 8 << 20
 
+// ProtocolVersion is the newest supported MCP revision.
+const ProtocolVersion = "2025-11-25"
+
 // supportedVersions lists the MCP protocol revisions this subset implements,
 // newest first. An initialize requesting one is echoed; anything else gets the
 // newest supported revision back.
-var supportedVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
-
-// ProtocolVersion is the newest supported revision.
-const ProtocolVersion = "2025-11-25"
+var supportedVersions = []string{ProtocolVersion, "2025-06-18", "2025-03-26", "2024-11-05"}
 
 // ServerVersion is reported in serverInfo; cmd/fazai sets the build version.
 var ServerVersion = "dev"
@@ -31,13 +31,14 @@ var errTooLong = errors.New("message exceeds the 8 MiB limit")
 
 // Serve speaks MCP JSON-RPC over newline-delimited in/out until EOF or ctx.
 // Requests are handled concurrently; replies are serialized on out. Nothing is
-// written to out but replies, and nothing is logged. If in is an io.Closer it
-// is closed when ctx ends so a blocked read wakes up.
-func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) error {
+// written to out but replies, and nothing is logged. A closable in is closed on
+// ctx end so a blocked read wakes up; a closable out is closed at shutdown so a
+// blocked reply write wakes and its failure is returned.
+func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &server{
 		ctx: ctx, in: bufio.NewReaderSize(in, 64<<10), cancel: cancel,
-		enc: json.NewEncoder(out), proxy: proxy, pending: map[string]context.CancelFunc{},
+		enc: json.NewEncoder(out), proxy: proxy, pending: map[string]*pendingCall{},
 	}
 	if c, ok := in.(io.Closer); ok {
 		done := make(chan struct{})
@@ -51,31 +52,37 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) error 
 		}()
 	}
 	// Cancel in-flight calls before waiting for them: a blocked call (e.g. an
-	// approval wait) must not hold Serve open after the client is gone.
+	// approval wait) must not hold Serve open after the client is gone. Closing
+	// a closable out wakes a blocked reply write; its failure is then reported.
 	defer func() {
 		cancel()
+		if c, ok := out.(io.Closer); ok {
+			_ = c.Close()
+		}
 		s.wg.Wait()
+		if werr := s.writeFailure(); werr != nil && err == nil {
+			err = werr
+		}
 	}()
 	for {
-		line, err := s.readLine()
-		if errors.Is(err, errTooLong) {
+		line, rerr := s.readLine()
+		if errors.Is(rerr, errTooLong) {
 			s.writeErr(nil, codeInvalidRequest, errTooLong.Error())
 			continue
 		}
 		if len(bytes.TrimSpace(line)) > 0 {
 			s.dispatch(line)
 		}
-		if err != nil {
-			if werr := s.writeFailure(); werr != nil {
-				return werr
-			}
-			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) || ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("mcp: read: %w", err)
+			return fmt.Errorf("mcp: read: %w", rerr)
 		}
 	}
 }
+
+type pendingCall struct{ cancel context.CancelFunc }
 
 type server struct {
 	ctx    context.Context
@@ -88,9 +95,9 @@ type server struct {
 	wg     sync.WaitGroup
 
 	mu          sync.Mutex
-	pending     map[string]context.CancelFunc // request id → cancel, for notifications/cancelled
-	seenInit    bool                          // initialize was answered
-	initialized bool                          // notifications/initialized arrived
+	pending     map[string]*pendingCall // canonical request id → in-flight call
+	seenInit    bool                    // initialize was answered
+	initialized bool                    // notifications/initialized arrived after initialize
 }
 
 // readLine returns one line, resyncing past an oversize one with errTooLong.
@@ -139,77 +146,113 @@ func (s *server) dispatch(line []byte) {
 		s.writeErr(nil, codeInvalidRequest, "not a JSON-RPC 2.0 request")
 		return
 	}
-	if len(req.ID) == 0 || strings.HasPrefix(req.Method, "notifications/") {
-		// Recognized notifications act, never reply; anything else without an
-		// id (including request-shaped tools/call) has no effect.
+	if len(req.ID) == 0 {
+		// No id means a notification: recognized ones act, anything else
+		// (including request-shaped tools/call) has no effect and no reply.
 		s.handleNotify(&req)
 		return
 	}
-	if !validID(req.ID) {
+	key, ok := canonicalID(req.ID)
+	if !ok {
 		s.writeErr(nil, codeInvalidRequest, "id must be a string or integer")
 		return
 	}
+	if strings.HasPrefix(req.Method, "notifications/") {
+		s.writeErr(req.ID, codeInvalidRequest, "notification methods take no id")
+		return
+	}
 	hctx, cancel := context.WithCancel(s.ctx)
-	key := string(req.ID)
+	pc := &pendingCall{cancel: cancel}
 	s.mu.Lock()
-	s.pending[key] = cancel
+	if s.pending[key] != nil {
+		s.mu.Unlock()
+		cancel()
+		s.writeErr(req.ID, codeInvalidRequest, "duplicate request id")
+		return
+	}
+	s.pending[key] = pc
 	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			s.mu.Lock()
+		defer cancel()
+		resp := s.respond(hctx, &req)
+		// Free the id before replying so a client may reuse it as soon as it
+		// receives the response.
+		s.mu.Lock()
+		if s.pending[key] == pc {
 			delete(s.pending, key)
-			s.mu.Unlock()
-			cancel()
-		}()
-		s.handle(hctx, &req)
+		}
+		s.mu.Unlock()
+		s.write(resp)
 	}()
 }
 
-// validID accepts only the JSON-RPC id shapes: a string or an integer literal.
-func validID(id json.RawMessage) bool {
+// canonicalID validates an id (string or integer literal only) and returns its
+// canonical key: decoded string contents, normalized integer digits. The raw
+// bytes still go on the wire.
+func canonicalID(id json.RawMessage) (string, bool) {
 	id = bytes.TrimSpace(id)
 	if len(id) == 0 {
-		return false
+		return "", false
 	}
 	if id[0] == '"' {
 		var v string
-		return json.Unmarshal(id, &v) == nil
+		if json.Unmarshal(id, &v) != nil {
+			return "", false
+		}
+		return "s:" + v, true
 	}
 	var n json.Number
 	dec := json.NewDecoder(bytes.NewReader(id))
 	dec.UseNumber()
 	if err := dec.Decode(&n); err != nil || n == "" {
-		return false
+		return "", false
 	}
-	return !strings.ContainsAny(n.String(), ".eE")
+	lit := n.String()
+	if strings.ContainsAny(lit, ".eE") {
+		return "", false
+	}
+	// Normalize: -0 is 0; JSON numbers can't carry other ambiguous spellings.
+	neg := strings.HasPrefix(lit, "-")
+	digits := strings.TrimLeft(lit, "-0")
+	if digits == "" {
+		return "n:0", true
+	}
+	if neg {
+		return "n:-" + digits, true
+	}
+	return "n:" + digits, true
 }
 
 // handleNotify runs recognized notifications synchronously so initialized
-// ordering is guaranteed before later requests. Unknown or request-shaped
-// methods sent without an id have no effect.
+// ordering is guaranteed before later requests. Unknown methods do nothing.
 func (s *server) handleNotify(req *request) {
 	switch req.Method {
 	case "notifications/initialized":
 		s.mu.Lock()
-		s.initialized = true
+		if s.seenInit {
+			s.initialized = true
+		}
 		s.mu.Unlock()
 	case "notifications/cancelled":
 		var p struct {
 			RequestID json.RawMessage `json:"requestId"`
 		}
-		if json.Unmarshal(req.Params, &p) == nil && len(p.RequestID) > 0 {
+		if json.Unmarshal(req.Params, &p) != nil {
+			return
+		}
+		if key, ok := canonicalID(p.RequestID); ok {
 			s.mu.Lock()
-			if cancel := s.pending[string(p.RequestID)]; cancel != nil {
-				cancel()
+			if pc := s.pending[key]; pc != nil {
+				pc.cancel()
 			}
 			s.mu.Unlock()
 		}
 	}
 }
 
-func (s *server) handle(ctx context.Context, req *request) {
+func (s *server) respond(ctx context.Context, req *request) response {
 	var res any
 	var rerr *rpcError
 	switch req.Method {
@@ -260,7 +303,10 @@ func (s *server) handle(ctx context.Context, req *request) {
 	default:
 		rerr = &rpcError{codeMethodNotFound, "unknown method " + req.Method}
 	}
-	s.write(response{JSONRPC: jsonrpcVersion, ID: req.ID, Result: res, Error: rerr})
+	if rerr != nil {
+		res = nil // a response carries result XOR error, never both
+	}
+	return response{JSONRPC: jsonrpcVersion, ID: req.ID, Result: res, Error: rerr}
 }
 
 func (s *server) isInitialized() bool {

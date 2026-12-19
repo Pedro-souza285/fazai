@@ -47,6 +47,11 @@ func (p *IPCProxy) ListTools(ctx context.Context) ([]Tool, error) {
 }
 
 func (p *IPCProxy) CallTool(ctx context.Context, params CallParams) (CallResult, error) {
+	// Admit nothing pre-canceled: *ipc.Client would still write the request,
+	// and a call that never left has nothing to cancel.
+	if err := ctx.Err(); err != nil {
+		return CallResult{}, err
+	}
 	params.Session = p.session
 	params.RequestID = rand.Text()
 	var res CallResult

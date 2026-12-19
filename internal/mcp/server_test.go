@@ -306,6 +306,23 @@ func TestInitializeValidation(t *testing.T) {
 	}
 }
 
+func TestResponseCarriesResultXORError(t *testing.T) {
+	c, _, _ := newClient(t, &fakeProxy{})
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+	r := c.recv(t)
+	if r.Error == nil {
+		t.Fatal("expected error")
+	}
+	if len(r.Result) != 0 {
+		t.Fatalf("error response also carried result: %s", r.Result)
+	}
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "initialize",
+		"params": map[string]any{"protocolVersion": ProtocolVersion, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "x", "version": "0"}}})
+	if r := c.recv(t); r.Error != nil || len(r.Result) == 0 {
+		t.Fatalf("success response: error = %+v result = %s", r.Error, r.Result)
+	}
+}
+
 func TestToolsRequireInitialized(t *testing.T) {
 	fp := &fakeProxy{tools: []Tool{{Name: "click", InputSchema: json.RawMessage(`{}`)}}}
 	c, _, _ := newClient(t, fp)
@@ -328,10 +345,46 @@ func TestToolsRequireInitialized(t *testing.T) {
 		t.Fatal("proxy ran before initialized")
 	}
 
+	// An initialized notification sent before initialize unlocks nothing.
+	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	if r := c.callTool(t, 4, "click", map[string]any{}); r.Error == nil || r.Error.Code != codeNotInitialized {
+		t.Fatalf("tools/call after premature initialized: %+v", r.Error)
+	}
+
 	c.handshake(t)
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
 	if r := c.recv(t); r.Error != nil {
 		t.Fatalf("tools/list post-init: %+v", r.Error)
+	}
+}
+
+func TestNotificationMethodWithIDRejected(t *testing.T) {
+	c, _, _ := newClient(t, &fakeProxy{})
+	c.handshake(t)
+
+	// A notification method carrying an id is an invalid request and is never
+	// executed.
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":77,"method":"notifications/initialized"}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "77" {
+		t.Fatalf("id-bearing notification: error = %+v id %s", r.Error, r.ID)
+	}
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":78,"method":"notifications/cancelled","params":{"requestId":78}}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest {
+		t.Fatalf("id-bearing cancelled: error = %+v", r.Error)
+	}
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":{},"method":"notifications/initialized"}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "null" {
+		t.Fatalf("invalid-id notification: error = %+v id %s", r.Error, r.ID)
+	}
+
+	// On a fresh client, an id-bearing initialized still unlocks nothing.
+	c2, _, _ := newClient(t, &fakeProxy{})
+	c2.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}`)
+	if r := c2.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest {
+		t.Fatalf("fresh client: error = %+v", r.Error)
+	}
+	if r := c2.callTool(t, 2, "click", map[string]any{}); r.Error == nil || r.Error.Code != codeNotInitialized {
+		t.Fatalf("tools/call: %+v", r.Error)
 	}
 }
 
@@ -677,6 +730,87 @@ func TestCancelledNotification(t *testing.T) {
 	}
 }
 
+func TestDuplicateRequestIDRejected(t *testing.T) {
+	release := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
+		select {
+		case <-ctx.Done():
+			return CallResult{}, ctx.Err()
+		case <-release:
+			return CallResult{Content: []Content{{Type: "text", Text: "first"}}}, nil
+		}
+	}}
+	c, _, _ := newClient(t, fp)
+	c.handshake(t)
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	fp.waitCalls(t, 1)
+	// Same id while the first is still in flight: rejected, no hijack.
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "5" {
+		t.Fatalf("duplicate id: error = %+v id %s", r.Error, r.ID)
+	}
+	if fp.callCount() != 1 {
+		t.Fatalf("duplicate spawned a second call: %d", fp.callCount())
+	}
+	release <- struct{}{}
+	r := c.recv(t)
+	var res CallResult
+	if err := json.Unmarshal(r.Result, &res); err != nil || res.Content[0].Text != "first" {
+		t.Fatalf("first call result = %s %v", r.Result, err)
+	}
+	// The id is free again after the first completes; a closed release lets
+	// any later call return at once.
+	close(release)
+	released = true
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	r = c.recv(t)
+	res = CallResult{}
+	if err := json.Unmarshal(r.Result, &res); err != nil || res.Content[0].Text != "first" {
+		t.Fatalf("reused id result = %s %v", r.Result, err)
+	}
+}
+
+func TestCancelledByAlternateIDForms(t *testing.T) {
+	release := make(chan struct{})
+	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
+		select {
+		case <-ctx.Done():
+			return CallResult{}, ctx.Err()
+		case <-release:
+			return CallResult{Content: []Content{{Type: "text", Text: "late"}}}, nil
+		}
+	}}
+	c, _, _ := newClient(t, fp)
+	defer close(release)
+	c.handshake(t)
+
+	// String id canceled through a different JSON escape of the same string.
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":"x","method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	fp.waitCalls(t, 1)
+	c.sendRaw(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\u0078"}}`)
+	r := c.recv(t)
+	var res CallResult
+	if err := json.Unmarshal(r.Result, &res); err != nil || !res.IsError {
+		t.Fatalf("escaped cancel: %s %v", r.Result, err)
+	}
+
+	// Integer id canceled through -0, the canonical same value.
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	fp.waitCalls(t, 2)
+	c.sendRaw(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":-0}}`)
+	r = c.recv(t)
+	res = CallResult{}
+	if err := json.Unmarshal(r.Result, &res); err != nil || !res.IsError {
+		t.Fatalf("-0 cancel: %s %v", r.Result, err)
+	}
+}
+
 func TestBlockedCallEndsOnEOF(t *testing.T) {
 	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
 		<-ctx.Done() // blocked like an approval wait
@@ -689,8 +823,10 @@ func TestBlockedCallEndsOnEOF(t *testing.T) {
 	_ = c.w.Close() // client EOF while a call is still in flight
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("Serve = %v", err)
+		// The canceled call's reply write lands on a closed pipe: a genuine
+		// write failure, not a silent nil.
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve hung with a blocked call after EOF")
@@ -706,15 +842,38 @@ func TestBlockedCallEndsOnCancel(t *testing.T) {
 	c.handshake(t)
 	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
 	fp.waitCalls(t, 1)
+	_ = c.r.Close() // responses can no longer be written
 	cancel()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("Serve = %v", err)
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve hung with a blocked call after cancel")
 	}
+}
+
+func TestBlockedWriterWokenOnEOF(t *testing.T) {
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe() // nobody ever reads cliIn
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), srvIn, srvOut, &fakeProxy{}) }()
+	if _, err := cliOut.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	// The ping reply blocks on the unread pipe. EOF must wake it and surface
+	// the write failure instead of returning nil.
+	_ = cliOut.Close()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve hung on a blocked writer after EOF")
+	}
+	_ = cliIn.Close()
 }
 
 func TestWriteFailureStopsServe(t *testing.T) {

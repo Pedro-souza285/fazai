@@ -254,6 +254,19 @@ func TestCancelSentOnContextCancel(t *testing.T) {
 	}
 }
 
+func TestPreCanceledCallToolAdmitsNothing(t *testing.T) {
+	fc := &fakeCaller{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := NewIPCProxy(fc, "s").CallTool(ctx, CallParams{Name: "x"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := fc.calls; len(got) != 0 {
+		t.Fatalf("pre-canceled ctx still sent %d calls", len(got))
+	}
+}
+
 func TestNoCancelOnSuccessOrPlainError(t *testing.T) {
 	fc := &fakeCaller{result: json.RawMessage(`{"content":[]}`)}
 	p := NewIPCProxy(fc, "s")
