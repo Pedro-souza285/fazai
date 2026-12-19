@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,9 +32,6 @@ const (
 	pulseDelay = 300 * time.Millisecond
 )
 
-// CommandRunner runs a shell command for the run_command tool (M2; not registered yet).
-type CommandRunner func(ctx context.Context, command string) (string, error)
-
 // Dependencies are the desktop services tools act through. Overlay may be nil (no drawing);
 // Screen, Input and Windows are required by their tools and fail clearly when absent.
 type Dependencies struct {
@@ -41,9 +39,6 @@ type Dependencies struct {
 	Input   desktop.Input
 	Windows desktop.Windows
 	Overlay core.Overlay
-
-	A11y   desktop.A11y  // reserved for M2 tools
-	Runner CommandRunner // reserved for run_command (M2)
 
 	// ShowOverlay reports whether pulse markers should be drawn (Settings.ShowOverlay).
 	// Nil means always draw. The pre-input delay happens either way.
@@ -64,8 +59,10 @@ type Prepared struct {
 // shot is the retained metadata of one output's last screenshot: enough to map image pixels back
 // to logical coordinates and to detect geometry changes. The pixels themselves are never kept.
 type shot struct {
-	rect desktop.Rect // output logical rectangle at capture time
-	w, h int          // scaled image pixels
+	rect  desktop.Rect // output logical rectangle at capture time
+	scale float64      // output scale at capture time
+	w, h  int          // scaled image pixels
+	rev   uint64       // bump on every recorded screenshot; supersedes earlier shots
 }
 
 func (s shot) toLogical(x, y float64) desktop.Point {
@@ -73,6 +70,14 @@ func (s shot) toLogical(x, y float64) desktop.Point {
 		X: s.rect.X + x*s.rect.W/float64(s.w),
 		Y: s.rect.Y + y*s.rect.H/float64(s.h),
 	}
+}
+
+// ground is a prepared call's grounding: which output's screenshot it used and the registry
+// generation it was prepared in. A Reset or a newer screenshot invalidates it.
+type ground struct {
+	out string
+	s   shot
+	gen uint64
 }
 
 // Registry holds the tool definitions and the per-output screenshot map.
@@ -86,10 +91,13 @@ type Registry struct {
 	mu    sync.Mutex
 	shots map[string]shot
 	last  string // most recently captured output name
+	gen   uint64 // bumps on Reset
+	rev   uint64 // bumps on every recorded shot
 }
 
 // New builds the registry. The screenshot map starts empty: input tools require a screenshot of
-// the target output first.
+// the target output first. Tool schemas are precomputed here; a tool whose schema fails to build
+// is skipped by List and errors in Prepare.
 func New(deps Dependencies) *Registry {
 	if deps.Overlay == nil {
 		deps.Overlay = core.NopOverlay{}
@@ -101,26 +109,40 @@ func New(deps Dependencies) *Registry {
 		shots:  map[string]shot{},
 	}
 	for _, d := range toolDefs() {
+		raw, err := buildSchema(d)
+		if err != nil {
+			d.schemaErr = err
+		} else {
+			d.schemaJSON = raw
+		}
 		r.defs = append(r.defs, d)
 		r.byName[d.name] = d
 	}
 	return r
 }
 
-// Reset drops the screenshot map. The orchestrator calls it on conversation reset so coordinates
-// from a previous conversation can never steer new input.
+// Reset drops the screenshot map and bumps the generation, so calls prepared before a
+// conversation reset can never inject input afterwards.
 func (r *Registry) Reset() {
 	r.mu.Lock()
 	r.shots = map[string]shot{}
 	r.last = ""
+	r.gen++
 	r.mu.Unlock()
 }
 
-// List returns the MCP tool descriptors in registration order.
+// List returns fresh MCP tool descriptors in registration order.
 func (r *Registry) List() []mcp.Tool {
 	out := make([]mcp.Tool, 0, len(r.defs))
 	for _, d := range r.defs {
-		out = append(out, mcp.Tool{Name: d.name, Description: d.desc, InputSchema: d.schema()})
+		if d.schemaErr != nil {
+			continue
+		}
+		out = append(out, mcp.Tool{
+			Name:        d.name,
+			Description: d.desc,
+			InputSchema: append(json.RawMessage(nil), d.schemaJSON...),
+		})
 	}
 	return out
 }
@@ -132,11 +154,14 @@ func (r *Registry) Prepare(ctx context.Context, name string, raw json.RawMessage
 	if !ok {
 		return Prepared{}, fmt.Errorf("tools: unknown tool %q", name)
 	}
+	if d.schemaErr != nil {
+		return Prepared{}, fmt.Errorf("tools: %s: %w", name, d.schemaErr)
+	}
 	args, err := d.decode(raw)
 	if err != nil {
 		return Prepared{}, err
 	}
-	if argBool(args, "consequential") && argStr(args, "detail") == "" {
+	if argBool(args, "consequential") && strings.TrimSpace(argStr(args, "detail")) == "" {
 		return Prepared{}, fmt.Errorf("tools: %s: \"detail\" is required when \"consequential\" is true", name)
 	}
 	p, err := d.prepare(r, ctx, args)
@@ -163,19 +188,42 @@ func (r *Registry) shotOutput(args map[string]any) (string, error) {
 	return r.last, nil
 }
 
-// shotFor returns the stored screenshot of output name.
-func (r *Registry) shotFor(name string) (shot, error) {
+// shotFor returns the stored screenshot of output name and the current generation.
+func (r *Registry) shotFor(name string) (shot, uint64, error) {
 	r.mu.Lock()
 	s, ok := r.shots[name]
+	gen := r.gen
 	r.mu.Unlock()
 	if !ok {
-		return shot{}, fmt.Errorf("tools: no screenshot of output %q yet; call screenshot first", name)
+		return shot{}, 0, fmt.Errorf("tools: no screenshot of output %q yet; call screenshot first", name)
 	}
-	return s, nil
+	return s, gen, nil
 }
 
-// ground maps image pixel (x,y) of the stored screenshot of output name to logical coordinates.
-func ground(s shot, name string, x, y float64) (desktop.Point, error) {
+func (r *Registry) generation() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gen
+}
+
+// recordShot stores the capture metadata of a screenshot run. If the registry was reset while
+// the capture was in flight the map is not repopulated: the new conversation must screenshot
+// again.
+func (r *Registry) recordShot(gen uint64, name string, s shot) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if gen != r.gen {
+		return
+	}
+	r.rev++
+	s.rev = r.rev
+	r.shots[name] = s
+	r.last = name
+}
+
+// groundPixel maps image pixel (x,y) of the stored screenshot of output name to logical
+// coordinates, validating finite bounds; it never clamps.
+func groundPixel(s shot, name string, x, y float64) (desktop.Point, error) {
 	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
 		return desktop.Point{}, fmt.Errorf("tools: coordinates must be finite, got (%v, %v)", x, y)
 	}
@@ -185,9 +233,20 @@ func ground(s shot, name string, x, y float64) (desktop.Point, error) {
 	return s.toLogical(x, y), nil
 }
 
-// checkGeom confirms the output still exists and its logical rectangle matches the screenshot's;
-// a mismatch means the image is stale and must not steer input.
-func (r *Registry) checkGeom(ctx context.Context, name string, want desktop.Rect) error {
+// verifyTarget confirms a prepared call's grounding is still valid at effect time: the
+// conversation was not reset, no newer screenshot superseded the shot, and the output's logical
+// rectangle and scale still match what the image showed.
+func (r *Registry) verifyTarget(ctx context.Context, g ground) error {
+	r.mu.Lock()
+	reset := g.gen != r.gen
+	cur, ok := r.shots[g.out]
+	r.mu.Unlock()
+	if reset {
+		return errors.New("tools: conversation reset since this call was prepared; prepare again")
+	}
+	if !ok || cur.rev != g.s.rev {
+		return fmt.Errorf("tools: screenshot of %q changed since this call was prepared; call screenshot again", g.out)
+	}
 	if r.deps.Screen == nil {
 		return errors.New("tools: screen is unavailable")
 	}
@@ -196,18 +255,18 @@ func (r *Registry) checkGeom(ctx context.Context, name string, want desktop.Rect
 		return fmt.Errorf("tools: list outputs: %w", err)
 	}
 	for _, o := range outs {
-		if o.Name == name {
-			if o.Logical != want {
-				return fmt.Errorf("tools: output %q moved since the screenshot; take a new one", name)
+		if o.Name == g.out {
+			if o.Logical != g.s.rect || o.Scale != g.s.scale {
+				return fmt.Errorf("tools: output %q moved or rescaled since the screenshot; take a new one", g.out)
 			}
 			return nil
 		}
 	}
-	return fmt.Errorf("tools: output %q is gone; take a new screenshot", name)
+	return fmt.Errorf("tools: output %q is gone; take a new screenshot", g.out)
 }
 
 // beforeInput shows the pulse marker (when enabled) and waits the pre-input delay, cancelable by
-// ctx. It is the last checkpoint before any effect: after it returns nil the input is sent.
+// ctx. After the timer fires the context is checked once more.
 func (r *Registry) beforeInput(ctx context.Context, target *desktop.Point, kind core.PulseKind) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -215,28 +274,18 @@ func (r *Registry) beforeInput(ctx context.Context, target *desktop.Point, kind 
 	if target != nil && r.showOverlay() {
 		r.deps.Overlay.Pulse(*target, kind)
 	}
-	if r.delay <= 0 {
-		return ctx.Err()
-	}
 	t := time.NewTimer(r.delay)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-t.C:
-		return nil
+		return ctx.Err()
 	}
 }
 
 func (r *Registry) showOverlay() bool {
 	return r.deps.ShowOverlay == nil || r.deps.ShowOverlay()
-}
-
-func (r *Registry) recordShot(name string, s shot) {
-	r.mu.Lock()
-	r.shots[name] = s
-	r.last = name
-	r.mu.Unlock()
 }
 
 // textResult wraps a single text block.

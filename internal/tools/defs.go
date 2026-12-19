@@ -9,11 +9,11 @@ import (
 func toolDefs() []*toolDef {
 	return []*toolDef{
 		screenshotDef(),
-		clickDef("click", "Clicking", "Clicked", core.PulseClick, desktop.ButtonLeft, 1,
+		clickDef("click", "Clicking", "Clicked", "left click", core.PulseClick, desktop.ButtonLeft, 1,
 			"Click the left button at a point. Coordinates are pixels in the output's last screenshot."),
-		clickDef("double_click", "Double-clicking", "Double-clicked", core.PulseDouble, desktop.ButtonLeft, 2,
+		clickDef("double_click", "Double-clicking", "Double-clicked", "double click", core.PulseDouble, desktop.ButtonLeft, 2,
 			"Double-click the left button at a point. Coordinates are pixels in the output's last screenshot."),
-		clickDef("right_click", "Right-clicking", "Right-clicked", core.PulseRight, desktop.ButtonRight, 1,
+		clickDef("right_click", "Right-clicking", "Right-clicked", "right click", core.PulseRight, desktop.ButtonRight, 1,
 			"Click the right button at a point. Coordinates are pixels in the output's last screenshot."),
 		moveDef(),
 		dragDef(),

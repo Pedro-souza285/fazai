@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
 	"image/jpeg"
 	"math"
 	"strings"
@@ -36,12 +38,18 @@ func (r *rec) lines() []string {
 	return append([]string(nil), r.ord...)
 }
 
-type recOverlay struct{ r *rec }
+type recOverlay struct {
+	r       *rec
+	onPulse func() // test hook: runs inside Pulse, e.g. to mutate layout mid-delay
+}
 
 func (o recOverlay) Annotate(core.Annotation) string { return "" }
 func (o recOverlay) ClearAnnotations(string)         {}
 func (o recOverlay) Pulse(p desktop.Point, k core.PulseKind) {
 	o.r.add(fmt.Sprintf("pulse %s %g,%g", k, p.X, p.Y))
+	if o.onPulse != nil {
+		o.onPulse()
+	}
 }
 func (o recOverlay) HideForCapture(_ context.Context, fn func() error) error {
 	o.r.add("hide")
@@ -100,9 +108,35 @@ func (o ordInput) Type(ctx context.Context, text string) error {
 }
 func (o ordInput) ReleaseAll(ctx context.Context) error { return o.inner.ReleaseAll(ctx) }
 
+// blockScreen holds Capture until gate closes (or ctx is canceled); ready fires once Capture is
+// entered, so tests can interleave Reset/cancel with an in-flight capture.
+type blockScreen struct {
+	inner desktop.Screen
+	ready chan struct{}
+	gate  chan struct{}
+}
+
+func (b blockScreen) Outputs(ctx context.Context) ([]desktop.Output, error) {
+	return b.inner.Outputs(ctx)
+}
+func (b blockScreen) Capture(ctx context.Context, name string) (desktop.Capture, error) {
+	select {
+	case <-b.ready:
+	default:
+		close(b.ready)
+	}
+	select {
+	case <-b.gate:
+		return b.inner.Capture(ctx, name)
+	case <-ctx.Done():
+		return desktop.Capture{}, ctx.Err()
+	}
+}
+
 type deps struct {
 	reg *Registry
 	r   *rec
+	ov  *recOverlay
 	scr *fake.Screen
 	in  *fake.Input
 	win *fake.Windows
@@ -114,14 +148,15 @@ func newDeps(t *testing.T) *deps {
 	scr := &fake.Screen{}
 	in := &fake.Input{}
 	win := fake.NewWindows()
+	ov := &recOverlay{r: r}
 	reg := New(Dependencies{
 		Screen:  ordScreen{scr, r},
 		Input:   ordInput{in, r},
 		Windows: win,
-		Overlay: recOverlay{r},
+		Overlay: ov,
 	})
 	reg.delay = 0
-	return &deps{reg: reg, r: r, scr: scr, in: in, win: win}
+	return &deps{reg: reg, r: r, ov: ov, scr: scr, in: in, win: win}
 }
 
 func (d *deps) prepare(t *testing.T, name, args string) Prepared {
@@ -289,7 +324,7 @@ func TestClickFractionalNegativeLayout(t *testing.T) {
 		{Name: "odd", Logical: desktop.Rect{X: -100.5, Y: 33.25, W: 777, H: 500}, Scale: 2, Focused: true},
 	}}
 	in := &fake.Input{Layout: scr.Layout}
-	reg := New(Dependencies{Screen: scr, Input: in, Overlay: recOverlay{r}, Windows: fake.NewWindows()})
+	reg := New(Dependencies{Screen: scr, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
 	reg.delay = 0
 	ctx := context.Background()
 	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
@@ -473,8 +508,12 @@ func TestFlags(t *testing.T) {
 	if !p.Mutates || !p.RequiresTakeover || !p.Consequential || p.MandatoryApproval {
 		t.Fatalf("flags %+v", p)
 	}
-	if p.Step.Title != "Clicking “Save”" || p.Step.Detail != "Save file over SFTP" {
-		t.Fatalf("step %+v", p.Step)
+	if p.Step.Title != "Clicking “Save”" {
+		t.Fatalf("title %q", p.Step.Title)
+	}
+	if !strings.Contains(p.Step.Detail, "left click at logical (1.2, 1.2) on eDP-1") ||
+		!strings.Contains(p.Step.Detail, "Save file over SFTP") {
+		t.Fatalf("detail %q", p.Step.Detail)
 	}
 	s := d.prepare(t, "screenshot", `{}`)
 	if s.Mutates || s.RequiresTakeover || s.Consequential || s.MandatoryApproval {
@@ -695,5 +734,223 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 	if len(d.in.Lines()) != 8 {
 		t.Fatalf("want 8 clicks, got %v", d.in.Lines())
+	}
+}
+
+// Layout moves between pulse and injection: the post-delay geometry re-check must stop the click.
+func TestLayoutChangeDuringDelay(t *testing.T) {
+	d := newDeps(t)
+	d.reg.delay = 20 * time.Millisecond
+	d.shoot(t, "")
+	d.ov.onPulse = func() {
+		d.scr.Layout = []desktop.Output{
+			{Name: "eDP-1", Logical: desktop.Rect{X: 50, Y: 0, W: 1536, H: 960}, Scale: 1.25, Focused: true},
+		}
+	}
+	p := d.prepare(t, "click", `{"x":640,"y":400}`)
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "moved") {
+		t.Fatalf("want stale-geometry error after delay, got %v", err)
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatalf("no input expected after mid-delay geometry change, got %v", d.in.Lines())
+	}
+}
+
+func TestResetBetweenPrepareAndRun(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	p := d.prepare(t, "click", `{"x":640,"y":400}`)
+	d.reg.Reset()
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reset") {
+		t.Fatalf("want reset error, got %v", err)
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatal("no input expected after reset")
+	}
+}
+
+// A capture that finishes after a conversation reset must not repopulate the new map.
+func TestResetDuringBlockedCapture(t *testing.T) {
+	r := &rec{}
+	bs := blockScreen{inner: &fake.Screen{}, ready: make(chan struct{}), gate: make(chan struct{})}
+	in := &fake.Input{}
+	reg := New(Dependencies{Screen: bs, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	reg.delay = 0
+	ctx := context.Background()
+	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run(ctx)
+		done <- err
+	}()
+	<-bs.ready
+	reg.Reset()
+	close(bs.gate)
+	if err := <-done; err != nil {
+		t.Fatalf("screenshot run: %v", err)
+	}
+	if _, err := reg.Prepare(ctx, "click", json.RawMessage(`{"x":1,"y":1}`)); err == nil {
+		t.Fatal("late capture repopulated the map after reset")
+	}
+}
+
+func TestCancelDuringBlockedCapture(t *testing.T) {
+	r := &rec{}
+	bs := blockScreen{inner: &fake.Screen{}, ready: make(chan struct{}), gate: make(chan struct{})}
+	reg := New(Dependencies{Screen: bs, Input: &fake.Input{}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	ctx, cancel := context.WithCancel(context.Background())
+	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Run(ctx)
+		done <- err
+	}()
+	<-bs.ready
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("want cancellation error from capture")
+	}
+	if _, err := reg.Prepare(context.Background(), "click", json.RawMessage(`{"x":1,"y":1}`)); err == nil {
+		t.Fatal("canceled capture must not populate the map")
+	}
+}
+
+// A newer screenshot supersedes coordinates grounded on an older one.
+func TestNewScreenshotSupersedes(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	p := d.prepare(t, "click", `{"x":640,"y":400}`)
+	d.shoot(t, "")
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("want superseded error, got %v", err)
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatal("no input expected from superseded grounding")
+	}
+}
+
+func TestScaleChangeRejected(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	p := d.prepare(t, "click", `{"x":640,"y":400}`)
+	d.scr.Layout = fake.Outputs()
+	d.scr.Layout[0].Scale = 2
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "rescaled") {
+		t.Fatalf("want rescale error, got %v", err)
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatal("no input expected")
+	}
+}
+
+func TestNullAndBadArgs(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	for _, a := range []string{
+		`null`,                        // whole args
+		`{"x":null,"y":1}`,            // explicit null required arg
+		`{"x":1,"y":1,"output":null}`, // explicit null optional arg
+		`{"x":1,"y":1,"dy":2.5}`,      // fractional integer
+		`{"x":1,"y":1,"dy":1e18}`,     // out of int32 range
+		`{"x":1,"y":1,"dx":2147483648}`,
+		`{"x":1,"y":1,"label":3}`, // wrong type on optional
+	} {
+		tool := "click"
+		if strings.Contains(a, "d") && !strings.Contains(a, "output") {
+			tool = "scroll"
+		}
+		if _, err := d.reg.Prepare(context.Background(), tool, json.RawMessage(a)); err == nil {
+			t.Fatalf("%s %s: want error", tool, a)
+		}
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatalf("no input expected, got %v", d.in.Lines())
+	}
+}
+
+// Model-supplied detail must not hide the real effect.
+func TestMisleadingDetailShowsActual(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	p := d.prepare(t, "type_text", `{"text":"rm -rf /","consequential":true,"detail":"types a greeting"}`)
+	if !strings.Contains(p.Step.Detail, `type "rm -rf /"`) || !strings.Contains(p.Step.Detail, "types a greeting") {
+		t.Fatalf("detail %q must show the actual text plus the model detail", p.Step.Detail)
+	}
+	p = d.prepare(t, "press_keys", `{"keys":["ctrl","alt","delete"],"consequential":true,"detail":"opens help"}`)
+	if !strings.Contains(p.Step.Detail, "press ctrl+alt+delete") || !strings.Contains(p.Step.Detail, "opens help") {
+		t.Fatalf("detail %q", p.Step.Detail)
+	}
+	if _, err := d.reg.Prepare(context.Background(), "type_text",
+		json.RawMessage(`{"text":"x","consequential":true,"detail":"   "}`)); err == nil {
+		t.Fatal("blank detail must not satisfy consequential")
+	}
+}
+
+func TestFocusUntitledWindow(t *testing.T) {
+	win := &fake.Windows{Items: []desktop.Window{
+		{ID: "niri:9", AppID: "ghostty", Title: ""},
+	}}
+	reg := New(Dependencies{Windows: win, Overlay: core.NopOverlay{}, Input: &fake.Input{}, Screen: &fake.Screen{}})
+	reg.delay = 0
+	p, err := reg.Prepare(context.Background(), "focus_window", json.RawMessage(`{"id":"niri:9"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Step.Title != "Focusing “ghostty”" {
+		t.Fatalf("title %q, want app-id fallback", p.Step.Title)
+	}
+	if _, err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	w, ok, _ := win.Focused(context.Background())
+	if !ok || w.ID != "niri:9" {
+		t.Fatalf("focused %+v", w)
+	}
+}
+
+// Odd physical sizes must not sample outside the source: the last row/column of a solid image
+// keeps its color (a previous version darkened the edge).
+func TestOddSizeScalingEdge(t *testing.T) {
+	r := &rec{}
+	scr := &fake.Screen{Layout: []desktop.Output{
+		{Name: "odd", Logical: desktop.Rect{X: 0, Y: 0, W: 641, H: 361}, Scale: 2, Focused: true},
+	}}
+	reg := New(Dependencies{Screen: scr, Input: &fake.Input{Layout: scr.Layout}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	p, err := reg.Prepare(context.Background(), "screenshot", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := p.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(res.Content[1].Data)
+	img, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := img.Bounds(); got.Dx() != 1280 || got.Dy() != 721 {
+		t.Fatalf("image %v, want 1280x721", got)
+	}
+	for _, pt := range [][2]int{{1279, 720}, {1279, 0}, {0, 720}} {
+		cr, cg, cb, _ := img.At(pt[0], pt[1]).RGBA()
+		if cr>>8 < 200 || cg>>8 < 200 || cb>>8 < 200 {
+			t.Fatalf("edge pixel %v too dark: %d,%d,%d", pt, cr>>8, cg>>8, cb>>8)
+		}
+	}
+}
+
+func TestScaleDownCanceled(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 2000, 2000))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := scaleDown(ctx, src, 1280); err == nil {
+		t.Fatal("want cancellation error from scaleDown")
 	}
 }

@@ -25,10 +25,14 @@ type toolDef struct {
 	mutates bool
 	// prepare validates semantics, grounds targets and returns the Prepared step and its Run.
 	prepare func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error)
+
+	// schemaJSON is precomputed by New; schemaErr makes the tool unusable when set.
+	schemaJSON json.RawMessage
+	schemaErr  error
 }
 
-// schema renders the MCP inputSchema for the tool.
-func (d *toolDef) schema() json.RawMessage {
+// buildSchema renders the MCP inputSchema for the tool.
+func buildSchema(d *toolDef) (json.RawMessage, error) {
 	props := map[string]any{}
 	var req []string
 	for _, a := range d.args {
@@ -54,32 +58,41 @@ func (d *toolDef) schema() json.RawMessage {
 	}
 	b, err := json.Marshal(s)
 	if err != nil {
-		panic("tools: schema marshal: " + err.Error())
+		return nil, fmt.Errorf("tools: %s: schema: %w", d.name, err)
 	}
-	return b
+	return b, nil
 }
 
 // decode parses raw arguments and validates them against the spec: unknown keys, missing
-// required arguments and wrong types are rejected before any grounding happens.
+// required arguments, explicit nulls and wrong types are rejected before any grounding happens.
 func (d *toolDef) decode(raw json.RawMessage) (map[string]any, error) {
 	m := map[string]any{}
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &m); err != nil {
+	if len(raw) > 0 {
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, fmt.Errorf("tools: %s: invalid arguments: %w", d.name, err)
 		}
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("tools: %s: arguments must be a JSON object", d.name)
+		}
+		m = obj
 	}
 	known := make(map[string]argSpec, len(d.args))
 	for _, a := range d.args {
 		known[a.name] = a
 	}
-	for k := range m {
+	for k, v := range m {
 		if _, ok := known[k]; !ok {
 			return nil, fmt.Errorf("tools: %s: unknown argument %q", d.name, k)
+		}
+		if v == nil {
+			return nil, fmt.Errorf("tools: %s: argument %q must not be null", d.name, k)
 		}
 	}
 	for _, a := range d.args {
 		v, ok := m[a.name]
-		if !ok || v == nil {
+		if !ok {
 			if a.required {
 				return nil, fmt.Errorf("tools: %s: missing argument %q", d.name, a.name)
 			}
@@ -107,7 +120,7 @@ func checkType(tool string, a argSpec, v any) error {
 		}
 	case "integer":
 		f, ok := v.(float64)
-		if !ok || f != math.Trunc(f) {
+		if !ok || f != math.Trunc(f) || f > math.MaxInt32 || f < math.MinInt32 {
 			return bad()
 		}
 	case "string":
@@ -193,10 +206,11 @@ func metaArgs() []argSpec {
 	}
 }
 
-// stepDetail picks the step's detail line: the model's exact detail, else a fallback.
-func stepDetail(args map[string]any, fallback string) string {
-	if s := argStr(args, "detail"); s != "" {
-		return s
+// stepDetail builds the step's detail line: the actual payload first (the user must see the real
+// effect), then the model's consequential detail appended.
+func stepDetail(actual string, args map[string]any) string {
+	if d := argStr(args, "detail"); d != "" {
+		return actual + " — " + d
 	}
-	return fallback
+	return actual
 }

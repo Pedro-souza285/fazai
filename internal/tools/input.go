@@ -14,39 +14,45 @@ import (
 // groundPoint resolves the (x, y) image-pixel argument of a pointer tool to logical coordinates:
 // it picks the target output, requires a prior screenshot of it, validates bounds (never clamps)
 // and checks the output geometry is still what the image showed.
-func (r *Registry) groundPoint(ctx context.Context, args map[string]any) (string, shot, desktop.Point, error) {
+func (r *Registry) groundPoint(ctx context.Context, args map[string]any) (ground, desktop.Point, error) {
 	out, err := r.shotOutput(args)
 	if err != nil {
-		return "", shot{}, desktop.Point{}, err
+		return ground{}, desktop.Point{}, err
 	}
-	s, err := r.shotFor(out)
+	s, gen, err := r.shotFor(out)
 	if err != nil {
-		return "", shot{}, desktop.Point{}, err
+		return ground{}, desktop.Point{}, err
 	}
-	p, err := ground(s, out, argFloat(args, "x"), argFloat(args, "y"))
+	g := ground{out: out, s: s, gen: gen}
+	p, err := groundPixel(s, out, argFloat(args, "x"), argFloat(args, "y"))
 	if err != nil {
-		return "", shot{}, desktop.Point{}, err
+		return ground{}, desktop.Point{}, err
 	}
-	if err := r.checkGeom(ctx, out, s.rect); err != nil {
-		return "", shot{}, desktop.Point{}, err
+	if err := r.verifyTarget(ctx, g); err != nil {
+		return ground{}, desktop.Point{}, err
 	}
-	return out, s, p, nil
+	return g, p, nil
 }
 
-// inject is the common effect path of input tools: revalidate the output geometry at effect
-// time (skipped when out is "", i.e. no coordinates were grounded), pulse + cancellable delay,
-// then send. Any failure before do means no input was sent.
-func (r *Registry) inject(ctx context.Context, out string, s shot, target *desktop.Point, kind core.PulseKind, do func(ctx context.Context) error) error {
+// inject is the common effect path of input tools: verify the grounding (reset/superseded/geometry)
+// before AND after the pulse delay — the layout may move during it — then send. Any failure before
+// do means no input was sent. A nil ground skips the checks (ungrounded keyboard input).
+func (r *Registry) inject(ctx context.Context, g *ground, target *desktop.Point, kind core.PulseKind, do func(ctx context.Context) error) error {
 	if r.deps.Input == nil {
 		return errors.New("tools: input is unavailable")
 	}
-	if out != "" {
-		if err := r.checkGeom(ctx, out, s.rect); err != nil {
+	if g != nil {
+		if err := r.verifyTarget(ctx, *g); err != nil {
 			return err
 		}
 	}
 	if err := r.beforeInput(ctx, target, kind); err != nil {
 		return err
+	}
+	if g != nil {
+		if err := r.verifyTarget(ctx, *g); err != nil {
+			return err
+		}
 	}
 	return do(ctx)
 }
@@ -59,31 +65,32 @@ func pointTitle(verb, label string, p desktop.Point) string {
 	return fmt.Sprintf("%s at (%g, %g)", verb, p.X, p.Y)
 }
 
-func clickDef(name, verb, did string, kind core.PulseKind, b desktop.Button, count int, desc string) *toolDef {
+func clickDef(name, verb, did, what string, kind core.PulseKind, b desktop.Button, count int, desc string) *toolDef {
 	return &toolDef{
 		name:    name,
 		desc:    desc,
 		args:    append(pointArgs(), metaArgs()...),
 		mutates: true,
 		prepare: func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error) {
-			out, s, p, err := r.groundPoint(ctx, args)
+			g, p, err := r.groundPoint(ctx, args)
 			if err != nil {
 				return Prepared{}, err
 			}
+			x, y := argFloat(args, "x"), argFloat(args, "y")
 			step := core.Step{
 				Tool:   name,
 				Title:  pointTitle(verb, argStr(args, "label"), p),
-				Detail: stepDetail(args, ""),
+				Detail: stepDetail(fmt.Sprintf("%s at logical (%g, %g) on %s", what, p.X, p.Y, g.out), args),
 				Target: &desktop.Point{X: p.X, Y: p.Y},
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, step.Target, kind, func(ctx context.Context) error {
+				err := r.inject(ctx, &g, step.Target, kind, func(ctx context.Context) error {
 					return r.deps.Input.Click(ctx, p, b, count)
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				return textResult(fmt.Sprintf("%s at (%g, %g) on %s.", did, p.X, p.Y, out)), nil
+				return textResult(fmt.Sprintf("%s at pixel (%g, %g) of the %s screenshot.", did, x, y, g.out)), nil
 			}}, nil
 		},
 	}
@@ -95,24 +102,25 @@ func moveDef() *toolDef {
 		desc: "Move the pointer to a point. Coordinates are pixels in the output's last screenshot.",
 		args: append(pointArgs(), metaArgs()...), mutates: true,
 		prepare: func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error) {
-			out, s, p, err := r.groundPoint(ctx, args)
+			g, p, err := r.groundPoint(ctx, args)
 			if err != nil {
 				return Prepared{}, err
 			}
+			x, y := argFloat(args, "x"), argFloat(args, "y")
 			step := core.Step{
 				Tool:   "move",
 				Title:  pointTitle("Moving the pointer", argStr(args, "label"), p),
-				Detail: stepDetail(args, ""),
+				Detail: stepDetail(fmt.Sprintf("move to logical (%g, %g) on %s", p.X, p.Y, g.out), args),
 				Target: &desktop.Point{X: p.X, Y: p.Y},
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, step.Target, core.PulseClick, func(ctx context.Context) error {
+				err := r.inject(ctx, &g, step.Target, core.PulseClick, func(ctx context.Context) error {
 					return r.deps.Input.Move(ctx, p)
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				return textResult(fmt.Sprintf("Moved the pointer to (%g, %g) on %s.", p.X, p.Y, out)), nil
+				return textResult(fmt.Sprintf("Moved the pointer to pixel (%g, %g) of the %s screenshot.", x, y, g.out)), nil
 			}}, nil
 		},
 	}
@@ -135,34 +143,37 @@ func dragDef() *toolDef {
 			if err != nil {
 				return Prepared{}, err
 			}
-			s, err := r.shotFor(out)
+			s, gen, err := r.shotFor(out)
 			if err != nil {
 				return Prepared{}, err
 			}
-			from, err := ground(s, out, argFloat(args, "x1"), argFloat(args, "y1"))
+			g := ground{out: out, s: s, gen: gen}
+			from, err := groundPixel(s, out, argFloat(args, "x1"), argFloat(args, "y1"))
 			if err != nil {
 				return Prepared{}, err
 			}
-			to, err := ground(s, out, argFloat(args, "x2"), argFloat(args, "y2"))
+			to, err := groundPixel(s, out, argFloat(args, "x2"), argFloat(args, "y2"))
 			if err != nil {
 				return Prepared{}, err
 			}
-			if err := r.checkGeom(ctx, out, s.rect); err != nil {
+			if err := r.verifyTarget(ctx, g); err != nil {
 				return Prepared{}, err
 			}
 			title := fmt.Sprintf("Dragging from (%g, %g) to (%g, %g)", from.X, from.Y, to.X, to.Y)
 			if l := argStr(args, "label"); l != "" {
 				title = fmt.Sprintf("Dragging “%s”", l)
 			}
-			step := core.Step{Tool: "drag", Title: title, Detail: stepDetail(args, ""), Target: &desktop.Point{X: from.X, Y: from.Y}}
+			detail := fmt.Sprintf("drag logical (%g, %g) → (%g, %g) on %s", from.X, from.Y, to.X, to.Y, out)
+			step := core.Step{Tool: "drag", Title: title, Detail: stepDetail(detail, args), Target: &desktop.Point{X: from.X, Y: from.Y}}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, step.Target, core.PulseDrag, func(ctx context.Context) error {
+				err := r.inject(ctx, &g, step.Target, core.PulseDrag, func(ctx context.Context) error {
 					return r.deps.Input.Drag(ctx, from, to)
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				return textResult(fmt.Sprintf("Dragged from (%g, %g) to (%g, %g) on %s.", from.X, from.Y, to.X, to.Y, out)), nil
+				return textResult(fmt.Sprintf("Dragged from pixel (%g, %g) to (%g, %g) of the %s screenshot.",
+					argFloat(args, "x1"), argFloat(args, "y1"), argFloat(args, "x2"), argFloat(args, "y2"), out)), nil
 			}}, nil
 		},
 	}
@@ -182,7 +193,7 @@ func scrollDef() *toolDef {
 			if dx == 0 && dy == 0 {
 				return Prepared{}, errors.New("tools: scroll: at least one of \"dx\" and \"dy\" must be non-zero")
 			}
-			out, s, p, err := r.groundPoint(ctx, args)
+			g, p, err := r.groundPoint(ctx, args)
 			if err != nil {
 				return Prepared{}, err
 			}
@@ -196,41 +207,43 @@ func scrollDef() *toolDef {
 					dir = "left"
 				}
 			}
+			detail := fmt.Sprintf("scroll dx=%d dy=%d at logical (%g, %g) on %s", dx, dy, p.X, p.Y, g.out)
 			step := core.Step{
 				Tool:   "scroll",
 				Title:  pointTitle("Scrolling "+dir, argStr(args, "label"), p),
-				Detail: stepDetail(args, fmt.Sprintf("dx=%d dy=%d", dx, dy)),
+				Detail: stepDetail(detail, args),
 				Target: &desktop.Point{X: p.X, Y: p.Y},
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, step.Target, core.PulseScroll, func(ctx context.Context) error {
+				err := r.inject(ctx, &g, step.Target, core.PulseScroll, func(ctx context.Context) error {
 					return r.deps.Input.Scroll(ctx, p, dx, dy)
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				return textResult(fmt.Sprintf("Scrolled dx=%d dy=%d at (%g, %g) on %s.", dx, dy, p.X, p.Y, out)), nil
+				return textResult(fmt.Sprintf("Scrolled dx=%d dy=%d at pixel (%g, %g) of the %s screenshot.",
+					dx, dy, argFloat(args, "x"), argFloat(args, "y"), g.out)), nil
 			}}, nil
 		},
 	}
 }
 
 // keyTarget optionally grounds x,y so keyboard tools can also show where they act; absent
-// coordinates simply mean no pulse marker, the pre-input delay still applies.
-func (r *Registry) keyTarget(ctx context.Context, args map[string]any) (out string, s shot, p *desktop.Point, err error) {
+// coordinates mean no grounding and no pulse marker, the pre-input delay still applies.
+func (r *Registry) keyTarget(ctx context.Context, args map[string]any) (*ground, *desktop.Point, error) {
 	_, hasX := args["x"]
 	_, hasY := args["y"]
 	if !hasX && !hasY {
-		return "", shot{}, nil, nil
+		return nil, nil, nil
 	}
 	if !hasX || !hasY {
-		return "", shot{}, nil, errors.New("tools: \"x\" and \"y\" must be given together")
+		return nil, nil, errors.New("tools: \"x\" and \"y\" must be given together")
 	}
-	out, s, pt, err := r.groundPoint(ctx, args)
+	g, p, err := r.groundPoint(ctx, args)
 	if err != nil {
-		return "", shot{}, nil, err
+		return nil, nil, err
 	}
-	return out, s, &pt, nil
+	return &g, &p, nil
 }
 
 func typeTextDef() *toolDef {
@@ -248,7 +261,7 @@ func typeTextDef() *toolDef {
 			if text == "" {
 				return Prepared{}, errors.New("tools: type_text: \"text\" must not be empty")
 			}
-			out, s, p, err := r.keyTarget(ctx, args)
+			g, p, err := r.keyTarget(ctx, args)
 			if err != nil {
 				return Prepared{}, err
 			}
@@ -256,9 +269,9 @@ func typeTextDef() *toolDef {
 			if l := argStr(args, "label"); l != "" {
 				title = fmt.Sprintf("Typing “%s”", l)
 			}
-			step := core.Step{Tool: "type_text", Title: title, Detail: stepDetail(args, text), Target: p}
+			step := core.Step{Tool: "type_text", Title: title, Detail: stepDetail(fmt.Sprintf("type %q", text), args), Target: p}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, p, core.PulseType, func(ctx context.Context) error {
+				err := r.inject(ctx, g, p, core.PulseType, func(ctx context.Context) error {
 					return r.deps.Input.Type(ctx, text)
 				})
 				if err != nil {
@@ -310,14 +323,14 @@ func pressKeysDef() *toolDef {
 					return Prepared{}, fmt.Errorf("tools: press_keys: unknown key %q", k)
 				}
 			}
-			out, s, p, err := r.keyTarget(ctx, args)
+			g, p, err := r.keyTarget(ctx, args)
 			if err != nil {
 				return Prepared{}, err
 			}
 			chord := strings.Join(keys, "+")
-			step := core.Step{Tool: "press_keys", Title: fmt.Sprintf("Pressing %s", chord), Detail: stepDetail(args, chord), Target: p}
+			step := core.Step{Tool: "press_keys", Title: fmt.Sprintf("Pressing %s", chord), Detail: stepDetail("press "+chord, args), Target: p}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
-				err := r.inject(ctx, out, s, p, core.PulseType, func(ctx context.Context) error {
+				err := r.inject(ctx, g, p, core.PulseType, func(ctx context.Context) error {
 					return r.deps.Input.Keys(ctx, keys)
 				})
 				if err != nil {

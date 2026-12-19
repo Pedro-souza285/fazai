@@ -75,11 +75,11 @@ func focusWindowDef() *toolDef {
 			if err != nil {
 				return Prepared{}, fmt.Errorf("tools: list windows: %w", err)
 			}
-			var title string
+			var title, appID string
 			found := false
 			for _, w := range ws {
 				if w.ID == id {
-					title, found = w.Title, true
+					title, appID, found = w.Title, w.AppID, true
 					break
 				}
 			}
@@ -91,9 +91,13 @@ func focusWindowDef() *toolDef {
 				label = title
 			}
 			if label == "" {
+				label = appID
+			}
+			if label == "" {
 				label = id
 			}
-			step := core.Step{Tool: "focus_window", Title: fmt.Sprintf("Focusing “%s”", label), Detail: stepDetail(args, id)}
+			step := core.Step{Tool: "focus_window", Title: fmt.Sprintf("Focusing “%s”", label),
+				Detail: stepDetail("focus window "+id, args)}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				if err := ctx.Err(); err != nil {
 					return mcp.CallResult{}, err
@@ -101,7 +105,14 @@ func focusWindowDef() *toolDef {
 				if err := r.deps.Windows.Focus(ctx, id); err != nil {
 					return mcp.CallResult{}, fmt.Errorf("tools: focus window: %w", err)
 				}
-				return textResult(fmt.Sprintf("Focused %q.", title)), nil
+				name := title
+				if name == "" {
+					name = appID
+				}
+				if name == "" {
+					name = id
+				}
+				return textResult(fmt.Sprintf("Focused %q.", name)), nil
 			}}, nil
 		},
 	}
