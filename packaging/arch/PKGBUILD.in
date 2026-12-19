@@ -1,0 +1,51 @@
+# Maintainer: nathabonfim59
+# Release package, built by scripts/package-arch.sh from a git archive of the tagged commit.
+# For a build from the latest main, use packaging/PKGBUILD (fazai-git).
+pkgname=fazai
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="Voice computer-use assistant for Wayland (niri first): dictate with Hex, Claude Code acts on your screen"
+arch=('x86_64' 'aarch64')
+url="https://github.com/nathabonfim59/fazai"
+license=('Apache-2.0')
+depends=('gtk4' 'gtk4-layer-shell')
+makedepends=('go' 'pkgconf')
+# Hex (dictation) and the claude CLI (your Claude Code subscription) are not
+# Arch packages; install and log in to both separately before using fazai.
+optdepends=(
+  'wl-clipboard: clipboard get/set tools (wl-copy, wl-paste)'
+  'xdg-utils: opening URLs in the browser (xdg-open)'
+  'gtk3: launching .desktop apps via gtk-launch'
+  'at-spi2-core: accessibility tree tools (AT-SPI bus)'
+  'inter-font: recommended HUD font (falls back to system sans)'
+)
+provides=('fazai')
+conflicts=('fazai-git')
+source=("fazai-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "fazai-$pkgver"
+  export CGO_CPPFLAGS="$CPPFLAGS"
+  export CGO_CFLAGS="$CFLAGS"
+  export CGO_CXXFLAGS="$CXXFLAGS"
+  export CGO_LDFLAGS="$LDFLAGS"
+  export GOFLAGS="-buildvcs=false"
+  go build -buildmode=pie -trimpath -mod=readonly -modcacherw \
+    -ldflags "-linkmode=external -s -w -X main.version=@VERSION@" \
+    -o "$srcdir/fazai-bin" ./cmd/fazai
+}
+
+check() {
+  cd "fazai-$pkgver"
+  go test ./...
+}
+
+package() {
+  cd "fazai-$pkgver"
+  install -Dm755 "$srcdir/fazai-bin" "$pkgdir/usr/bin/fazai"
+  install -Dm644 packaging/fazai.service "$pkgdir/usr/lib/systemd/user/fazai.service"
+  install -Dm644 packaging/fazai.desktop "$pkgdir/usr/share/applications/fazai.desktop"
+  install -Dm644 packaging/niri-binds.kdl "$pkgdir/usr/share/doc/fazai/niri-binds.kdl"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

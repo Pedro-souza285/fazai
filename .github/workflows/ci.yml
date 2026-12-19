@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 60
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell at-spi2-core gobject-introspection \
+            base-devel git pkgconf inter-font noto-fonts mesa xorg-server-xvfb
+          useradd -m builder
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Go caches
+        uses: actions/cache@v4
+        with:
+          path: /home/builder/go-cache
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: go-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+      - name: make check
+        run: |
+          mkdir -p /home/builder/go-cache
+          chown -R builder: "$GITHUB_WORKSPACE" /home/builder/go-cache
+          su builder -c 'git config --global --add safe.directory "*" && cd "$GITHUB_WORKSPACE" && \
+            GOPATH=/home/builder/go-cache/path GOCACHE=/home/builder/go-cache/build make check'
