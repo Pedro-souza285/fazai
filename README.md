@@ -9,6 +9,8 @@ in a small capsule at the top of the screen. Touch your mouse or keyboard and it
 
 Wayland first, [niri](https://github.com/YaLTeR/niri) first (also sway, Hyprland, river).
 
+**Docs:** https://nathabonfim59.github.io/fazai/
+
 **Status:** early development.
 
 ## Requirements
@@ -97,10 +99,11 @@ HUD cancels the current turn (or bind `fazai ctl cancel` to a key, see
 
 `FAZAI_SOCKET` overrides the daemon socket (`$XDG_RUNTIME_DIR/fazai/fazai.sock`).
 
-Debug logs: the UI logs through GLib, so its DEBUG lines appear only with
-`G_MESSAGES_DEBUG=all` (e.g. `G_MESSAGES_DEBUG=all fazai daemon`, or
-`systemctl --user edit fazai` and add `Environment=G_MESSAGES_DEBUG=all`; then
-`journalctl --user -u fazai -f`).
+Debug logs: GLib and GTK messages below warning level are hidden unless you set
+`FAZAI_DEBUG=1`, and GLib also drops debug lines from named domains unless
+`G_MESSAGES_DEBUG=all` is set. For everything: `FAZAI_DEBUG=1 G_MESSAGES_DEBUG=all fazai daemon`,
+or `systemctl --user edit fazai` and add both as `Environment=` lines, then
+`journalctl --user -u fazai -f`.
 
 ## Safety
 
