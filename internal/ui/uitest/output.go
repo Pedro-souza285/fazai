@@ -45,12 +45,30 @@ func RequireLiveOutputs(t testing.TB) OutputEnv {
 	return e
 }
 
+// RequireNiriOutputs is RequireLiveOutputs for the private nested-niri session
+// (live-niri.sh): NIRI_SOCKET takes the place of SWAYSOCK.
+func RequireNiriOutputs(t testing.TB) OutputEnv {
+	t.Helper()
+	RequirePrivateWayland(t)
+	e, err := liveOutputsFor("NIRI_SOCKET")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
 // LiveOutputs reads the live-outputs.sh environment. FAZAI_LIVE_DIR must be the session's
 // own captures dir beside the private runtime dir, and SWAYSOCK the private sway's socket
 // directly inside that runtime, both real and owned by this user. Call it after
 // PrivateWayland, which vets XDG_RUNTIME_DIR itself.
-func LiveOutputs() (OutputEnv, error) {
-	e := OutputEnv{Dir: os.Getenv("FAZAI_LIVE_DIR"), SwaySock: os.Getenv("SWAYSOCK"), Focus: os.Getenv("FAZAI_LIVE_OUTPUT")}
+func LiveOutputs() (OutputEnv, error) { return liveOutputsFor("SWAYSOCK") }
+
+// liveOutputsFor vets the shared private-session environment: FAZAI_LIVE_DIR is the
+// session's own captures dir beside the private runtime dir, and the compositor's IPC
+// socket named by socketEnv sits directly inside that runtime, real and owned by this
+// user. The sway harness additionally exports it as OutputEnv.SwaySock.
+func liveOutputsFor(socketEnv string) (OutputEnv, error) {
+	e := OutputEnv{Dir: os.Getenv("FAZAI_LIVE_DIR"), Focus: os.Getenv("FAZAI_LIVE_OUTPUT")}
 	xdg := os.Getenv("XDG_RUNTIME_DIR")
 	if xdg == "" || filepath.Clean(xdg) != xdg || !filepath.IsAbs(xdg) {
 		return e, fmt.Errorf("XDG_RUNTIME_DIR %q is not a clean absolute path", xdg)
@@ -61,11 +79,15 @@ func LiveOutputs() (OutputEnv, error) {
 	if err := owned(e.Dir, os.ModeDir); err != nil {
 		return e, err
 	}
-	if e.SwaySock == "" || filepath.Clean(e.SwaySock) != e.SwaySock || filepath.Dir(e.SwaySock) != xdg {
-		return e, fmt.Errorf("SWAYSOCK %q is not directly inside the private runtime %q", e.SwaySock, xdg)
+	sock := os.Getenv(socketEnv)
+	if sock == "" || filepath.Clean(sock) != sock || filepath.Dir(sock) != xdg {
+		return e, fmt.Errorf("%s %q is not directly inside the private runtime %q", socketEnv, sock, xdg)
 	}
-	if err := owned(e.SwaySock, os.ModeSocket); err != nil {
+	if err := owned(sock, os.ModeSocket); err != nil {
 		return e, err
+	}
+	if socketEnv == "SWAYSOCK" {
+		e.SwaySock = sock
 	}
 	var err error
 	if e.Layout, err = ParseLayout(os.Getenv("FAZAI_LIVE_LAYOUT")); err != nil {
