@@ -63,6 +63,7 @@ func New(status core.Status, actions Actions, now func() time.Time) *Model {
 	m := &Model{actions: actions, now: now}
 	m.view.Health = status.Health
 	m.resetConversation(status.Conversation.ID)
+	m.view.Yolo = status.Settings.Approvals == core.ApproveYolo
 	m.view.State = status.State
 	m.seedMessages(status.Conversation.Messages, status.State != core.StateListening && status.State != core.StateTranscribing)
 	if status.Pending != nil && status.Pending.ID != "" {
@@ -101,6 +102,16 @@ func (m *Model) View() View {
 		}
 	}
 	return v
+}
+
+// SetYolo turns the persistent Yolo marker on or off and reports whether the view
+// changed. The host calls it on the GTK main thread from the current Settings.
+func (m *Model) SetYolo(on bool) bool {
+	if m.view.Yolo == on {
+		return false
+	}
+	m.view.Yolo = on
+	return true
 }
 
 // Tick applies injected-time expiry. Expiring an approval only disables local
@@ -310,19 +321,19 @@ func (m *Model) acceptIdentity(ev core.Event) bool {
 }
 
 func (m *Model) resetConversation(id string) {
-	health := m.view.Health
+	health, yolo := m.view.Health, m.view.Yolo
 	actions, now := m.actions, m.now
-	*m = Model{actions: actions, now: now, view: View{State: core.StateIdle, Conversation: id, Health: health}}
+	*m = Model{actions: actions, now: now, view: View{State: core.StateIdle, Conversation: id, Health: health, Yolo: yolo}}
 }
 
 func (m *Model) beginTurn(turn int) {
-	conversation, health := m.view.Conversation, m.view.Health
+	conversation, health, yolo := m.view.Conversation, m.view.Health, m.view.Yolo
 	approval, hasApproval := m.view.Approval, m.view.HasApproval
 	preservePending := m.catchupPending && hasApproval && m.view.State == core.StateWaiting
 	m.catchupPending = false
 	m.terminal = false
 	m.errorText = ""
-	m.view = View{Visible: true, State: core.StateIdle, Conversation: conversation, Turn: turn, Health: health}
+	m.view = View{Visible: true, State: core.StateIdle, Conversation: conversation, Turn: turn, Health: health, Yolo: yolo}
 	if preservePending {
 		m.view.Approval = approval
 		m.view.HasApproval = true

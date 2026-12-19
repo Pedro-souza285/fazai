@@ -60,6 +60,8 @@ type Scene struct {
 	Stable    string
 	Tentative string
 	Count     string
+	// Yolo shows the persistent marker while Yolo approvals are active, in every state.
+	Yolo bool
 
 	Notice      string
 	TakeoverOff bool
@@ -95,13 +97,16 @@ func (s Scene) Answerable(id string) bool {
 // no work proportional to text length beyond copying string headers.
 func Present(v hudmodel.View) Scene {
 	if !v.Visible {
-		return Scene{Shape: Hidden}
+		if !v.Yolo {
+			return Scene{Shape: Hidden}
+		}
+		return Scene{Shape: Island, Field: dots.Rest, Accent: style.HUDMuted, Yolo: true}
 	}
 	if v.EntryOpen {
 		// A new request supersedes whatever the last turn left on screen.
 		return Scene{
 			Shape: Panel, Field: dots.Rest, Accent: style.HUDMuted,
-			Entry: true, Close: true, Keyboard: KeyboardOnDemand,
+			Entry: true, Close: true, Keyboard: KeyboardOnDemand, Yolo: v.Yolo,
 		}
 	}
 	s := Scene{
@@ -114,6 +119,7 @@ func Present(v hudmodel.View) Scene {
 		Reply:      v.AssistantMessage,
 		ReplyTurn:  v.Turn,
 		ReplyFinal: v.AssistantComplete,
+		Yolo:       v.Yolo,
 	}
 	content := false // the header carries a line of live content instead of the status
 	switch v.State {

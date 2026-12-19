@@ -43,6 +43,7 @@ type widgets struct {
 	words     *gtk.Box
 	stable    *gtk.Label
 	tentative *gtk.Label
+	yolo      *gtk.Label
 	count     *gtk.Label
 	close     *gtk.Button
 
@@ -196,6 +197,10 @@ func (w *widgets) buildHeader() {
 	w.words.Append(w.stable)
 	w.words.Append(w.tentative)
 
+	w.yolo = newLabel("fazai-meta")
+	w.yolo.SetText(copybook.Text(copybook.HUDYolo))
+	w.yolo.SetSingleLineMode(true)
+
 	w.count = newLabel("fazai-meta", "fazai-tabular")
 
 	w.close = gtk.NewButtonFromIconName("window-close-symbolic")
@@ -212,7 +217,7 @@ func (w *widgets) buildHeader() {
 	for _, c := range []gtk.Widgetter{w.field, w.label, w.words} {
 		lead.Append(c)
 	}
-	for _, c := range []gtk.Widgetter{lead, w.count, w.close} {
+	for _, c := range []gtk.Widgetter{lead, w.yolo, w.count, w.close} {
 		w.header.Append(c)
 	}
 	w.content.Append(w.header)
@@ -364,6 +369,7 @@ func (w *widgets) show(prev, s layout.Scene) {
 	setText(w.label, prev.Label, s.Label)
 	setText(w.stable, prev.Stable, s.Stable)
 	setText(w.tentative, prev.Tentative, s.Tentative)
+	setVisible(w.yolo, prev.Yolo, s.Yolo)
 	setVisible(w.count, prev.Count != "", s.Count != "")
 	setText(w.count, prev.Count, s.Count)
 	setVisible(w.close, prev.Close, s.Close)
@@ -450,7 +456,7 @@ func (w *widgets) setExpanded(expanded bool) {
 // hideAll puts every optional widget in the state the zero scene implies.
 func (w *widgets) hideAll() {
 	for _, c := range []interface{ SetVisible(bool) }{
-		w.label, w.words, w.count, w.close, w.rows, w.notice, w.takeover, w.errText,
+		w.label, w.words, w.yolo, w.count, w.close, w.rows, w.notice, w.takeover, w.errText,
 		w.paused, w.approval, w.risk, w.detailScroll, w.answer, w.replyBox, w.expand, w.entry,
 	} {
 		c.SetVisible(false)
