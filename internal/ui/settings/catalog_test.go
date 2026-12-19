@@ -469,6 +469,41 @@ func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
 	}
 }
 
+// TestCatalogHealthQueuedBeforeSwitchDoesNotTagNewAgent: controller memory can already hold
+// the new agent when an older health event reaches the page. The event is tagged by the
+// settings snapshot the page had reached in event order, never by that newer memory.
+func TestCatalogHealthQueuedBeforeSwitchDoesNotTagNewAgent(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	elsewhere := core.DefaultSettings()
+	elsewhere.Agent = core.AgentCodex
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+
+	// The settings event is still queued, but this health result was already on its way for
+	// Claude. It must stay with Claude even though Settings() now says Codex.
+	stale := core.Health{Claude: "claude isn't logged in"}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &stale}) {
+		t.Fatal("pre-switch health reported no change")
+	}
+	if !s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Fatal("agent switch reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.HealthChecked || v.Health != "" {
+		t.Errorf("Codex view = %+v, want saved but unchecked", v)
+	}
+
+	fresh := core.Health{Claude: "codex isn't logged in"}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &fresh}) {
+		t.Fatal("post-switch health reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); !v.HealthChecked || v.Health != "codex isn't logged in" {
+		t.Errorf("Codex view after fresh health = %+v", v)
+	}
+}
+
 // TestCatalogEmptyHealthCanFinishUnchecked: an empty Health.Claude is a passed check. Even
 // though its text equals the unchecked zero value, the transition still re-renders the row.
 func TestCatalogEmptyHealthCanFinishUnchecked(t *testing.T) {
