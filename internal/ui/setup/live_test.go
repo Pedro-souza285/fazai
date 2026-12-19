@@ -48,9 +48,18 @@ var liveFailing = core.Health{
 	Browser: "the fazai browser extension isn't connected. Install it in your browser, then check again.",
 }
 
-// TestLiveSetup shows the page with failing checks, at full and narrow width, rechecks to a
-// healthy report, then copies the bindings: dark and light frames at 2x with pixel checks.
+// TestLiveSetup is the page's live suite: the harness's anchored regex matches the parent,
+// so every chapter is a subtest — each with its own page and window on the one private
+// compositor, run in order.
 func TestLiveSetup(t *testing.T) {
+	t.Run("Checks", testLiveChecks)
+	t.Run("Agent", testLiveAgent)
+	t.Run("Browser", testLiveBrowser)
+}
+
+// testLiveChecks shows the page with failing checks, at full and narrow width, rechecks to
+// a healthy report, then copies the bindings: dark and light frames at 2x with pixel checks.
+func testLiveChecks(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 	ctl := &liveCtl{status: core.Status{Health: liveFailing}}
 	p := New(ctl, w.Post)
@@ -198,10 +207,10 @@ func TestLiveSetup(t *testing.T) {
 	}
 }
 
-// TestLiveSetupAgent switches the saved agent under an open page: the row retitles and
+// testLiveAgent switches the saved agent under an open page: the row retitles and
 // goes unchecked until the next health report, the page never probes itself, and a
 // required failure elsewhere still counts. Dark and light frames at 2x with pixel checks.
-func TestLiveSetupAgent(t *testing.T) {
+func testLiveAgent(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 	seed := core.Health{
 		Claude: "claude isn't logged in. Run claude and log in.",
@@ -294,11 +303,11 @@ func TestLiveSetupAgent(t *testing.T) {
 	}
 }
 
-// TestLiveSetupBrowser: a disconnected extension shows its reason with the install link —
+// testLiveBrowser: a disconnected extension shows its reason with the install link —
 // keyboard-focusable, bound to Part W's guide — and a connected one hides it. Activation
 // is proven with the launch suppressed: the test's activate-link handler answers true, so
 // no browser ever opens.
-func TestLiveSetupBrowser(t *testing.T) {
+func testLiveBrowser(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 	ctl := &liveCtl{status: core.Status{Health: core.Health{Browser: liveFailing.Browser}}}
 	p := New(ctl, w.Post)
