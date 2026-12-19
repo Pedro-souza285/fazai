@@ -34,6 +34,10 @@ var errTooLong = errors.New("message exceeds the 8 MiB limit")
 // and queued replies get this long to drain before a closable out is closed.
 const writeDrain = 2 * time.Second
 
+// maxPending bounds in-flight requests and queued replies together: a peer
+// that stalls the read side while flooding requests cannot exhaust memory.
+const maxPending = 32
+
 // Serve speaks MCP JSON-RPC over newline-delimited in/out until EOF or ctx.
 // Requests are handled concurrently; replies go through a queued writer
 // goroutine so a stalled out can never block the read loop. Nothing is written
@@ -201,9 +205,18 @@ func (s *server) dispatch(line []byte) {
 		s.writeErr(req.ID, codeInvalidRequest, "notification methods take no id")
 		return
 	}
+	if s.ctx.Err() != nil {
+		return // session ending: start no new work, write no more replies
+	}
 	hctx, cancel := context.WithCancel(s.ctx)
 	pc := &pendingCall{cancel: cancel}
 	s.mu.Lock()
+	if len(s.pending) >= maxPending {
+		s.mu.Unlock()
+		cancel()
+		s.writeErr(req.ID, codeServerBusy, "too many requests in flight")
+		return
+	}
 	if s.pending[key] != nil {
 		s.mu.Unlock()
 		cancel()
@@ -378,12 +391,20 @@ func (s *server) initialize(params json.RawMessage) (initializeResult, *rpcError
 	return initializeResult{ProtocolVersion: ProtocolVersion, ServerInfo: serverInfo{Name: "fazai", Version: ServerVersion}}, nil
 }
 
-// enqueue appends a reply to the writer queue; it never blocks and drops
-// silently once the queue is closed.
+// enqueue appends a reply to the writer queue; it never blocks. Replies are
+// dropped once the queue is closed or a write failure ended the session, and a
+// full queue is itself a write failure that cancels the session — the peer is
+// not reading.
 func (s *server) enqueue(resp response) {
 	s.wmu.Lock()
-	if s.qclosed {
+	if s.qclosed || s.werr != nil {
 		s.wmu.Unlock()
+		return
+	}
+	if len(s.q) >= maxPending {
+		s.werr = errors.New("mcp: reply queue full")
+		s.wmu.Unlock()
+		s.cancel()
 		return
 	}
 	s.q = append(s.q, resp)

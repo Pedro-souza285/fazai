@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -956,6 +957,48 @@ func TestHalfClosedStdinStillReplies(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve hung after half-closed stdin")
 	}
+}
+
+// A peer that stalls the read side while flooding requests cannot grow memory
+// without bound: pending and the reply queue share a cap, a full queue fails
+// the session, and excess requests are rejected before reaching the proxy.
+func TestFloodBeyondCapFailsFast(t *testing.T) {
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe() // nobody ever reads cliIn
+	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
+		<-ctx.Done()
+		return CallResult{}, ctx.Err()
+	}}
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), srvIn, srvOut, fp) }()
+	if _, err := cliOut.Write([]byte(`{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"` + ProtocolVersion + `"}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Let the initialize handler finish; its reply just queues while the
+	// writer blocks on the first Encode against the dead pipe.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := cliOut.Write([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2*maxPending+8; i++ {
+		line := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"wait","arguments":{}}}`, i) + "\n"
+		if _, err := cliOut.Write([]byte(line)); err != nil {
+			break // input torn down once the session cancels
+		}
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "queue full") {
+			t.Fatalf("Serve = %v, want a reply-queue-full error", err)
+		}
+	case <-time.After(2*writeDrain + time.Second):
+		t.Fatal("Serve did not bound a flooded, stalled session")
+	}
+	if n := fp.callCount(); n != maxPending {
+		t.Fatalf("proxy saw %d calls, want %d (excess rejected before reaching the proxy)", n, maxPending)
+	}
+	_ = cliIn.Close()
+	_ = cliOut.Close()
 }
 
 func TestWriteFailureStopsServe(t *testing.T) {

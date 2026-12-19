@@ -16,6 +16,9 @@ const (
 	// codeNotInitialized rejects tool requests before the initialized
 	// notification (the LSP convention MCP clients also use).
 	codeNotInitialized = -32002
+
+	// codeServerBusy rejects a request when too many are already in flight.
+	codeServerBusy = -32000
 )
 
 // request is one inbound JSON-RPC message. ID stays raw so string and number
