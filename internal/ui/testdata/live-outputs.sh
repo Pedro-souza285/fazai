@@ -82,6 +82,9 @@ FOCUS=HEADLESS-1
 # output. Pixel modes, positions and the FAZAI_LIVE_LAYOUT string derive from it.
 declare -A RECT=([HEADLESS-1]="0 0 800 500" [HEADLESS-2]="800 0 1280 800" [HEADLESS-3]="-1024 0 1024 768")
 declare -A SCALE=([HEADLESS-1]=2 [HEADLESS-2]=1 [HEADLESS-3]=1)
+# Scale after TestLiveCanvas's rescale step (swaymsg output HEADLESS-2 scale 2), for the
+# PNG markers of its scenes named rescaled*.
+declare -A RESCALED=([HEADLESS-2]=2)
 declare -A PIXELS POS
 layout=""
 for o in "${OUTPUTS[@]}"; do
@@ -208,10 +211,12 @@ emit_png() { # scene, output, file
 			return 1
 		}
 	fi
-	local b64
+	local b64 scale=${SCALE[$o]}
+	# TestLiveCanvas rescales outputs before its scenes named rescaled*.
+	if [[ $scene == rescaled* && -n ${RESCALED[$o]:-} ]]; then scale=${RESCALED[$o]}; fi
 	b64=$(base64 -w0 "$f") || { echo "live-outputs: base64 failed for $scene on $o" >&2; return 1; }
 	printf '### FAZAI-PNG-BEGIN scene=%s output=%s scale=%s\n%s\n### FAZAI-PNG-END\n' \
-		"$scene" "$o" "${SCALE[$o]}" "$b64"
+		"$scene" "$o" "$scale" "$b64"
 }
 
 # export_pngs <dir>: emit every <scene>.HEADLESS-N.png as a marked block. Anything
