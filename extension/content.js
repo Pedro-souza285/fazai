@@ -18,7 +18,7 @@
   const MAX_WAIT_TIMEOUT_MS = 30000;
   const DEFAULT_WAIT_TIMEOUT_MS = 5000;
   const MAX_DEADLINE_WINDOW_MS = 30000;
-  const WAIT_POLL_MS = 50;
+  const WAIT_POLL_MS = 200;
   const MAX_WAIT_MATCHES = 512;
   const MAX_CANCELLED_IDS = 128;
   const MAX_FORM_CONTROLS = 1000;
@@ -95,7 +95,7 @@
   }
 
   function boundedMessage(value) {
-    const raw = String(value ?? "").slice(0, MAX_ERROR_CHARS * 4);
+    const raw = String(value ?? "").slice(0, MAX_ERROR_CHARS * 4).replace(/[\u0000-\u001f\u007f]+/gu, " ");
     return clip(normalizeSpaces(raw), MAX_ERROR_CHARS);
   }
 
@@ -258,6 +258,10 @@
 
     function errorText(error) {
       if (error instanceof ContentError) return error.message;
+      if (error && typeof error === "object" && typeof error.message === "string") {
+        const message = boundedMessage(error.message);
+        if (message) return message;
+      }
       return "Content script error";
     }
 
@@ -343,6 +347,17 @@
       return current;
     }
 
+    function revalidateAfterEffect(pair, operation, deadline, expected) {
+      assertLive(operation, deadline);
+      let current;
+      try {
+        current = snapshots.resolve(doc, pair.snapshotID, pair.ref);
+      } catch (_) {
+        return null;
+      }
+      return current === expected ? current : null;
+    }
+
     function focusAndRevalidate(element, pair, operation, deadline) {
       if (typeof element.focus !== "function") fail("element cannot be focused");
       element.focus({ preventScroll: true });
@@ -421,6 +436,7 @@
       const tag = tagName(element);
       if (tag === "input" || tag === "textarea") {
         setNativeValue(element, tag === "input" ? "HTMLInputElement" : "HTMLTextAreaElement", args.text);
+        if (element.value !== args.text) fail("the field did not accept the requested value");
         dispatch(element, createInputEvent(args.text));
         element = revalidateSame(pair, operation, deadline, element);
         validateFillTarget(element, pair);
@@ -509,27 +525,47 @@
       return tag === "input" && ["submit", "image"].includes(inputType(element));
     }
 
-    function defaultSubmitter(form) {
+    function formControls(form) {
       const controls = form.elements;
-      if (!controls || typeof controls.length !== "number") return null;
-      const count = Math.min(controls.length, MAX_FORM_CONTROLS);
-      for (let index = 0; index < count; index += 1) {
+      if (!controls || typeof controls.length !== "number") return [];
+      if (controls.length > MAX_FORM_CONTROLS) fail("form has too many controls");
+      const result = [];
+      for (let index = 0; index < controls.length; index += 1) {
         const control = controls[index];
-        if (control && isSubmitButton(control)) return control;
+        if (control) result.push(control);
+      }
+      return result;
+    }
+
+    function defaultSubmitter(controls) {
+      for (const control of controls) {
+        if (isSubmitButton(control)) return control;
       }
       return null;
+    }
+
+    function isBlockingImplicitInput(control) {
+      return tagName(control) === "input" && TEXT_INPUT_TYPES.has(inputType(control));
     }
 
     function submitForm(element) {
       const form = closestForm(element);
       if (!form) fail("no form can be submitted");
-      if (typeof form.requestSubmit !== "function") fail("form submission is not supported");
-      const submitter = defaultSubmitter(form);
+      const controls = formControls(form);
+      const submitter = defaultSubmitter(controls);
       if (submitter) {
         if (isDisabledControl(submitter)) return;
-        form.requestSubmit(submitter);
+        submitter.click();
         return;
       }
+      let blockingInputs = 0;
+      for (const control of controls) {
+        if (isBlockingImplicitInput(control)) {
+          blockingInputs += 1;
+          if (blockingInputs > 1) return;
+        }
+      }
+      if (typeof form.requestSubmit !== "function") fail("form submission is not supported");
       form.requestSubmit();
     }
 
@@ -566,12 +602,15 @@
           if (action !== "none") {
             assertLive(operation, deadline);
             performKeyDefault(element, action);
+            const current = revalidateAfterEffect(pair, operation, deadline, element);
+            if (!current) {
+              return makeResult(`Pressed ${keyInfo.label} on ${pair.ref}. Take a fresh snapshot.`, pair.snapshotID);
+            }
+            element = current;
           }
         }
-        if (element.isConnected === true) {
-          assertLive(operation, deadline);
-          dispatch(element, createKeyboardEvent("keyup", keyInfo));
-        }
+        assertLive(operation, deadline);
+        dispatch(element, createKeyboardEvent("keyup", keyInfo));
         return makeResult(`Pressed ${keyInfo.label} on ${pair.ref}.`, pair.snapshotID);
       }
 
@@ -688,6 +727,7 @@
       let observer = null;
       let interval = null;
       let timer = null;
+      let lastObserverCheck = null;
 
       function cleanup() {
         if (observer) {
@@ -729,13 +769,24 @@
         }
       }
 
+      function checkFromObserver() {
+        if (settled) return;
+        const at = now();
+        if (lastObserverCheck !== null && at - lastObserverCheck < WAIT_POLL_MS) return;
+        lastObserverCheck = at;
+        check();
+      }
+
       try {
         if (typeof MutationObserverCtor === "function") {
           try {
-            observer = new MutationObserverCtor(check);
+            observer = new MutationObserverCtor(checkFromObserver);
             observer.observe(doc.documentElement || doc.body || doc, { childList: true, subtree: true, attributes: true });
           } catch (_) {
-            observer = null;
+            if (observer) {
+              try { observer.disconnect(); } catch (_) { /* ignore cleanup failure */ }
+              observer = null;
+            }
           }
         }
         // CSS visibility can change without DOM mutations (media queries, stylesheet
@@ -857,13 +908,11 @@
     globalThis.fazaiContent = api;
   }
 
-  try {
-    const chromeApi = globalThis.chrome;
-    if (chromeApi && chromeApi.runtime && chromeApi.runtime.onMessage &&
-        typeof document !== "undefined" && !globalThis.__fazaiContentInstalled) {
-      const handler = createContentHandler();
-      chromeApi.runtime.onMessage.addListener(handler.onMessage);
-      Object.defineProperty(globalThis, "__fazaiContentInstalled", { value: true, configurable: false });
-    }
-  } catch (_) { /* content initialization must never break the page */ }
+  const chromeApi = globalThis.chrome;
+  if (chromeApi && chromeApi.runtime && chromeApi.runtime.onMessage &&
+      typeof document !== "undefined" && !globalThis.__fazaiContentInstalled) {
+    const handler = createContentHandler();
+    chromeApi.runtime.onMessage.addListener(handler.onMessage);
+    Object.defineProperty(globalThis, "__fazaiContentInstalled", { value: true, configurable: false });
+  }
 })();

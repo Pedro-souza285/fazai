@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
+import vm from "node:vm";
 
 import "./snapshot.js";
 import "./content.js";
@@ -47,7 +49,13 @@ class FakeHTMLInputElement {}
 Object.defineProperty(FakeHTMLInputElement.prototype, "value", {
   configurable: true,
   get() { return this._value !== undefined ? this._value : ""; },
-  set(value) { this._value = String(value); },
+  set(value) {
+    if (this.localName === "input" && this.type === "number" && value !== "" && !Number.isFinite(Number(value))) {
+      this._value = "";
+      return;
+    }
+    this._value = String(value);
+  },
 });
 
 class FakeHTMLTextAreaElement {}
@@ -344,8 +352,15 @@ class FakeElement extends FakeNode {
       else if (this.type === "radio") this.checked = true;
     }
     const EventCtor = this.ownerDocument.defaultView.Event;
+    let allowed = true;
     if (typeof EventCtor === "function") {
-      this.dispatchEvent(new EventCtor("click", { bubbles: true, cancelable: true }));
+      allowed = this.dispatchEvent(new EventCtor("click", { bubbles: true, cancelable: true })) !== false;
+    }
+    const form = this.form;
+    const isSubmitter = (this.localName === "button" && this.type === "submit") ||
+      (this.localName === "input" && ["submit", "image"].includes(this.type));
+    if (allowed && form && isSubmitter && typeof form.requestSubmit === "function") {
+      form.requestSubmit(this);
     }
   }
 
@@ -839,6 +854,38 @@ test("fill and select use native setters and events, focus once, allow empty val
   assert.equal(fixture.document.createEventCalls, 0);
 });
 
+test("fill rejects values sanitized by the native setter before success or events", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const input = element(document, "input", { type: "number", "aria-label": "Amount" });
+  body.appendChild(input);
+  let inputs = 0;
+  let changes = 0;
+  input.addEventListener("input", () => { inputs += 1; });
+  input.addEventListener("change", () => { changes += 1; });
+  const { handler } = makeHandler(fixture);
+  const snapshot = callSync(handler, command("snap", "snapshot", {}));
+  const snapshotID = snapshot.result.snapshot_id;
+  const ref = firstRef(snapshot.result.text);
+
+  const invalid = callSync(handler, command("fill-invalid", "fill", {
+    snapshot_id: snapshotID, ref, text: "not-a-number",
+  }));
+  assert.equal(invalid.result, undefined);
+  assert.match(invalid.error, /did not accept/u);
+  assert.equal(input.value, "");
+  assert.equal(inputs, 0);
+  assert.equal(changes, 0);
+
+  const valid = callSync(handler, command("fill-valid", "fill", {
+    snapshot_id: snapshotID, ref, text: "12",
+  }));
+  assert.ok(valid.result.text.includes("Filled"));
+  assert.equal(input.value, "12");
+  assert.equal(inputs, 1);
+  assert.equal(changes, 1);
+});
+
 test("input/select mutations mid-effect are revalidated before change or default", () => {
   const fixture = createFixture();
   const { document, body } = fixture;
@@ -902,7 +949,7 @@ test("focus mutations are revalidated before editing events", () => {
   assert.equal(input.value, "");
 });
 
-test("native Enter uses an enabled default submitter via requestSubmit without submit fallback", () => {
+test("native Enter clicks the enabled default submit button without submit fallback", () => {
   const fixture = createFixture();
   const { document, body } = fixture;
   const form = element(document, "form", {});
@@ -914,6 +961,7 @@ test("native Enter uses an enabled default submitter via requestSubmit without s
   const order = [];
   input.addEventListener("keydown", (event) => order.push(`keydown:${event.key}:${event.code}`));
   input.addEventListener("keyup", (event) => order.push(`keyup:${event.key}`));
+  button.addEventListener("click", () => order.push("button-click"));
   form.addEventListener("submit", () => order.push("submit"));
 
   const { handler } = makeHandler(fixture);
@@ -924,7 +972,9 @@ test("native Enter uses an enabled default submitter via requestSubmit without s
     key: "Enter",
   }));
   assert.ok(result.result.text.includes("Pressed Enter"));
-  assert.deepEqual(order, ["keydown:Enter:Enter", "submit", "keyup:Enter"]);
+  assert.ok(!result.result.text.includes("fresh snapshot"));
+  assert.deepEqual(order, ["keydown:Enter:Enter", "button-click", "submit", "keyup:Enter"]);
+  assert.equal(button._clickCount, 1);
   assert.equal(form._requestSubmitCalls.length, 1);
   assert.equal(form._requestSubmitCalls[0], button);
   assert.equal(form._submitCalls, 0);
@@ -978,6 +1028,58 @@ test("form without submit button uses requestSubmit and missing requestSubmit ne
     key: "Enter",
   }));
   assert.match(failed.error, /form submission is not supported/u);
+  assert.equal(form._submitCalls, 0);
+});
+
+test("multi-input form without a submit button does not implicitly submit", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const form = element(document, "form", {});
+  const first = element(document, "input", { "aria-label": "First" });
+  const second = element(document, "input", { "aria-label": "Second" });
+  form.appendChild(first);
+  form.appendChild(second);
+  body.appendChild(form);
+  let keyups = 0;
+  first.addEventListener("keyup", () => { keyups += 1; });
+  const { handler } = makeHandler(fixture);
+  const snapshot = callSync(handler, command("snap", "snapshot", {}));
+  const result = callSync(handler, command("press", "press", {
+    snapshot_id: snapshot.result.snapshot_id,
+    ref: firstRef(snapshot.result.text),
+    key: "Enter",
+  }));
+  assert.ok(result.result.text.includes("Pressed Enter"));
+  assert.equal(keyups, 1);
+  assert.equal(form._requestSubmitCalls.length, 0);
+  assert.equal(form._submitCalls, 0);
+});
+
+test("native Enter fails instead of submitting when form controls exceed the scan bound", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const form = element(document, "form", {});
+  const input = element(document, "input", { "aria-label": "Query" });
+  form.appendChild(input);
+  body.appendChild(form);
+  const controls = Array.from({ length: 1001 }, () => ({
+    localName: "input",
+    type: "text",
+    disabled: false,
+    parentElement: null,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+  }));
+  Object.defineProperty(form, "elements", { configurable: true, value: controls });
+  const { handler } = makeHandler(fixture);
+  const snapshot = callSync(handler, command("snap", "snapshot", {}));
+  const result = callSync(handler, command("press", "press", {
+    snapshot_id: snapshot.result.snapshot_id,
+    ref: firstRef(snapshot.result.text),
+    key: "Enter",
+  }));
+  assert.match(result.error, /too many controls/u);
+  assert.equal(form._requestSubmitCalls.length, 0);
   assert.equal(form._submitCalls, 0);
 });
 
@@ -1042,6 +1144,33 @@ test("Space keyup mutations are revalidated before default", () => {
   assert.equal(button._clickCount, 0);
 });
 
+test("Enter skips keyup and asks for a fresh snapshot when the target changes or detaches after default", () => {
+  for (const mode of ["changed", "detached"]) {
+    const fixture = createFixture();
+    const { document, body } = fixture;
+    const button = element(document, "button", {}, "Activate");
+    let clicks = 0;
+    let keyups = 0;
+    button.addEventListener("click", () => {
+      clicks += 1;
+      if (mode === "changed") button.textContent = "Activated";
+      else button.remove();
+    });
+    button.addEventListener("keyup", () => { keyups += 1; });
+    body.appendChild(button);
+    const { handler } = makeHandler(fixture);
+    const snapshot = callSync(handler, command("snap", "snapshot", {}));
+    const result = callSync(handler, command("press", "press", {
+      snapshot_id: snapshot.result.snapshot_id,
+      ref: firstRef(snapshot.result.text),
+      key: "Enter",
+    }));
+    assert.equal(clicks, 1, mode);
+    assert.equal(keyups, 0, mode);
+    assert.match(result.result.text, /fresh snapshot/u, mode);
+  }
+});
+
 test("whole-page text uses 3000-node override and bounded truncation markers", () => {
   const fixture = createFixture();
   const { document, body } = fixture;
@@ -1091,6 +1220,7 @@ test("wait checks visibility periodically with observer and cleans up on success
   assert.equal(observers.length, 1);
   assert.equal(observers[0].observed.options.attributes, true);
   assert.equal(timers.intervals.size, 1);
+  assert.ok([...timers.intervals.values()][0].delay >= 150);
   assert.equal(timers.timeouts.size, 1);
 
   ready.style.visibility = "visible";
@@ -1145,6 +1275,68 @@ test("wait checks visibility periodically with observer and cleans up on success
   assert.equal(timers.timeouts.size, 0);
 });
 
+test("wait throttles observer scans", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const hidden = element(document, "div", { id: "later", hidden: "" });
+  body.appendChild(hidden);
+  const { handler, clock, timers, observers } = makeHandler(fixture);
+  let scans = 0;
+  const originalQuery = document.querySelectorAll.bind(document);
+  document.querySelectorAll = (...args) => {
+    scans += 1;
+    return originalQuery(...args);
+  };
+
+  const waitState = callHandler(handler, command("w-throttle", "wait", { selector: "#later", timeout_ms: 5000 }));
+  scans = 0;
+  observers[0].callback([]);
+  observers[0].callback([]);
+  assert.equal(scans, 1);
+  clock.now = 1350;
+  observers[0].callback([]);
+  assert.equal(scans, 2);
+  timers.tickIntervals();
+  assert.equal(scans, 3);
+
+  hidden.hidden = false;
+  timers.tickIntervals();
+  assert.equal(waitState.responded, true);
+  assert.match(waitState.response.result.text, /Selector became visible/u);
+  assert.equal(observers[0].disconnected, true);
+  assert.equal(timers.intervals.size, 0);
+  assert.equal(timers.timeouts.size, 0);
+});
+
+test("wait disconnects an observer whose observe call fails", () => {
+  const brokenFixture = createFixture();
+  const brokenHidden = element(brokenFixture.document, "div", { id: "broken", hidden: "" });
+  brokenFixture.body.appendChild(brokenHidden);
+  let brokenInstance = null;
+  class BrokenObserver extends FakeMutationObserver {
+    constructor(callback) {
+      super(callback);
+      brokenInstance = this;
+    }
+
+    observe() {
+      throw new Error("observe failed");
+    }
+  }
+  const broken = makeHandler(brokenFixture, { env: { MutationObserver: BrokenObserver } });
+  const brokenWait = callHandler(broken.handler, command("w-broken", "wait", { selector: "#broken", timeout_ms: 5000 }));
+  assert.ok(brokenInstance);
+  assert.equal(brokenInstance.disconnectCalls, 1);
+  assert.equal(broken.timers.intervals.size, 1);
+  assert.ok([...broken.timers.intervals.values()][0].delay >= 150);
+  brokenHidden.hidden = false;
+  broken.timers.tickIntervals();
+  assert.equal(brokenWait.responded, true);
+  assert.match(brokenWait.response.result.text, /Selector became visible/u);
+  assert.equal(broken.timers.intervals.size, 0);
+  assert.equal(broken.timers.timeouts.size, 0);
+});
+
 test("no fallback retries for focus, value setters, event constructors or scrolling", () => {
   const focusFixture = createFixture();
   const focusButton = element(focusFixture.document, "button", {}, "Run");
@@ -1160,7 +1352,8 @@ test("no fallback retries for focus, value setters, event constructors or scroll
     snapshot_id: focusSnap.result.snapshot_id,
     ref: firstRef(focusSnap.result.text),
   }));
-  assert.match(focusFailed.error, /Content script error/u);
+  assert.match(focusFailed.error, /focus failed/u);
+  assert.ok(focusFailed.error.length <= 200);
   assert.equal(focusButton.focusCalls, 1);
   assert.deepEqual(focusButton.focusOptions, { preventScroll: true });
   assert.equal(focusButton._clickCount, 0);
@@ -1245,7 +1438,8 @@ test("no fallback retries for focus, value setters, event constructors or scroll
     direction: "down",
     pixels: 400,
   }));
-  assert.match(scrollFailed.error, /Content script error/u);
+  assert.match(scrollFailed.error, /scroll failed/u);
+  assert.ok(scrollFailed.error.length <= 200);
   assert.equal(container.scrollCalls, 1);
   assert.deepEqual(container.lastScrollOptions, { left: 0, top: 400, behavior: "instant" });
   assert.equal(container.scrollTop, 0);
@@ -1297,4 +1491,34 @@ test("unsupported key semantics reject before dispatching events", () => {
     assert.ok(result.error, `expected error for ${key}`);
   }
   assert.equal(keydowns, 0);
+});
+
+test("generic errors use bounded sanitized Error.message and stay generic for non-errors", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const button = element(document, "button", {}, "Run");
+  body.appendChild(button);
+  const { handler } = makeHandler(fixture);
+  const snapshot = callSync(handler, command("snap", "snapshot", {}));
+  const snapshotID = snapshot.result.snapshot_id;
+  const ref = firstRef(snapshot.result.text);
+
+  button.focus = () => { throw new Error(`focus failed\n\u0000${"x".repeat(500)}`); };
+  const longError = callSync(handler, command("click-long", "click", { snapshot_id: snapshotID, ref }));
+  assert.match(longError.error, /^focus failed/u);
+  assert.ok(longError.error.length <= 200);
+  assert.ok(!longError.error.includes("\n"));
+
+  button.focus = () => { throw "raw secret string"; };
+  const nonError = callSync(handler, command("click-non-error", "click", { snapshot_id: snapshotID, ref }));
+  assert.equal(nonError.error, "Content script error");
+});
+
+test("content initialization does not swallow setup errors", () => {
+  const source = fs.readFileSync(new URL("./content.js", import.meta.url), "utf8");
+  const context = {
+    chrome: { runtime: { onMessage: { addListener() {} } } },
+    document: { nodeType: 9, defaultView: null },
+  };
+  assert.throws(() => vm.runInNewContext(source, context), /snapshot helper is not available/u);
 });
