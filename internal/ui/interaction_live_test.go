@@ -459,7 +459,7 @@ func (x *ix) settingsHeaderFocus(which copybook.Key) {
 	})
 	entry := x.entryByPlaceholder(root, copybook.SettingsLanguagePlaceholder)
 	x.grab(nav[1])
-	x.tabTo("the language field", x.is(entry), entry)
+	x.tabTo("the language field", x.inside(entry), entry)
 	x.typeKeys("en")
 	x.waitState("Save and Discard on after an edit", func() bool { return save.Sensitive() && discard.Sensitive() })
 	target := save
@@ -500,11 +500,15 @@ func (x *ix) settingsModelSearchKeyboard() {
 		return x.modelRow(root, "sonnet") != nil
 	})
 	x.grab(nav[1])
-	x.tabTo("the model search field", x.is(search), search)
+	x.tabTo("the model search field", x.inside(search), search)
 	x.typeKeys("sonnet")
-	x.waitState("the model search filtered", func() bool { return search.Text() == "sonnet" })
+	x.waitState("the model search filtered", func() bool {
+		return search.Text() == "sonnet" && x.modelRow(root, "sonnet") != nil && x.modelRow(root, "haiku") == nil
+	})
 	x.quiet()
-	x.requireFocus("the search field after filtering", search)
+	if f := x.focus(); !x.within(f, search) {
+		x.fail("the search field after filtering: focus is on %s; %s", x.describe(f), x.keyDiag())
+	}
 	if save.Sensitive() || discard.Sensitive() {
 		x.fail("searching dirtied the draft: Save sensitive %v, Discard sensitive %v", save.Sensitive(), discard.Sensitive())
 	}
@@ -523,7 +527,8 @@ func (x *ix) settingsModelSearchKeyboard() {
 	x.tabTo(copybook.Text(copybook.SettingsDiscard), x.is(discard), discard)
 	x.key("space")
 	x.waitState("the model draft discarded", func() bool {
-		return !save.Sensitive() && !discard.Sensitive() && !row.Active() && !row.HasCSSClass(style.ClassSelected)
+		current := x.modelRow(root, "sonnet")
+		return !save.Sensitive() && !discard.Sensitive() && current != nil && !current.Active() && !current.HasCSSClass(style.ClassSelected)
 	})
 	x.quiet()
 	x.requireStaysIn(root, "after Discard reverted the model choice")
