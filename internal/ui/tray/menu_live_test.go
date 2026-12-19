@@ -231,12 +231,18 @@ func TestLiveTrayMenuGroupPropertiesAndErrors(t *testing.T) {
 		t.Fatalf("explicit group rows = %#v, want Quit then root with unknown id skipped", explicit)
 	}
 
-	var value dbus.Variant
-	if err := obj.Call(menuInterface+".GetProperty", 0, int32(ToggleYolo), "toggle-state").Store(&value); err != nil {
-		t.Fatalf("GetProperty toggle-state: %v", err)
-	}
+	value := callMenuProperty(t, obj, int32(ToggleYolo), "toggle-state")
 	if value.Value() != int32(0) {
 		t.Fatalf("toggle-state = %#v, want int32(0)", value.Value())
+	}
+	if got := callMenuProperty(t, obj, int32(Talk), "enabled").Value(); got != true {
+		t.Fatalf("default enabled = %#v, want true", got)
+	}
+	if got := callMenuProperty(t, obj, int32(Talk), "visible").Value(); got != true {
+		t.Fatalf("default visible = %#v, want true", got)
+	}
+	if got := callMenuProperty(t, obj, int32(Talk), "type").Value(); got != "standard" {
+		t.Fatalf("default type = %#v, want standard", got)
 	}
 	assertDBusInvalidArgs(t, obj.Call(menuInterface+".GetProperty", 0, int32(99), "label").Err)
 	assertDBusInvalidArgs(t, obj.Call(menuInterface+".GetProperty", 0, int32(Talk), "missing").Err)
@@ -563,6 +569,15 @@ func callMenuGroupProperties(t *testing.T, obj dbus.BusObject, ids []int32, name
 		t.Fatalf("GetGroupProperties(%v,%q): %v", ids, names, err)
 	}
 	return rows
+}
+
+func callMenuProperty(t *testing.T, obj dbus.BusObject, id int32, name string) dbus.Variant {
+	t.Helper()
+	var value dbus.Variant
+	if err := obj.Call(menuInterface+".GetProperty", 0, id, name).Store(&value); err != nil {
+		t.Fatalf("GetProperty(%d,%q): %v", id, name, err)
+	}
+	return value
 }
 
 func callMenuEvent(t *testing.T, obj dbus.BusObject, id int32, eventID string) {
