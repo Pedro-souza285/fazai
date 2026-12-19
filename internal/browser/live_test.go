@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
@@ -16,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -31,17 +29,19 @@ import (
 // needs an isolated remote Wayland compositor and browser binaries; every process and server is
 // bounded and cleaned up even when the test fails.
 const (
-	liveBrowserFlag        = "FAZAI_LIVE_BROWSER"
-	liveAgentBrowserSess   = "p2-web"
-	liveFixtureName        = "fazai phase 2"
-	liveConnectTimeout     = 90 * time.Second
-	liveReconnectTimeout   = 45 * time.Second
-	liveOpenTimeout        = 90 * time.Second
-	liveCloseTimeout       = 20 * time.Second
-	liveCallTimeout        = 35 * time.Second
-	liveCommandTimeout     = 10 * time.Second
-	liveCancelContextLimit = 400 * time.Millisecond
-	liveMaxScreenshotBytes = 8 << 20
+	liveBrowserFlag         = "FAZAI_LIVE_BROWSER"
+	liveAgentBrowserSess    = "p2-web"
+	liveFixtureName         = "fazai phase 2"
+	liveFixtureColor        = "green"
+	liveConnectTimeout      = 90 * time.Second
+	liveReconnectTimeout    = 45 * time.Second
+	liveOpenTimeout         = 90 * time.Second
+	liveCloseTimeout        = 20 * time.Second
+	liveCallTimeout         = 35 * time.Second
+	liveCommandTimeout      = 10 * time.Second
+	liveMaxScreenshotBytes  = 5 << 20
+	liveMaxScreenshotDim    = 16384
+	liveMaxScreenshotPixels = 36_000_000
 )
 
 type liveTab struct {
@@ -102,13 +102,10 @@ type liveDaemon struct {
 	stopped bool
 }
 
-var (
-	liveSelectElementRE = regexp.MustCompile(`(?is)<select\b[^>]*>(.*?)</select>`)
-	liveOptionRE        = regexp.MustCompile(`(?is)<option\b([^>]*)>(.*?)</option>`)
-	liveValueAttrRE     = regexp.MustCompile(`(?i)\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
-	liveDisabledAttrRE  = regexp.MustCompile(`(?i)\bdisabled\b`)
-	liveTagsRE          = regexp.MustCompile(`<[^>]*>`)
-)
+type liveCallOutcome struct {
+	result json.RawMessage
+	err    error
+}
 
 // TestLiveBrowserExtensionBridge runs only when FAZAI_LIVE_BROWSER=1 and both executable paths
 // are absolute. It requires a preconfigured headless/nested Wayland environment and the
@@ -146,7 +143,6 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(extensionDir, "manifest.json")); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("extension manifest is missing under %s: %v", extensionDir, err)
 	}
-	selectValue := liveFixtureSelectValue(t, fixtureHTML)
 
 	fixtureServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && r.URL.Path != "/fixture.html" {
@@ -174,7 +170,8 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 			t.Fatalf("create isolated directory %s: %v", dir, err)
 		}
 	}
-	env := liveBrowserEnv(os.Environ(), root, socketPath)
+	namespace := fmt.Sprintf("fazai-live-%d-%d", os.Getpid(), time.Now().UnixNano())
+	env := liveBrowserEnv(os.Environ(), root, socketPath, namespace)
 
 	d1 := liveStartDaemon(t, socketPath)
 	t.Cleanup(func() { d1.stop(t) })
@@ -185,16 +182,21 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	}
 	t.Logf("installed native host manifest %s", strings.Join(installed, ", "))
 	profileDir := filepath.Join(configRoot, "chromium")
+	chromiumArgs := liveChromiumArgs()
+	t.Logf("Chromium launch args: %s", chromiumArgs)
 
-	t.Cleanup(func() { liveCloseAgentBrowser(t, agentBrowser, env) })
+	liveRequireNoAgentBrowserSession(t, agentBrowser, root, env, liveAgentBrowserSess)
+	// Closing the browser session before server/tempdir cleanups also runs on t.Fatal via defer;
+	// t.Cleanup handles every process the test starts before this point.
+	defer liveCloseAgentBrowser(t, agentBrowser, root, env)
 	openStart := time.Now()
-	openOutput, err := liveRunAgentBrowser(agentBrowser, env, liveOpenTimeout,
+	openOutput, err := liveRunAgentBrowser(agentBrowser, root, env, liveOpenTimeout,
 		"--session", liveAgentBrowserSess,
 		"--headed",
 		"--executable-path", browserExe,
 		"--profile", profileDir,
 		"--extension", extensionDir,
-		"--args", "--ozone-platform=wayland",
+		"--args", chromiumArgs,
 		"open", fixtureURL,
 	)
 	if err != nil {
@@ -248,10 +250,15 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	liveCall(t, d1.bridge, firstConn, "select", map[string]any{
 		"snapshot_id": snap1.SnapshotID,
 		"ref":         selectRef,
-		"value":       selectValue,
+		"value":       liveFixtureColor,
 	}, &plain)
 	if !strings.Contains(plain.Text, selectRef) {
 		t.Fatalf("select result text = %q, want ref %s", plain.Text, selectRef)
+	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#color"); got != liveFixtureColor {
+		t.Fatalf("agent-browser get value #color = %q, want %q", got, liveFixtureColor)
+	} else {
+		t.Logf("agent-browser independently verified #color=%q", got)
 	}
 
 	liveCall(t, d1.bridge, firstConn, "click", map[string]any{
@@ -290,6 +297,14 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if !strings.Contains(textRes.Text, expected) {
 		t.Fatalf("page text does not contain %q: %.1000s", expected, textRes.Text)
 	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#result"); got != expected {
+		t.Fatalf("agent-browser get text #result = %q, want %q", got, expected)
+	}
+	details := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#details")
+	if !strings.Contains(strings.ToLower(details), liveFixtureColor) {
+		t.Fatalf("agent-browser get text #details = %q, want it to show color %q", liveClip(details, 500), liveFixtureColor)
+	}
+	t.Logf("agent-browser independently verified #result=%q details=%q", expected, liveClip(details, 200))
 
 	var shot liveScreenshotResult
 	liveCall(t, d1.bridge, firstConn, "screenshot", nil, &shot)
@@ -308,16 +323,37 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 		t.Fatalf("stale fill changed the page: %.1000s", textRes.Text)
 	}
 
-	cancelErr, cancelElapsed := liveCallError(t, d1.bridge, firstConn, "wait", map[string]any{
+	cancelCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	waitRaw := liveMarshalArgs(t, "wait", map[string]any{
 		"tab_id":     originalTab,
 		"selector":   "#fazai-live-missing",
 		"timeout_ms": 5000,
-	}, liveCancelContextLimit)
-	if !errors.Is(cancelErr, context.DeadlineExceeded) {
-		t.Fatalf("canceled wait error = %v, want context deadline exceeded", cancelErr)
-	}
-	if cancelElapsed > 3*time.Second {
-		t.Fatalf("canceled wait took %s, want under 3s", cancelElapsed.Round(time.Millisecond))
+	})
+	waitOutcome := make(chan liveCallOutcome, 1)
+	go func() {
+		result, err := d1.bridge.Call(cancelCtx, firstConn, "wait", waitRaw)
+		waitOutcome <- liveCallOutcome{result: result, err: err}
+	}()
+	liveAwaitActiveCall(t, d1.bridge, 5*time.Second)
+	time.Sleep(150 * time.Millisecond)
+	cancelStart := time.Now()
+	cancelWait()
+	select {
+	case outcome := <-waitOutcome:
+		cancelElapsed := time.Since(cancelStart)
+		if outcome.err == nil {
+			t.Fatalf("canceled wait succeeded after %s: %.300s", cancelElapsed.Round(time.Millisecond), string(outcome.result))
+		}
+		if !errors.Is(outcome.err, context.Canceled) {
+			t.Fatalf("canceled wait error = %v, want context.Canceled", outcome.err)
+		}
+		if cancelElapsed > 3*time.Second {
+			t.Fatalf("canceled wait took %s, want under 3s", cancelElapsed.Round(time.Millisecond))
+		}
+		t.Logf("bridge wait canceled in %s: %v", cancelElapsed.Round(time.Millisecond), outcome.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled wait did not return within 5s")
 	}
 	recoveryStart := time.Now()
 	liveCall(t, d1.bridge, firstConn, "tabs", nil, &tabs)
@@ -439,6 +475,9 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if !strings.Contains(textRes.Text, expected) {
 		t.Fatalf("page text after reconnect action does not contain %q: %.1000s", expected, textRes.Text)
 	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#result"); got != expected {
+		t.Fatalf("agent-browser get text #result after reconnect = %q, want %q", got, expected)
+	}
 	t.Logf("live browser bridge test completed in %s", time.Since(testStart).Round(time.Millisecond))
 }
 
@@ -480,55 +519,7 @@ func liveFixturePath() (string, error) {
 	return "", fmt.Errorf("fixture not found; tried %s", strings.Join(candidates, ", "))
 }
 
-func liveFixtureSelectValue(t *testing.T, fixtureHTML []byte) string {
-	t.Helper()
-	selectMatch := liveSelectElementRE.FindSubmatch(fixtureHTML)
-	if selectMatch == nil {
-		t.Fatal("live fixture has no native select element")
-	}
-	options := liveOptionRE.FindAllSubmatch(selectMatch[1], -1)
-	var values []string
-	for _, option := range options {
-		attrs := string(option[1])
-		if liveDisabledAttrRE.MatchString(attrs) {
-			continue
-		}
-		value := ""
-		if match := liveValueAttrRE.FindStringSubmatch(attrs); match != nil {
-			for _, group := range match[1:] {
-				if group != "" {
-					value = group
-					break
-				}
-			}
-		} else {
-			value = strings.TrimSpace(liveTagsRE.ReplaceAllString(string(option[2]), ""))
-		}
-		value = strings.TrimSpace(html.UnescapeString(value))
-		if value == "" {
-			continue
-		}
-		seen := false
-		for _, existing := range values {
-			if existing == value {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			values = append(values, value)
-		}
-	}
-	if len(values) == 0 {
-		t.Fatal("live fixture select has no usable option value")
-	}
-	if len(values) > 1 {
-		return values[1]
-	}
-	return values[0]
-}
-
-func liveBrowserEnv(base []string, root, socketPath string) []string {
+func liveBrowserEnv(base []string, root, socketPath, namespace string) []string {
 	drop := map[string]bool{
 		"HOME":            true,
 		"XDG_CONFIG_HOME": true,
@@ -537,7 +528,7 @@ func liveBrowserEnv(base []string, root, socketPath string) []string {
 		"XDG_DATA_HOME":   true,
 		"FAZAI_SOCKET":    true,
 	}
-	env := make([]string, 0, len(base)+10)
+	env := make([]string, 0, len(base)+11)
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
 		if drop[key] || strings.HasPrefix(key, "AGENT_BROWSER_") {
@@ -553,8 +544,17 @@ func liveBrowserEnv(base []string, root, socketPath string) []string {
 		"XDG_DATA_HOME="+filepath.Join(root, "data"),
 		"FAZAI_SOCKET="+socketPath,
 		"AGENT_BROWSER_NO_XVFB=1",
+		"AGENT_BROWSER_NAMESPACE="+namespace,
 	)
 	return env
+}
+
+func liveChromiumArgs() string {
+	args := "--ozone-platform=wayland"
+	if os.Getenv("FAZAI_LIVE_CONTAINER") == "1" {
+		args += ",--no-sandbox,--disable-dev-shm-usage,--disable-gpu"
+	}
+	return args
 }
 
 func liveStartDaemon(t *testing.T, socketPath string) *liveDaemon {
@@ -608,10 +608,11 @@ func liveAwaitConnection(t *testing.T, bridge *Bridge, timeout time.Duration) (s
 	}
 }
 
-func liveRunAgentBrowser(bin string, env []string, timeout time.Duration, args ...string) (string, error) {
+func liveRunAgentBrowser(bin, dir string, env []string, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -635,14 +636,107 @@ func liveRunAgentBrowser(bin string, env []string, timeout time.Duration, args .
 	return string(out), err
 }
 
-func liveCloseAgentBrowser(t *testing.T, bin string, env []string) {
-	t.Helper()
-	out, err := liveRunAgentBrowser(bin, env, liveCloseTimeout, "--session", liveAgentBrowserSess, "close")
+func liveAgentBrowserSessionNames(bin, dir string, env []string) ([]string, string, error) {
+	out, err := liveRunAgentBrowser(bin, dir, env, liveCommandTimeout, "session", "list")
 	if err != nil {
-		t.Logf("agent-browser close failed: %v: %s", err, liveClip(strings.TrimSpace(out), 1000))
-		return
+		return nil, out, err
 	}
-	t.Logf("agent-browser close: %s", liveClip(strings.TrimSpace(out), 500))
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "->"))
+		if trimmed == "" || strings.HasSuffix(trimmed, ":") || strings.EqualFold(trimmed, "No active sessions") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) > 0 {
+			names = append(names, fields[0])
+		}
+	}
+	return names, out, nil
+}
+
+func liveRequireNoAgentBrowserSession(t *testing.T, bin, dir string, env []string, session string) {
+	t.Helper()
+	names, out, err := liveAgentBrowserSessionNames(bin, dir, env)
+	if err != nil {
+		t.Fatalf("agent-browser session list failed before launch: %v: %s", err, liveClip(strings.TrimSpace(out), 1000))
+	}
+	for _, name := range names {
+		if name == session {
+			t.Fatalf("preexisting agent-browser session %q is active; refusing to launch: %s", session, liveClip(strings.TrimSpace(out), 1000))
+		}
+	}
+}
+
+func liveCloseAgentBrowser(t *testing.T, bin, dir string, env []string) {
+	t.Helper()
+	names, out, listErr := liveAgentBrowserSessionNames(bin, dir, env)
+	if listErr != nil {
+		t.Errorf("agent-browser session list failed before close: %v: %s", listErr, liveClip(strings.TrimSpace(out), 1000))
+	}
+	present := false
+	for _, name := range names {
+		if name == liveAgentBrowserSess {
+			present = true
+		}
+	}
+	if present || listErr != nil {
+		closeOut, closeErr := liveRunAgentBrowser(bin, dir, env, liveCloseTimeout, "--session", liveAgentBrowserSess, "close")
+		if closeErr != nil {
+			t.Errorf("agent-browser close failed: %v: %s", closeErr, liveClip(strings.TrimSpace(closeOut), 1000))
+		} else {
+			t.Logf("agent-browser close: %s", liveClip(strings.TrimSpace(closeOut), 500))
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		after, afterOut, afterErr := liveAgentBrowserSessionNames(bin, dir, env)
+		if afterErr != nil {
+			t.Errorf("agent-browser session list failed after close: %v: %s", afterErr, liveClip(strings.TrimSpace(afterOut), 1000))
+			return
+		}
+		stillPresent := false
+		for _, name := range after {
+			if name == liveAgentBrowserSess {
+				stillPresent = true
+			}
+		}
+		if !stillPresent {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("agent-browser session %q is still listed after close: %s", liveAgentBrowserSess, liveClip(strings.TrimSpace(afterOut), 1000))
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func liveAgentBrowserGet(t *testing.T, bin, dir string, env []string, what, selector string) string {
+	t.Helper()
+	out, err := liveRunAgentBrowser(bin, dir, env, liveCommandTimeout, "--session", liveAgentBrowserSess, "get", what, selector)
+	if err != nil {
+		t.Fatalf("agent-browser get %s %s failed: %v: %s", what, selector, err, liveClip(strings.TrimSpace(out), 1000))
+	}
+	return strings.TrimSpace(out)
+}
+
+func liveAwaitActiveCall(t *testing.T, bridge *Bridge, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		bridge.mu.Lock()
+		active := bridge.session != nil && bridge.session.active != nil
+		bridge.mu.Unlock()
+		if active {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("wait command was not delivered to the browser session")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func liveMarshalArgs(t *testing.T, method string, args any) json.RawMessage {
@@ -820,8 +914,8 @@ func liveCheckScreenshot(t *testing.T, shot liveScreenshotResult, tabID int, fix
 	if shot.Data == "" {
 		t.Fatal("screenshot returned no image data")
 	}
-	if len(shot.Data) > liveMaxScreenshotBytes*2 {
-		t.Fatalf("screenshot base64 data is too large: %d chars", len(shot.Data))
+	if len(shot.Data) > base64.StdEncoding.EncodedLen(liveMaxScreenshotBytes) {
+		t.Fatalf("screenshot base64 data is larger than %d decoded bytes: %d chars", liveMaxScreenshotBytes, len(shot.Data))
 	}
 	var wantFormat string
 	switch shot.MimeType {
@@ -839,16 +933,33 @@ func liveCheckScreenshot(t *testing.T, shot liveScreenshotResult, tabID int, fix
 	if len(raw) == 0 || len(raw) > liveMaxScreenshotBytes {
 		t.Fatalf("screenshot raw size = %d bytes, want 1..%d", len(raw), liveMaxScreenshotBytes)
 	}
-	img, format, err := image.Decode(bytes.NewReader(raw))
+	config, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode screenshot image header in memory (%d bytes): %v", len(raw), err)
+	}
+	if format != wantFormat {
+		t.Fatalf("screenshot header format = %q, mimeType = %q", format, shot.MimeType)
+	}
+	if config.Width <= 0 || config.Height <= 0 {
+		t.Fatalf("screenshot image has invalid dimensions %dx%d", config.Width, config.Height)
+	}
+	if config.Width > liveMaxScreenshotDim || config.Height > liveMaxScreenshotDim {
+		t.Fatalf("screenshot dimensions %dx%d exceed %d pixels per edge", config.Width, config.Height, liveMaxScreenshotDim)
+	}
+	if int64(config.Width) > int64(liveMaxScreenshotPixels)/int64(config.Height) {
+		t.Fatalf("screenshot %dx%d exceeds %d pixels", config.Width, config.Height, liveMaxScreenshotPixels)
+	}
+	img, decodedFormat, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatalf("decode screenshot image in memory (%d bytes): %v", len(raw), err)
 	}
-	if format != wantFormat {
-		t.Fatalf("screenshot decoded format = %q, mimeType = %q", format, shot.MimeType)
+	if decodedFormat != wantFormat {
+		t.Fatalf("screenshot decoded format = %q, mimeType = %q", decodedFormat, shot.MimeType)
 	}
 	bounds := img.Bounds()
-	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
-		t.Fatalf("screenshot image has empty bounds %v", bounds)
+	if bounds.Dx() != config.Width || bounds.Dy() != config.Height {
+		t.Fatalf("screenshot dimensions changed while decoding: header %dx%d, decoded %dx%d",
+			config.Width, config.Height, bounds.Dx(), bounds.Dy())
 	}
 	t.Logf("screenshot decoded in memory: %s %dx%d, %d raw bytes", shot.MimeType, bounds.Dx(), bounds.Dy(), len(raw))
 }
