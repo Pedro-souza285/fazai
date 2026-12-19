@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 // MaxMessageBytes bounds one inbound line. Oversize lines are drained to the
@@ -29,17 +30,25 @@ var ServerVersion = "dev"
 
 var errTooLong = errors.New("message exceeds the 8 MiB limit")
 
+// writeDrain bounds shutdown waits: pending handlers get this long to finish,
+// and queued replies get this long to drain before a closable out is closed.
+const writeDrain = 2 * time.Second
+
 // Serve speaks MCP JSON-RPC over newline-delimited in/out until EOF or ctx.
-// Requests are handled concurrently; replies are serialized on out. Nothing is
-// written to out but replies, and nothing is logged. A closable in is closed on
-// ctx end so a blocked read wakes up; a closable out is closed at shutdown so a
-// blocked reply write wakes and its failure is returned.
+// Requests are handled concurrently; replies go through a queued writer
+// goroutine so a stalled out can never block the read loop. Nothing is written
+// to out but replies, and nothing is logged. A closable in is closed on ctx end
+// so a blocked read wakes; a closable out is closed promptly on ctx end, or
+// after a bounded drain window at shutdown, so a blocked write wakes and fails.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) (err error) {
+	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	s := &server{
 		ctx: ctx, in: bufio.NewReaderSize(in, 64<<10), cancel: cancel,
 		enc: json.NewEncoder(out), proxy: proxy, pending: map[string]*pendingCall{},
+		qsig: make(chan struct{}, 1), wdone: make(chan struct{}),
 	}
+	go s.writeLoop()
 	if c, ok := in.(io.Closer); ok {
 		done := make(chan struct{})
 		defer close(done)
@@ -51,15 +60,41 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) (err e
 			}
 		}()
 	}
-	// Cancel in-flight calls before waiting for them: a blocked call (e.g. an
-	// approval wait) must not hold Serve open after the client is gone. Closing
-	// a closable out wakes a blocked reply write; its failure is then reported.
+	if c, ok := out.(io.Closer); ok {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-parent.Done(): // external cancel wakes blocked writes at once
+				_ = c.Close()
+			case <-done:
+			}
+		}()
+	}
 	defer func() {
+		// Cancel in-flight calls first: a blocked call (e.g. an approval wait)
+		// must not hold Serve open after the client is gone.
 		cancel()
-		if c, ok := out.(io.Closer); ok {
-			_ = c.Close()
+		waited := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(waited)
+		}()
+		select {
+		case <-waited:
+		case <-time.After(writeDrain):
+			// A handler ignored cancellation; abandon it. Its late replies are
+			// dropped by closeQ, never panicking on a closed queue.
 		}
-		s.wg.Wait()
+		s.closeQ()
+		select {
+		case <-s.wdone:
+		case <-time.After(writeDrain):
+			if c, ok := out.(io.Closer); ok {
+				_ = c.Close() // wake the blocked write
+				<-s.wdone
+			}
+		}
 		if werr := s.writeFailure(); werr != nil && err == nil {
 			err = werr
 		}
@@ -88,11 +123,16 @@ type server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	in     *bufio.Reader
-	enc    *json.Encoder
-	wmu    sync.Mutex
-	werr   error
+	enc    *json.Encoder // owned by writeLoop
 	proxy  Proxy
 	wg     sync.WaitGroup
+
+	wmu     sync.Mutex // guards q, qclosed, werr
+	q       []response // reply queue, FIFO
+	qclosed bool
+	werr    error
+	qsig    chan struct{} // cap 1: queue-not-empty signal for writeLoop
+	wdone   chan struct{}
 
 	mu          sync.Mutex
 	pending     map[string]*pendingCall // canonical request id → in-flight call
@@ -184,7 +224,7 @@ func (s *server) dispatch(line []byte) {
 			delete(s.pending, key)
 		}
 		s.mu.Unlock()
-		s.write(resp)
+		s.enqueue(resp)
 	}()
 }
 
@@ -338,16 +378,63 @@ func (s *server) initialize(params json.RawMessage) (initializeResult, *rpcError
 	return initializeResult{ProtocolVersion: ProtocolVersion, ServerInfo: serverInfo{Name: "fazai", Version: ServerVersion}}, nil
 }
 
-func (s *server) write(resp response) {
+// enqueue appends a reply to the writer queue; it never blocks and drops
+// silently once the queue is closed.
+func (s *server) enqueue(resp response) {
 	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	if s.werr != nil {
+	if s.qclosed {
+		s.wmu.Unlock()
 		return
 	}
-	if err := s.enc.Encode(resp); err != nil {
-		s.werr = fmt.Errorf("mcp: write: %w", err)
-		s.cancel() // wakes the read loop via the closable input
+	s.q = append(s.q, resp)
+	s.wmu.Unlock()
+	select {
+	case s.qsig <- struct{}{}:
+	default:
 	}
+}
+
+// closeQ stops accepting replies and wakes the writer for the final drain.
+func (s *server) closeQ() {
+	s.wmu.Lock()
+	s.qclosed = true
+	s.wmu.Unlock()
+	select {
+	case s.qsig <- struct{}{}:
+	default:
+	}
+}
+
+// writeLoop is the only writer to out; it drains the reply queue in order and
+// gives up on the first write failure.
+func (s *server) writeLoop() {
+	defer close(s.wdone)
+	for {
+		s.wmu.Lock()
+		batch := s.q
+		s.q = nil
+		closed := s.qclosed
+		s.wmu.Unlock()
+		for _, r := range batch {
+			if err := s.enc.Encode(r); err != nil {
+				s.fail(err)
+				return
+			}
+		}
+		if closed {
+			return
+		}
+		<-s.qsig
+	}
+}
+
+func (s *server) fail(err error) {
+	s.wmu.Lock()
+	if s.werr == nil {
+		s.werr = fmt.Errorf("mcp: write: %w", err)
+	}
+	s.wmu.Unlock()
+	s.cancel() // wakes the read loop via the closable input
 }
 
 func (s *server) writeFailure() error {
@@ -357,5 +444,5 @@ func (s *server) writeFailure() error {
 }
 
 func (s *server) writeErr(id json.RawMessage, code int, msg string) {
-	s.write(response{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: msg}})
+	s.enqueue(response{JSONRPC: jsonrpcVersion, ID: id, Error: &rpcError{Code: code, Message: msg}})
 }

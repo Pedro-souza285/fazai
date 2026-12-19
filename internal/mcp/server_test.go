@@ -821,12 +821,15 @@ func TestBlockedCallEndsOnEOF(t *testing.T) {
 	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
 	fp.waitCalls(t, 1)
 	_ = c.w.Close() // client EOF while a call is still in flight
+	// The canceled call's reply still drains to the still-open read side: a
+	// CallTool failure is an isError tool result, not a protocol error.
+	if r := c.recv(t); string(r.ID) != "9" || r.Error != nil || !strings.Contains(string(r.Result), `"isError":true`) {
+		t.Fatalf("reply = %s %s %+v, want id 9 isError result", r.ID, r.Result, r.Error)
+	}
 	select {
 	case err := <-done:
-		// The canceled call's reply write lands on a closed pipe: a genuine
-		// write failure, not a silent nil.
-		if err == nil || !strings.Contains(err.Error(), "write") {
-			t.Fatalf("Serve = %v, want a write error", err)
+		if err != nil {
+			t.Fatalf("Serve = %v, want nil after a clean drained EOF", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve hung with a blocked call after EOF")
@@ -874,6 +877,85 @@ func TestBlockedWriterWokenOnEOF(t *testing.T) {
 		t.Fatal("Serve hung on a blocked writer after EOF")
 	}
 	_ = cliIn.Close()
+}
+
+// A malformed line produces an error reply from the read loop; a blocked writer
+// must not wedge the loop — EOF still ends Serve inside the drain window and
+// reports the write failure.
+func TestBlockedErrorReplyEOF(t *testing.T) {
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe() // nobody ever reads cliIn
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), srvIn, srvOut, &fakeProxy{}) }()
+	if _, err := cliOut.Write([]byte("not json\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliOut.Close()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
+		}
+	case <-time.After(2 * writeDrain):
+		t.Fatal("Serve hung on a blocked error reply after EOF")
+	}
+	_ = cliIn.Close()
+}
+
+// Same as EOF, but the external ctx must close a closable out promptly — no
+// drain window needed once writes can no longer matter.
+func TestBlockedErrorReplyCancel(t *testing.T) {
+	srvIn, cliOut := io.Pipe()
+	cliIn, srvOut := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, srvIn, srvOut, &fakeProxy{}) }()
+	if _, err := cliOut.Write([]byte("not json\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Give the read loop a moment to dispatch the line before canceling; the
+	// write returning only proves the bytes were read, not yet parsed.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
+		}
+	case <-time.After(2 * writeDrain):
+		t.Fatal("Serve hung on a blocked error reply after cancel")
+	}
+	_ = cliIn.Close()
+	_ = cliOut.Close()
+}
+
+// A client that half-closes stdin after its last request must still get the
+// replies: the writer drains within its window even after EOF.
+func TestHalfClosedStdinStillReplies(t *testing.T) {
+	c, _, done := newClient(t, &fakeProxy{})
+	c.handshake(t)
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"ping"}`)
+	c.sendRaw(t, `not json`)
+	_ = c.w.Close() // EOF on the request side; replies must still arrive
+	got := map[string]rpcResp{}
+	for i := 0; i < 2; i++ {
+		r := c.recv(t)
+		got[string(r.ID)] = r
+	}
+	if r := got["9"]; r.Result == nil || string(r.Result) != "{}" {
+		t.Fatalf("ping reply = %+v, want result {}", r)
+	}
+	if r := got["null"]; r.Error == nil || r.Error.Code != -32700 {
+		t.Fatalf("parse-error reply = %+v, want -32700", r)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve hung after half-closed stdin")
+	}
 }
 
 func TestWriteFailureStopsServe(t *testing.T) {
