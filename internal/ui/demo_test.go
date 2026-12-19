@@ -35,6 +35,10 @@ type testMainLoop struct {
 	startErr error
 	onSync   func()
 
+	// inLoop is true while the loop runs activation, a task or shutdown: test doubles that
+	// must only be called on the main thread check it.
+	inLoop atomic.Bool
+
 	hudMu sync.Mutex
 	hud   *spyHUD
 }
@@ -71,7 +75,7 @@ func (l *testMainLoop) run(
 	onShutdown func(),
 ) error {
 	if l.startErr != nil {
-		onShutdown()
+		l.onLoop(onShutdown)
 		return l.startErr
 	}
 
@@ -86,9 +90,11 @@ func (l *testMainLoop) run(
 		return h, nil
 	}
 
-	if err := onActivate(makeHUD); err != nil {
-		onShutdown()
-		return err
+	var actErr error
+	l.onLoop(func() { actErr = onActivate(makeHUD) })
+	if actErr != nil {
+		l.onLoop(onShutdown)
+		return actErr
 	}
 	close(l.activatedCh)
 
@@ -107,16 +113,22 @@ func (l *testMainLoop) run(
 	for {
 		select {
 		case <-l.quitCh:
-			onShutdown()
+			l.onLoop(onShutdown)
 			close(watchDone)
 			watchWG.Wait()
 			return nil
 		case fn := <-l.tasks:
 			if fn != nil {
-				fn()
+				l.onLoop(fn)
 			}
 		}
 	}
+}
+
+func (l *testMainLoop) onLoop(fn func()) {
+	l.inLoop.Store(true)
+	defer l.inLoop.Store(false)
+	fn()
 }
 
 func (l *testMainLoop) flush(t *testing.T) {
@@ -150,6 +162,7 @@ type spyHUD struct {
 	model        *hudmodel.Model
 	surface      *capture.Surface
 	edge         string
+	edges        []string // every SetEdge call, in order
 	refreshes    int
 	lastView     hudmodel.View
 	actualVis    bool
@@ -196,6 +209,21 @@ func (h *spyHUD) Close() {
 	if surf != nil {
 		surf.Unregister()
 	}
+}
+
+// SetEdge records the edge exactly as given: the host normalizes an unset edge, and a spy
+// that normalized too would hide a host that stopped doing it.
+func (h *spyHUD) SetEdge(edge string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.edges = append(h.edges, edge)
+	h.edge = edge
+}
+
+func (h *spyHUD) setEdgeCalls() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.edges...)
 }
 
 // Track and Raise complete hudSurface. The spy maps no window, so it has nothing to place
@@ -591,12 +619,17 @@ func TestOverlayStableBeforeRunAndDisplaySync(t *testing.T) {
 	}
 }
 
-func TestAppEarlyShowBeforeRunAndReservedWindow(t *testing.T) {
+func TestAppEarlyShowBeforeRun(t *testing.T) {
 	loop := newTestMainLoop()
 	app := newUnitTestApp(loop)
+	wins := newWindowRecorder(app, loop)
+	app.windows = wins.factory
 
 	app.Show("window")
 	app.Show("hud")
+	if n := wins.builds(); n != 0 {
+		t.Fatalf("window built %d times before Run, want 0", n)
+	}
 
 	ctl := newTestController(core.Status{
 		State:        core.StateIdle,
@@ -614,6 +647,11 @@ func TestAppEarlyShowBeforeRunAndReservedWindow(t *testing.T) {
 	if refreshes < 2 || edge != "top" {
 		t.Fatalf("refreshes=%d edge=%q, want >=2 and top", refreshes, edge)
 	}
+	w := wins.only(t)
+	if got := w.callsOf("present"); got != 1 {
+		t.Fatalf("early Show(window) presented %d times, want 1", got)
+	}
+	waitMapped(t, w)
 
 	app.Show("window")
 	ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c-show", Turn: 1, State: core.StateThinking})
@@ -625,6 +663,9 @@ func TestAppEarlyShowBeforeRunAndReservedWindow(t *testing.T) {
 	loop.flush(t)
 	if v, _, _, _, _ := h.snapshot(); v.EntryOpen {
 		t.Fatal("Show(hud) opened entry while controller was busy")
+	}
+	if n, got := wins.builds(), w.callsOf("present"); n != 1 || got != 2 {
+		t.Fatalf("after a second Show(window): builds=%d presents=%d, want 1 and 2", n, got)
 	}
 
 	if err := stop(); err != nil {
@@ -857,8 +898,8 @@ func TestLiveGTKHostLifecycle(t *testing.T) {
 	idlePath := filepath.Join(capDir, uitest.PNGName("live-idle", output))
 	idle := grimSampler(t, output, idlePath)
 
-	// Show("window") is reserved; Show("hud") opens the entry and settles distinct from idle.
-	app.Show("window")
+	// Show("hud") opens the entry and settles distinct from idle. This scene holds the HUD
+	// alone; the main window has its own live tests.
 	app.Show("hud")
 	entryPath := filepath.Join(capDir, uitest.PNGName("live-entry", output))
 	entrySampler := waitSettledDiff(t, 5*time.Second, output, entryPath, idle)
