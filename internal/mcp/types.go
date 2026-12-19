@@ -12,13 +12,21 @@ type Tool struct {
 	InputSchema json.RawMessage `json:"inputSchema"`
 }
 
-// CallParams are the parameters of a tools/call request. Session is a
-// fazai-private capability the stdio proxy adds toward the daemon; it never
-// comes from model arguments.
+// CallParams are the parameters of a tools/call request. Session and RequestID
+// are fazai-private fields the stdio proxy adds toward the daemon; they never
+// come from model arguments.
 type CallParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
 	Session   string          `json:"session,omitempty"`
+	RequestID string          `json:"requestId,omitempty"`
+}
+
+// CancelParams are the parameters of the private tools.cancel request the
+// proxy sends when a tool call's context is canceled.
+type CancelParams struct {
+	Session   string `json:"session,omitempty"`
+	RequestID string `json:"requestId"`
 }
 
 // CallResult is the result of a tools/call request.
