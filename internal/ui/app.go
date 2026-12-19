@@ -62,8 +62,11 @@ type App struct {
 	hud   hudSurface
 }
 
-// NewApp constructs a GTK UI host with a stable Overlay ready before Run.
+// NewApp constructs a GTK UI host with a stable Overlay ready before Run. It
+// also limits GLib's diagnostics in the daemon's log (see installGLibLogFilter);
+// the daemon calls it before starting its core and socket workers.
 func NewApp() *App {
+	installGLibLogFilter()
 	return newApp(
 		func(fn func()) { glib.IdleAdd(fn) },
 		defaultDisplaySync,
