@@ -71,6 +71,9 @@ func (m *mark) draw(area *gtk.DrawingArea, cr *cairo.Context, width, height int)
 	case markOptional:
 		cr.MoveTo(x+4, y+8)
 		cr.LineTo(x+12, y+8)
+	case markUnchecked:
+		// A small ring, clearly inside the failed mark's full-size circle.
+		cr.Arc(x+8, y+8, 4, 0, 2*math.Pi)
 	}
 	cr.Stroke()
 }

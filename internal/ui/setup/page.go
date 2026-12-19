@@ -70,13 +70,26 @@ func (p *Page) Open() {
 	p.copied.SetVisible(false)
 }
 
-// Apply takes every event the window routes; only EvHealth after the first Open changes the
-// page, and only when the shown copy changes.
+// Apply takes every event the window routes. EvHealth refreshes the checks; EvSettings
+// re-reads the saved agent, and a changed one turns the agent row unchecked until the
+// next report rather than show the old agent's health under the new name. The recheck
+// that produces that report belongs to the settings save path: the page never probes.
+// Before the first Open nothing is shown, so events change nothing; Open seeds from the
+// one Status snapshot.
 func (p *Page) Apply(ev core.Event) {
-	if p.closed || p.model == nil || ev.Kind != core.EvHealth {
+	if p.closed || p.model == nil {
 		return
 	}
-	p.model.Apply(ev)
+	switch ev.Kind {
+	case core.EvHealth:
+		p.model.Apply(ev)
+	case core.EvSettings:
+		if !p.model.SetAgent(p.ctl.Settings().Agent) {
+			return
+		}
+	default:
+		return
+	}
 	p.render()
 }
 
@@ -185,7 +198,7 @@ func (p *Page) checksSection() *gtk.Box {
 		if i > 0 {
 			card.Append(hairline())
 		}
-		p.rows[i] = newCheckRow()
+		p.rows[i] = newCheckRow(CheckID(i) == CheckBrowser)
 		card.Append(p.rows[i].box)
 	}
 	p.compositor = wrapped("", style.ClassDescription)
@@ -289,15 +302,18 @@ func hairline() *gtk.Separator {
 }
 
 // checkRow is one health check: mark, title, optional tag and the failing check's text.
+// The browser row also carries the install link, shown only while the extension is
+// disconnected.
 type checkRow struct {
 	box    *gtk.Box
 	mark   *mark
 	title  *gtk.Label
 	tag    *gtk.Label
 	detail *gtk.Label
+	link   *gtk.LinkButton // nil except on the browser row
 }
 
-func newCheckRow() *checkRow {
+func newCheckRow(browser bool) *checkRow {
 	r := &checkRow{mark: newMark()}
 	r.title = wrapped("", style.ClassRowTitle)
 	r.title.SetHExpand(true)
@@ -325,6 +341,19 @@ func newCheckRow() *checkRow {
 	inner.SetVExpand(true)
 	inner.Append(line)
 	inner.Append(r.detail)
+	if browser {
+		// A real link: keyboard-focusable, activated with Enter or Space, and announced
+		// in the link role. The window's own button rule fills it like every other
+		// action; the page connects no activate-link handler, so activation opens the
+		// guide in the user's browser.
+		r.link = gtk.NewLinkButtonWithLabel(copybook.Text(copybook.SetupBrowserGuide),
+			copybook.Text(copybook.SetupBrowserInstall))
+		r.link.SetVisible(false)
+		r.link.SetHAlign(gtk.AlignStart)
+		r.link.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
+		r.link.SetMarginBottom(style.Space4)
+		inner.Append(r.link)
+	}
 	r.box.Append(inner)
 	return r
 }
@@ -337,5 +366,8 @@ func (r *checkRow) show(v rowView) {
 	r.tag.SetVisible(v.optional)
 	r.detail.SetText(v.detail)
 	r.detail.SetVisible(v.detail != "")
+	if r.link != nil {
+		r.link.SetVisible(v.link)
+	}
 	r.mark.set(v.mark, v.markName)
 }
