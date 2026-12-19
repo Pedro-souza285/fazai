@@ -1,6 +1,7 @@
 package hudmodel_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -71,7 +72,17 @@ func TestFakeVoiceTurnAllow(t *testing.T) {
 		t.Fatal("hovered done reply expired")
 	}
 	model.Hover(false)
-	clock.Advance(8 * time.Second)
+	// The hover froze the whole dwell: 4 s + 250 ms for each of the 17 words.
+	dwell := dwellFor(len(strings.Fields(reply)))
+	if dwell != 8250*time.Millisecond {
+		t.Fatalf("reply dwell = %v", dwell)
+	}
+	clock.Advance(dwell - time.Nanosecond)
+	model.Tick()
+	if !model.View().Visible {
+		t.Fatal("unhovered done reply expired early")
+	}
+	clock.Advance(time.Nanosecond)
 	model.Tick()
 	if model.View().Visible {
 		t.Fatal("unhovered done reply did not expire")

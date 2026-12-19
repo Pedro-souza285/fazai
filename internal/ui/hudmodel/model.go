@@ -8,8 +8,20 @@ import (
 )
 
 const (
+	// resultHold is the flat hold for errors and notices.
 	resultHold  = 8 * time.Second
 	minimumHold = 100 * time.Millisecond
+
+	// A finished reply stays for dwellBase plus dwellPerWord per word, at most
+	// dwellMax. A reply with more words than still fit under the cap
+	// (dwellTimedWords) stays until dismissed or superseded, so the timed range
+	// runs continuously up to the cap.
+	dwellBase    = 4 * time.Second
+	dwellPerWord = 250 * time.Millisecond
+	dwellMax     = 20 * time.Second
+
+	// dwellTimedWords is the most words that still fit under dwellMax.
+	dwellTimedWords = int((dwellMax - dwellBase) / dwellPerWord)
 )
 
 var noTime time.Time
@@ -26,6 +38,14 @@ type Model struct {
 	holdRemaining   time.Duration
 	noticeRemaining time.Duration
 	catchupPending  bool
+
+	// terminal is set once the turn reached Idle, Done or Error, so late
+	// message and step events of that turn cannot bring a dismissed HUD back.
+	// A newer turn or any live state clears it.
+	terminal bool
+	// errorText remembers the turn's error for deduplication; the displayed
+	// Error may be blanked when a notice revives a dismissed HUD.
+	errorText string
 
 	userSeen       bool
 	assistantFinal bool
@@ -54,8 +74,15 @@ func New(status core.Status, actions Actions, now func() time.Time) *Model {
 	if status.State != core.StateIdle {
 		m.view.Visible = true
 	}
-	if status.State == core.StateDone || status.State == core.StateError {
+	switch status.State {
+	case core.StateDone:
+		m.terminal = true
+		m.armDone()
+	case core.StateError:
+		m.terminal = true
 		m.armHold(resultHold)
+	case core.StateIdle:
+		m.terminal = m.view.Turn > 0
 	}
 	return m
 }
@@ -125,7 +152,9 @@ func (m *Model) Apply(ev core.Event) {
 		m.view.Tentative = ev.Tentative
 		m.view.Visible = true
 	case core.EvUserMessage:
-		if m.userSeen {
+		// A late user message of a finished turn would clear its hold and make
+		// the result permanent, or close a typed entry.
+		if m.userSeen || m.terminal {
 			return
 		}
 		m.userSeen = true
@@ -141,13 +170,16 @@ func (m *Model) Apply(ev core.Event) {
 		m.view.AssistantMessage = m.assistant.String()
 		m.view.Visible = true
 	case core.EvAssistantMessage:
+		if m.terminal {
+			return
+		}
 		m.assistant.Reset()
 		m.view.AssistantMessage = ev.Text
 		m.view.AssistantComplete = true
 		m.assistantFinal = true
 		m.view.Visible = true
 	case core.EvStepStarted:
-		if ev.Step == nil || !m.rememberStep(ev.Step.ID) {
+		if m.terminal || ev.Step == nil || !m.rememberStep(ev.Step.ID) {
 			return
 		}
 		m.view.Step = makeStep(*ev.Step)
@@ -155,7 +187,7 @@ func (m *Model) Apply(ev core.Event) {
 		m.view.StepCount++
 		m.view.Visible = true
 	case core.EvStepFinished:
-		if ev.Step == nil {
+		if m.terminal || ev.Step == nil {
 			return
 		}
 		if m.rememberStep(ev.Step.ID) {
@@ -182,6 +214,10 @@ func (m *Model) Apply(ev core.Event) {
 		if m.view.Notice == ev.Text && m.view.Visible {
 			return
 		}
+		wasVisible := m.view.Visible
+		if !wasVisible && m.terminal {
+			m.clearDismissedContent()
+		}
 		m.view.Notice = ev.Text
 		m.view.Visible = true
 		m.noticeRemaining = resultHold
@@ -190,14 +226,20 @@ func (m *Model) Apply(ev core.Event) {
 		} else {
 			m.noticeAt = m.now().Add(resultHold)
 		}
-		if m.view.State == core.StateIdle {
+		// A notice that is the only thing on screen, or that revives a dismissed
+		// result, must also expire the HUD. One that shares the screen with a
+		// showing result or a typed entry keeps their timing untouched.
+		if !m.view.EntryOpen && (m.view.State == core.StateIdle || (!wasVisible && m.terminal)) {
 			m.armHold(resultHold)
 		}
 	case core.EvError:
-		if m.view.State == core.StateError && m.view.Error == ev.Text && m.view.Visible {
+		// A repeated error of the same turn must not restart a dismissed hold.
+		if m.view.State == core.StateError && m.errorText == ev.Text {
 			return
 		}
+		m.errorText = ev.Text
 		m.view.State = core.StateError
+		m.terminal = true
 		m.view.Error = ev.Text
 		m.view.HasApproval = false
 		m.view.Approval = Approval{}
@@ -207,6 +249,15 @@ func (m *Model) Apply(ev core.Event) {
 		if ev.Usage != nil {
 			m.view.Usage = *ev.Usage
 			m.view.HasUsage = true
+		}
+		// The backend emits a non-cancelled TurnDone only on success, right
+		// before StateDone. Promote now so a view sampled between the two reads
+		// as finished; the StateDone that follows is then a no-op and cannot
+		// extend the dwell or close an entry the user opened meanwhile. A
+		// cancelled or unknown usage, a turn already terminal, or a reply that
+		// never completed is left to its own state event.
+		if ev.Usage != nil && !ev.Usage.Cancelled && m.assistantFinal && m.promotable() {
+			m.applyState(core.StateDone, "")
 		}
 	}
 }
@@ -218,6 +269,7 @@ func (m *Model) applyState(state core.State, reason string) {
 	m.view.State = state
 	m.view.Reason = reason
 	m.clearHold()
+	m.terminal = state == core.StateIdle || state == core.StateDone || state == core.StateError
 	switch state {
 	case core.StateIdle:
 		m.view.HasApproval = false
@@ -229,7 +281,7 @@ func (m *Model) applyState(state core.State, reason string) {
 		m.view.HasApproval = false
 		m.view.Approval = Approval{}
 		m.view.Visible = true
-		m.armHold(resultHold)
+		m.armDone()
 	case core.StateError:
 		m.view.HasApproval = false
 		m.view.Approval = Approval{}
@@ -268,6 +320,8 @@ func (m *Model) beginTurn(turn int) {
 	approval, hasApproval := m.view.Approval, m.view.HasApproval
 	preservePending := m.catchupPending && hasApproval && m.view.State == core.StateWaiting
 	m.catchupPending = false
+	m.terminal = false
+	m.errorText = ""
 	m.view = View{Visible: true, State: core.StateIdle, Conversation: conversation, Turn: turn, Health: health}
 	if preservePending {
 		m.view.Approval = approval
@@ -374,6 +428,54 @@ func (m *Model) armHold(duration time.Duration) {
 		return
 	}
 	m.hideAt = m.now().Add(duration)
+}
+
+// clearDismissedContent blanks what a dismissed turn displayed, so a notice that
+// shows the HUD again is not drawn over the old reply or error. State, turn,
+// usage and the dedupe sets stay: it is still that finished turn, and its late
+// events must stay ignored.
+func (m *Model) clearDismissedContent() {
+	m.view.UserMessage = ""
+	m.view.AssistantMessage = ""
+	m.view.AssistantComplete = false
+	m.assistant.Reset()
+	m.view.Step = Step{}
+	m.view.HasStep = false
+	m.view.StepCount = 0
+	m.view.Error = ""
+	m.view.Stable = ""
+	m.view.Tentative = ""
+}
+
+// armDone starts the reading time for a finished reply. It runs once, when the
+// result is reached, so the word count is never recomputed per frame or tick.
+func (m *Model) armDone() {
+	words := wordsUpTo(m.view.AssistantMessage, dwellTimedWords+1)
+	if words > dwellTimedWords {
+		m.clearHold()
+		return
+	}
+	m.armHold(dwellBase + time.Duration(words)*dwellPerWord)
+}
+
+func (m *Model) promotable() bool {
+	switch m.view.State {
+	case core.StateThinking, core.StateActing, core.StateWaiting:
+		return true
+	}
+	return false
+}
+
+// wordsUpTo counts words but stops at limit, so a long reply is never scanned
+// past what the dwell rule needs.
+func wordsUpTo(s string, limit int) int {
+	n := 0
+	for range strings.FieldsSeq(s) {
+		if n++; n >= limit {
+			break
+		}
+	}
+	return n
 }
 
 func (m *Model) clearHold() {
