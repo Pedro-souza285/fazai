@@ -284,8 +284,19 @@ export XDG_DATA_HOME="$DATA_HOME"
 export FAZAI_SOCKET="$RUN_DIR/fazai.sock"
 export WAYLAND_DISPLAY
 export NIRI_SOCKET
-export AGENT_BROWSER_NO_XVFB=1
+# Drop every inherited agent-browser override by variable name only (never log values):
+# flags/config alone do not override env, and restore/state/extension/provider/autoconnect
+# variables must not pull in a real browser profile. Then set fresh isolated values.
+while IFS= read -r var; do
+  case "$var" in
+    AGENT_BROWSER_*) unset "$var" ;;
+  esac
+done < <(compgen -e)
+NS_SUFFIX="${RUN_DIR##*/}"
+NS_SUFFIX="${NS_SUFFIX//./-}"
+export AGENT_BROWSER_NAMESPACE="p2-web-$NS_SUFFIX"
 export AGENT_BROWSER_CONFIG="$RUN_DIR/agent-browser.json"
+export AGENT_BROWSER_NO_XVFB=1
 printf '{}\n' >"$RUN_DIR/agent-browser.json"
 
 mkdir -p "$CONFIG_HOME/fazai" "$PROFILE_DIR" "$STATE_HOME" "$CACHE_HOME" "$DATA_HOME"
@@ -668,6 +679,8 @@ printf '  fazai_socket=%s\n' "$FAZAI_SOCKET"
 printf '  daemon_log=%s\n' "$DAEMON_LOG"
 printf '  fixture_log=%s\n' "$HTTP_LOG"
 printf '  agent_browser_log=%s\n' "$AGENT_BROWSER_LOG"
+printf '  agent_browser_namespace=%s\n' "$AGENT_BROWSER_NAMESPACE"
+printf '  agent_browser_config=%s\n' "$AGENT_BROWSER_CONFIG"
 printf '  browser_tools=%s\n' "$BROWSER_TOOLS_LOG"
 printf '  install_log=%s\n' "$INSTALL_LOG"
 printf '  ctl_log=%s\n' "$CTL_LOG"
