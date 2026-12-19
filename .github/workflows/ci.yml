@@ -20,11 +20,11 @@ jobs:
           pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell at-spi2-core gobject-introspection \
             base-devel git pkgconf inter-font noto-fonts mesa xorg-server-xvfb
           useradd -m builder
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Go caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /home/builder/go-cache
           key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
