@@ -2,9 +2,10 @@
 // ($XDG_CONFIG_HOME/fazai/settings.json, default ~/.config; M3 adds history under
 // XDG_STATE_HOME). Files are 0600 inside a 0700 directory, and writes go through a temp
 // file + rename: a symlinked settings.json is replaced, never written through, and a crash
-// never leaves a half-written file. Loads never follow symlinks, so a symlink, FIFO or
-// other non-regular settings.json is rejected instead of blocking or escaping the config
-// directory.
+// never leaves a half-written file. Symlinks are never followed: a symlinked settings.json
+// is rejected on load (alongside FIFOs and other non-regular files, without blocking) and
+// replaced on save, and a symlinked config dir makes the save fail rather than write
+// outside the configured location.
 package config
 
 import (
@@ -145,7 +146,10 @@ func decodeSettings(data []byte, set *core.Settings) error {
 
 // SaveSettings validates set, then writes it atomically and privately: a 0600 temp file in
 // the config dir is synced, renamed over settings.json (replacing any symlink rather than
-// writing through it), and the directory is synced.
+// writing through it), and the directory is synced. The config dir itself must be a real
+// directory — a symlink or other non-directory is rejected so writes cannot land outside
+// the configured location. A body that would exceed maxSettingsSize is rejected before
+// anything on disk changes.
 func (s *Store) SaveSettings(set core.Settings) error {
 	if err := Validate(set); err != nil {
 		return err
@@ -155,6 +159,9 @@ func (s *Store) SaveSettings(set core.Settings) error {
 		return fmt.Errorf("config: encode settings: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxSettingsSize {
+		return fmt.Errorf("config: encoded settings are %d bytes, over the %d-byte limit", len(data), maxSettingsSize)
+	}
 	if err := os.MkdirAll(s.configDir, 0o700); err != nil {
 		return fmt.Errorf("config: create settings dir: %w", err)
 	}
@@ -163,11 +170,12 @@ func (s *Store) SaveSettings(set core.Settings) error {
 		return fmt.Errorf("config: stat settings dir: %w", err)
 	}
 	if info.Mode()&fs.ModeSymlink != 0 {
-		// The user pointed the dir elsewhere on purpose; writes may follow, but chmod must
-		// not retarget the link's destination.
-	} else if !info.IsDir() {
+		return fmt.Errorf("config: settings dir %s is a symlink; replace it with a real directory", s.configDir)
+	}
+	if !info.IsDir() {
 		return fmt.Errorf("config: %s is not a directory", s.configDir)
-	} else if err := os.Chmod(s.configDir, 0o700); err != nil {
+	}
+	if err := os.Chmod(s.configDir, 0o700); err != nil {
 		return fmt.Errorf("config: secure settings dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(s.configDir, ".settings-*.tmp")

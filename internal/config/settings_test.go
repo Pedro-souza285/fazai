@@ -227,11 +227,11 @@ func TestLoadRejectsSymlink(t *testing.T) {
 	}
 }
 
-func TestSaveThroughSymlinkedConfigDirKeepsTargetPerms(t *testing.T) {
-	// A user may link the fazai dir into a dotfiles repo: writes follow the link, but the
-	// private-mode chmod must not retarget the linked directory.
+func TestSaveRejectsSymlinkedConfigDir(t *testing.T) {
+	// A symlinked final config dir would write and chmod outside the configured location;
+	// the save must fail instead. Symlinked parent components stay allowed.
 	dir := t.TempDir()
-	target := filepath.Join(dir, "dotfiles-fazai")
+	target := filepath.Join(dir, "elsewhere")
 	if err := os.MkdirAll(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -243,18 +243,37 @@ func TestSaveThroughSymlinkedConfigDirKeepsTargetPerms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SaveSettings(core.DefaultSettings()); err != nil {
-		t.Fatal(err)
+	if err := st.SaveSettings(core.DefaultSettings()); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("want symlink rejection, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, settingsFile)); !os.IsNotExist(err) {
+		t.Fatalf("no file may be written through a symlinked dir: %v", err)
 	}
 	info, err := os.Stat(target)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("symlinked dir mode changed to %v; chmod must not follow the link", info.Mode().Perm())
+		t.Fatalf("linked dir mode changed to %v; chmod must not have run", info.Mode().Perm())
 	}
-	if _, err := os.Stat(filepath.Join(target, settingsFile)); err != nil {
-		t.Fatalf("settings should land inside the linked dir: %v", err)
+}
+
+func TestSaveRejectsOversizedBody(t *testing.T) {
+	// A save whose encoding exceeds maxSettingsSize would create a file LoadSettings later
+	// rejects as corrupt; fail before touching disk and keep the previous file.
+	st, _ := newStore(t)
+	writeSettings(t, st, `{"model": "original"}`)
+	big := core.DefaultSettings()
+	big.Model = strings.Repeat("m", maxSettingsSize)
+	if err := st.SaveSettings(big); err == nil || !strings.Contains(err.Error(), "over the") {
+		t.Fatalf("want oversize rejection, got %v", err)
+	}
+	got, err := st.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "original" {
+		t.Fatalf("previous settings must survive a rejected save, got model %q", got.Model)
 	}
 }
 
