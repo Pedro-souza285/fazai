@@ -163,6 +163,7 @@ type spyHUD struct {
 	surface      *capture.Surface
 	edge         string
 	edges        []string // every SetEdge call, in order
+	reduced      []reducedCall
 	refreshes    int
 	lastView     hudmodel.View
 	actualVis    bool
@@ -224,6 +225,26 @@ func (h *spyHUD) setEdgeCalls() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string(nil), h.edges...)
+}
+
+// reducedCall is one SetReduced call and how many refreshes came before it.
+type reducedCall struct {
+	on     bool
+	before int
+}
+
+// SetReduced records every call exactly as given, with the refreshes before it, so a host
+// that pushed late or repeated a value shows up.
+func (h *spyHUD) SetReduced(on bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reduced = append(h.reduced, reducedCall{on: on, before: h.refreshes})
+}
+
+func (h *spyHUD) setReducedCalls() []reducedCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]reducedCall(nil), h.reduced...)
 }
 
 // Track and Raise complete hudSurface. The spy maps no window, so it has nothing to place
@@ -953,8 +974,14 @@ func TestLiveGTKHostLifecycle(t *testing.T) {
 		t.Fatalf("restored paused frame differed from pre-capture paused frame by %d pixels", delta)
 	}
 
+	// The real animation setting, flipped while the HUD is up, after the captures.
+	checkLiveReducedWatch(t, app)
+
 	if err := stop(); err != nil {
 		t.Fatalf("App.Run returned error on shutdown: %v", err)
+	}
+	if app.unwatchAnimations != nil {
+		t.Error("reduced watch: still connected after shutdown")
 	}
 	if ctl.unsubscribed.Load() != 1 {
 		t.Fatalf("controller unsubscribe count = %d, want 1", ctl.unsubscribed.Load())

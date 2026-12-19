@@ -61,6 +61,7 @@ type Model struct {
 	pulses  []pulse              // desktop coordinates, kept so a new layout can re-clip them
 	rings   map[string][]ringSrc // output name → live pulses touching it, surface-local
 	version uint64
+	reduced bool // reduced motion, see SetReduced; a setting, so Reset keeps it
 }
 
 // New returns an empty Model with no outputs.
