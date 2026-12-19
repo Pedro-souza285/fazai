@@ -57,6 +57,11 @@ type App struct {
 	runMu   sync.Mutex
 	running bool
 
+	// canvases builds the overlay canvases at activation; gtkApp is what gtkCanvases builds
+	// them on, set by the GTK main loop before activation.
+	canvases canvasFactory
+	gtkApp   *gtk.Application
+
 	// Main-thread state owned between activate and shutdown.
 	model *hudmodel.Model
 	hud   hudSurface
@@ -82,12 +87,13 @@ func newApp(schedule mainLoopSchedule, displaySync capture.Sync, runLoop mainLoo
 	}
 	a := &App{
 		dispatch: d,
-		surfaces: newSurfaceOverlay(capDispatch, displaySync),
+		surfaces: newSurfaceOverlay(d.Post, capDispatch, displaySync),
 		runLoop:  runLoop,
 	}
 	if a.runLoop == nil {
 		a.runLoop = a.runGTKLoop
 	}
+	a.canvases = a.gtkCanvases
 	return a
 }
 
@@ -191,6 +197,9 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		unsub = stopSub
 		pumpStop = make(chan struct{})
 
+		// The overlay host must exist before buffered Annotate and Pulse calls drain.
+		a.surfaces.attach(a.canvases, status.Settings.ShowOverlay)
+
 		// Render the initial seeded state (hidden at idle, visible if active or waiting).
 		a.hud.Refresh()
 
@@ -199,6 +208,9 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 			func(ev core.Event) {
 				if a.model != nil {
 					a.model.Apply(ev)
+					if endsTurn(ev) {
+						a.surfaces.turnEnded(ev, a.model.View())
+					}
 				}
 			},
 			func() {
@@ -285,6 +297,7 @@ func (a *App) runGTKLoop(
 		gtk.StyleContextAddProviderForDisplay(display, provider, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 		cssDisplay = display
 		cssProvider = provider
+		a.gtkApp = gtkApp
 
 		err := onActivate(func(model *hudmodel.Model, edge string) (hudSurface, error) {
 			return hud.New(gtkApp, a.surfaces.Coordinator(), model, edge)
