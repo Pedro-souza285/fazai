@@ -58,6 +58,11 @@ type modelPicker struct {
 	noteText    string
 	noteShown   bool
 	matchShown  bool
+
+	pageText string
+	prevOn   bool
+	nextOn   bool
+	pagerOn  bool
 }
 
 func newModelPicker(page *Page) *modelPicker {
@@ -127,6 +132,7 @@ func newModelPicker(page *Page) *modelPicker {
 	pk.box.Append(pager)
 
 	pk.refresh(CatalogView{})
+	pk.syncRows()
 	pk.apply()
 	return pk
 }
@@ -234,6 +240,7 @@ func (pk *modelPicker) turnPage(delta int, button *gtk.Button) {
 		return
 	}
 	pk.page = page
+	pk.syncRows()
 	pk.apply()
 	if !button.Sensitive() && hadFocus {
 		pk.focusFirstRow()
@@ -242,10 +249,12 @@ func (pk *modelPicker) turnPage(delta int, button *gtk.Button) {
 
 // refresh is the event-time state step. It compares v with the cached view using that prior
 // view, derives paging and the selection note from one match lookup only when the agent,
-// selection, catalog or filter changed, and caches every status string. It never touches
-// widgets, so unrelated events reuse the derived state without rescanning.
+// selection, catalog or filter changed, and caches every status string. Row reconciliation
+// and page-label calculation happen here through syncRows, only when those inputs or the
+// resulting page changed; refresh never touches widgets itself.
 func (pk *modelPicker) refresh(v CatalogView) {
 	old := pk.view
+	oldPage := pk.page
 	pk.view = v
 	agentChanged := v.Agent != old.Agent
 	selectedChanged := v.Selected != old.Selected
@@ -279,34 +288,23 @@ func (pk *modelPicker) refresh(v CatalogView) {
 	pk.catalogText = pickerCatalogStatus(v)
 	pk.retryShown = v.Loaded && v.Err != "" && !v.Loading
 	pk.matchShown = v.Query != "" && v.Loaded && v.Err == "" && len(v.Models) > 0 && len(v.Matches) == 0
+
+	if agentChanged || catalogChanged || filterChanged || pk.page != oldPage {
+		pk.syncRows()
+	}
 }
 
-// apply writes the cached view state to widgets. It never changes the cached view, page or
-// focus; callers that change focus do so explicitly after apply.
-func (pk *modelPicker) apply() {
+// syncRows reconciles the bounded row widgets and caches the pager label and button states
+// for the current page. It runs only on event-time changes (refresh, turnPage, key), never
+// on a plain repaint.
+func (pk *modelPicker) syncRows() {
 	v := pk.view
 	s := pickerSlice(len(v.Matches), pk.page)
+	pk.pageText = copybook.SettingsModelsPage(s.page+1, s.pages)
+	pk.prevOn = s.page > 0
+	pk.nextOn = s.page+1 < s.pages
+	pk.pagerOn = s.pages > 1
 
-	setLabelText(pk.setupStatus, pk.setupText)
-	setLabelText(pk.catalogStatus, pk.catalogText)
-	setShown(pk.retry, pk.retryShown)
-	setLabelText(pk.selectionNote, pk.noteText)
-	setShown(pk.selectionNote, pk.noteShown)
-	setShown(pk.matchNote, pk.matchShown)
-
-	pk.renderRows(v, s)
-	pk.syncSelection()
-
-	setLabelText(pk.pageLabel, copybook.SettingsModelsPage(s.page+1, s.pages))
-	setSensitive(pk.prev, s.page > 0)
-	setSensitive(pk.next, s.page+1 < s.pages)
-	setShown(pk.pager, s.pages > 1)
-}
-
-// renderRows reuses the existing row widgets when the page still holds the same IDs and
-// rebuilds them only when its slice changed. With pickerPageSize bounded rows this is the
-// only place rows are created or removed.
-func (pk *modelPicker) renderRows(v CatalogView, s pickerPageSlice) {
 	desired := v.Matches[s.start:s.end]
 	reuse := len(pk.rows) == len(desired)
 	if reuse {
@@ -334,6 +332,24 @@ func (pk *modelPicker) renderRows(v CatalogView, s pickerPageSlice) {
 		pk.rows = append(pk.rows, r)
 		pk.list.Append(r.btn)
 	}
+}
+
+// apply paints the cached view state onto widgets. It never changes the cached view, page,
+// rows or focus, and never formats or wires a row widget.
+func (pk *modelPicker) apply() {
+	setLabelText(pk.setupStatus, pk.setupText)
+	setLabelText(pk.catalogStatus, pk.catalogText)
+	setShown(pk.retry, pk.retryShown)
+	setLabelText(pk.selectionNote, pk.noteText)
+	setShown(pk.selectionNote, pk.noteShown)
+	setShown(pk.matchNote, pk.matchShown)
+
+	pk.syncSelection()
+
+	setLabelText(pk.pageLabel, pk.pageText)
+	setSensitive(pk.prev, pk.prevOn)
+	setSensitive(pk.next, pk.nextOn)
+	setShown(pk.pager, pk.pagerOn)
 }
 
 // syncSelection presses exactly the visible row whose ID is the draft selection. A selected
@@ -441,6 +457,7 @@ func (pk *modelPicker) key(keyval uint, mods gdk.ModifierType) bool {
 	pageChanged := page != pk.page
 	pk.page = page
 	if pageChanged {
+		pk.syncRows()
 		pk.apply()
 	}
 	if focusDefault {
