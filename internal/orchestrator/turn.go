@@ -93,7 +93,7 @@ type session struct {
 func (c *Controller) closeAgent(a AgentSession) {
 	if err := a.Close(); err != nil {
 		c.mu.Lock()
-		c.noticeLocked("Claude didn't shut down cleanly")
+		c.problemLocked("Claude didn't shut down cleanly")
 		c.mu.Unlock()
 	}
 }
@@ -125,7 +125,7 @@ func (c *Controller) endTurnLocked(tr *turn, abort bool) {
 		c.cleanupLocked(func(ctx context.Context) {
 			if err := d.Cancel(ctx); err != nil {
 				c.mu.Lock()
-				c.noticeLocked("Couldn't discard the recording in Hex")
+				c.problemLocked("Couldn't discard the recording in Hex")
 				c.mu.Unlock()
 			}
 		})
@@ -140,6 +140,7 @@ func (c *Controller) endTurnLocked(tr *turn, abort bool) {
 	if tr.phase == phaseAgent {
 		c.clearOverlayLocked()
 	}
+	c.saveConvLocked()
 }
 
 func (c *Controller) usageLocked(tr *turn, cancelled bool) *core.Usage {
@@ -267,8 +268,9 @@ func (c *Controller) maybeExpireLocked() {
 }
 
 func (c *Controller) resetConversationLocked() {
+	c.saveConvLocked() // the archived copy matches what is on disk
 	if len(c.conv.Messages) > 0 {
-		c.history = append([]core.Conversation{copyConversation(c.conv)}, c.history...)
+		c.archiveLocked(copyConversation(c.conv))
 	}
 	now := c.now()
 	c.conv = core.Conversation{ID: newID("conv"), Started: now, Updated: now}
@@ -522,6 +524,8 @@ func (c *Controller) assistantTextLocked(tr *turn, id, text string) {
 		m := &c.conv.Messages[tr.msgIdx]
 		m.Text = text
 		c.conv.Updated = c.now()
+		c.convDirty = true
+		c.saveConvLocked() // the grown message replaces any queued snapshot
 	} else {
 		c.addMessageLocked(core.Message{Role: core.RoleAssistant, Text: text})
 		tr.msgID, tr.msgIdx = id, len(c.conv.Messages)-1

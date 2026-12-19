@@ -25,15 +25,16 @@ const waitFor = 3 * time.Second
 // ---- fake Claude session ----
 
 type fakeAgent struct {
-	opts   agent.Options
-	turns  chan *fakeTurn
-	done   chan struct{}
-	once   sync.Once
-	inited atomic.Bool
-	closes atomic.Int32
-	noInit bool
-	tools  []string      // reported at init; default one fazai tool
-	hold   chan struct{} // when set, a cancelled Turn returns only after it is closed
+	opts     agent.Options
+	turns    chan *fakeTurn
+	done     chan struct{}
+	once     sync.Once
+	inited   atomic.Bool
+	closes   atomic.Int32
+	noInit   bool
+	tools    []string      // reported at init; default one fazai tool
+	hold     chan struct{} // when set, a cancelled Turn returns only after it is closed
+	closeErr error         // returned by Close
 }
 
 type fakeRes struct {
@@ -96,7 +97,7 @@ func (a *fakeAgent) Spent() bool {
 func (a *fakeAgent) Close() error {
 	a.closes.Add(1)
 	a.once.Do(func() { close(a.done) })
-	return nil
+	return a.closeErr
 }
 
 // ---- fake tools registry ----

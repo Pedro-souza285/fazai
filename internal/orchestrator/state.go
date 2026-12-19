@@ -3,6 +3,8 @@ package orchestrator
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -36,6 +38,21 @@ func (c *Controller) noticeLocked(text string) {
 	c.emitLocked(core.Event{Kind: core.EvNotice, Text: text})
 }
 
+// problemLocked shows a cleanup problem as a notice, or once Close began, keeps it (once) for
+// Close's error.
+func (c *Controller) problemLocked(text string) {
+	if !c.closed {
+		c.noticeLocked(text)
+		return
+	}
+	for _, s := range c.shutdown {
+		if s == text {
+			return
+		}
+	}
+	c.shutdown = append(c.shutdown, text)
+}
+
 func (c *Controller) addMessageLocked(m core.Message) {
 	m.At = c.now()
 	m.Step = copyStep(m.Step)
@@ -44,6 +61,8 @@ func (c *Controller) addMessageLocked(m core.Message) {
 	}
 	c.conv.Messages = append(c.conv.Messages, m)
 	c.conv.Updated = m.At
+	c.convDirty = true
+	c.saveConvLocked() // latest-wins: a busy worker writes only the newest snapshot
 }
 
 func shorten(s string, n int) string {
@@ -120,9 +139,10 @@ func (c *Controller) Settings() core.Settings {
 	return c.settings
 }
 
-// UpdateSettings validates and applies s in memory (the M3 store persists it). Approval mode and
-// takeover requirement apply from the next step; a model or effort change replaces the Claude
-// process at the next turn, which gets the conversation as text-only continuity.
+// UpdateSettings validates and applies s in memory at once, then saves it in the background
+// (latest wins; a failed save is a notice). Approval mode and takeover requirement apply from
+// the next step; a model or effort change replaces the Claude process at the next turn, which
+// gets the conversation as text-only continuity.
 func (c *Controller) UpdateSettings(s core.Settings) error {
 	if err := config.Validate(s); err != nil {
 		return err
@@ -134,6 +154,7 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 	}
 	old := c.settings
 	c.settings = s
+	c.queueLocked(&persistOp{kind: opSettings, settings: s})
 	if s.NeedTakeover && !old.NeedTakeover && !c.takeoverOKLocked() {
 		// Requiring takeover now while the watcher is down stops what is acting.
 		c.stopForWatcherLocked(c.takeoverTextLocked())
@@ -141,8 +162,9 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 	return nil
 }
 
-// Conversations lists the current conversation (when it has messages) and the archive, newest
-// first.
+// Conversations lists the current conversation (when it has messages) and the archive in
+// history order (newest first). The list is always usable: a non-nil error only reports saved conversations that
+// couldn't be read at startup and are left out of it (the same as LoadErr and Run's notice).
 func (c *Controller) Conversations() ([]core.ConversationInfo, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,6 +185,12 @@ func (c *Controller) Conversations() ([]core.ConversationInfo, error) {
 	for _, cv := range c.history {
 		add(cv)
 	}
+	// The archive is sorted; the current conversation goes where its time puts it (usually
+	// first, but saved timestamps may lie in the future).
+	sort.SliceStable(out, func(i, j int) bool { return infoBefore(out[i], out[j]) })
+	if c.loadErr != nil {
+		return out, fmt.Errorf("some saved conversations couldn't be read and are left out: %w", c.loadErr)
+	}
 	return out, nil
 }
 
@@ -181,8 +209,10 @@ func (c *Controller) LoadConversation(id string) (core.Conversation, error) {
 	return core.Conversation{}, errors.New("no such conversation")
 }
 
-// DeleteConversation removes a conversation. Deleting the current one starts a fresh
-// conversation, which is refused while a turn runs.
+// DeleteConversation removes a conversation from history at once and from disk in the
+// background, after any save of it already queued; it is never saved again. Deleting the current
+// one starts a fresh conversation, which is refused while a turn runs. If the file can't be
+// removed and is still readable, it comes back into history with a notice.
 func (c *Controller) DeleteConversation(id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -194,7 +224,9 @@ func (c *Controller) DeleteConversation(id string) error {
 			return errors.New("fazai is working in this conversation; cancel it first")
 		}
 		c.revokeLocked()
+		c.forgetLocked(id)
 		c.conv.Messages = nil // nothing to archive
+		c.convDirty = false
 		c.resetConversationLocked()
 		if c.state != core.StateIdle {
 			c.setStateLocked(core.StateIdle, "")
@@ -204,13 +236,24 @@ func (c *Controller) DeleteConversation(id string) error {
 	for i, cv := range c.history {
 		if cv.ID == id {
 			c.history = append(c.history[:i:i], c.history[i+1:]...)
+			c.forgetLocked(id)
 			return nil
 		}
 	}
 	return errors.New("no such conversation")
 }
 
-// Recheck re-publishes setup health. M3 adds real probes.
+// forgetLocked tombstones id and queues the removal of its file.
+func (c *Controller) forgetLocked(id string) {
+	if c.deps.Store == nil {
+		return
+	}
+	c.pq.deleted[id] = true
+	c.queueLocked(&persistOp{kind: opDelete, id: id})
+}
+
+// Recheck refreshes the live takeover state at once and re-runs the setup probes in the
+// background; the result arrives as EvHealth. Without probes it re-publishes Health now.
 func (c *Controller) Recheck() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -218,6 +261,10 @@ func (c *Controller) Recheck() {
 		return
 	}
 	c.updateTakeoverLocked()
+	if c.deps.CheckHealth != nil {
+		c.probeLocked()
+		return
+	}
 	h := c.health
 	c.emitLocked(core.Event{Kind: core.EvHealth, Health: &h})
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
+	"github.com/nathabonfim59/fazai/internal/health"
 	"github.com/nathabonfim59/fazai/internal/hexapi"
 	"github.com/nathabonfim59/fazai/internal/mcp"
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -118,8 +119,14 @@ type Dependencies struct {
 	Tools      Registry
 	Input      Releaser     // ReleaseAll after cancel or pause; nil skips it
 	Overlay    core.Overlay // ClearAnnotations at turn end; nil skips it
-	Timing     Timing
-	Now        func() time.Time // tests
+	// Store persists settings and history; nil keeps both in memory only. New reads the saved
+	// history from it synchronously, so build the controller off the UI thread.
+	Store Store
+	// CheckHealth runs the setup probes (health.Checker.Run); nil leaves Health to the live
+	// takeover and release state. It must return promptly once ctx ends.
+	CheckHealth func(ctx context.Context) health.Report
+	Timing      Timing
+	Now         func() time.Time // tests
 }
 
 // Errors returned to the IPC layer for tool calls that are refused before admission.
@@ -146,8 +153,14 @@ type Controller struct {
 	settings   core.Settings
 	health     core.Health
 	conv       core.Conversation
+	convDirty  bool // conv changed since it was last queued for saving
 	turnNo     int
 	history    []core.Conversation // archived, newest first
+	loadErr    error               // saved conversations New couldn't read
+	started    bool                // Run began (startup notice and first probe happen once)
+	pq         persistQueue
+	hp         probeStatus
+	shutdown   []string // problems after Close began, which no notice can show any more
 	lastActive time.Time
 	cur        *turn
 	sess       *session
@@ -194,6 +207,11 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 		state:    core.StateIdle,
 		settings: settings,
 		effects:  map[*call]struct{}{},
+		pq:       newPersistQueue(),
+	}
+	if deps.Store != nil {
+		// Before any getter can run: the UI's first History view already has it.
+		c.history, c.loadErr = loadHistory(deps.Store)
 	}
 	now := c.now()
 	c.conv = core.Conversation{ID: newID("conv"), Started: now, Updated: now}
@@ -208,8 +226,20 @@ func (c *Controller) now() time.Time {
 	return time.Now()
 }
 
-// Run watches the takeover heartbeat until ctx ends or the controller closes.
+// Run shows history load problems, starts the first setup probe and watches the takeover
+// heartbeat until ctx ends or the controller closes.
 func (c *Controller) Run(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.closed && !c.started {
+		c.started = true
+		if msg := loadNotice(c.loadErr); msg != "" {
+			c.noticeLocked(msg)
+		}
+		if c.deps.CheckHealth != nil {
+			c.probeLocked()
+		}
+	}
+	c.mu.Unlock()
 	t := time.NewTicker(c.t.HealthTick)
 	defer t.Stop()
 	for {
@@ -228,8 +258,12 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 }
 
-// Close revokes the Claude session, cancels the current turn (releasing input) and waits a
-// bounded time for workers.
+// Close revokes the Claude session, cancels the current turn (releasing input), flushes
+// history and settings writes and waits a bounded time for workers. The error reports what is
+// still wrong, since no event can carry it any more: writes that failed and were never retried
+// successfully, writes that did not finish, cleanup problems (Claude, Hex) that happened after
+// Close began, and keys or buttons fazai may still hold (a standing release failure is retried
+// once first).
 func (c *Controller) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -240,17 +274,32 @@ func (c *Controller) Close() error {
 	if c.cur != nil {
 		c.cancelLocked("fazai is shutting down")
 	}
+	c.retryReleaseLocked() // a standing failed release gets one more try before fazai exits
+	c.saveConvLocked()     // queued before closed, so the persistence worker still takes it
 	c.closed = true
 	c.mu.Unlock()
 	c.stop()
 	done := make(chan struct{})
 	go func() { c.wg.Wait(); close(done) }()
+	var errs []error
 	select {
 	case <-done:
-		return nil
 	case <-time.After(c.t.CloseTimeout):
-		return errors.New("orchestrator: background work did not stop in time")
+		errs = append(errs, errors.New("orchestrator: background work did not stop in time"))
 	}
+	c.mu.Lock()
+	if n := c.pq.unfinished(); n > 0 {
+		errs = append(errs, fmt.Errorf("orchestrator: %d history or settings writes did not finish", n))
+	}
+	errs = append(errs, c.pq.unresolvedErrs()...)
+	if c.rel.failed != "" {
+		c.problemLocked(c.rel.failed) // still failed (or its retry didn't finish); once only
+	}
+	for _, msg := range c.shutdown {
+		errs = append(errs, errors.New("orchestrator: "+msg))
+	}
+	c.mu.Unlock()
+	return errors.Join(errs...)
 }
 
 // spawnLocked runs fn on a tracked goroutine. Callers hold mu, which orders every Add before
@@ -378,8 +427,15 @@ func (c *Controller) releaseResultLocked(err error) {
 		msg = "Couldn't release keys or buttons fazai may hold; it won't act until that works"
 	}
 	c.rel.failed = msg
-	if c.health.Input != msg {
-		c.health.Input = msg
+	if msg != "" && c.closed {
+		c.problemLocked(msg)
+	}
+	want := msg
+	if want == "" {
+		want = c.hp.input // the last probe's view of virtual input
+	}
+	if c.health.Input != want {
+		c.health.Input = want
 		h := c.health
 		c.emitLocked(core.Event{Kind: core.EvHealth, Health: &h})
 		if msg != "" {

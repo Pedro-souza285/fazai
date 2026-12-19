@@ -92,6 +92,7 @@ func TestDecodeStrict(t *testing.T) {
 func TestNewCoreMalformedSettingsIsAClearError(t *testing.T) {
 	cfg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
+	t.Setenv("XDG_STATE_HOME", t.TempDir()) // never the user's real history
 	dir := filepath.Join(cfg, "fazai")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -110,6 +111,7 @@ func TestNewCoreMalformedSettingsIsAClearError(t *testing.T) {
 
 func TestNewCoreBuildsWithoutTouchingTheDesktop(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	c, err := newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
 	if err != nil {
 		t.Fatal(err)

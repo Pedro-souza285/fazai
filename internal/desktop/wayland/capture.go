@@ -83,6 +83,29 @@ func minU32(a, b uint32) uint32 {
 	return b
 }
 
+// registryGlobals obtains the advertised interfaces without binding any of them.
+func registryGlobals(conn *wire.Conn) (uint32, []waylandGlobal, error) {
+	registry := conn.NewID()
+	if err := conn.Send(wire.DisplayID, 1, (&wire.Args{}).U32(registry)); err != nil {
+		return 0, nil, err
+	}
+	var globals []waylandGlobal
+	if err := conn.Roundtrip(func(m wire.Message) error {
+		if m.Obj == registry && m.Opcode == 0 {
+			r := wire.NewReader(m.Args)
+			g := waylandGlobal{name: r.U32(), iface: r.Str(), version: r.U32()}
+			if r.Err() != nil {
+				return r.Err()
+			}
+			globals = append(globals, g)
+		}
+		return nil
+	}); err != nil {
+		return 0, nil, err
+	}
+	return registry, globals, nil
+}
+
 // openWaylandSession connects, binds outputs (+ xdg-output), wl_shm and screencopy, and waits until
 // every output has reported its geometry.
 func openWaylandSession(ctx context.Context) (*waylandSession, error) {
@@ -98,22 +121,8 @@ func openWaylandSession(ctx context.Context) (*waylandSession, error) {
 		}
 	}()
 
-	registry := conn.NewID()
-	if err := conn.Send(wire.DisplayID, 1, (&wire.Args{}).U32(registry)); err != nil {
-		return nil, err
-	}
-	var globals []waylandGlobal
-	if err := conn.Roundtrip(func(m wire.Message) error {
-		if m.Obj == registry && m.Opcode == 0 {
-			r := wire.NewReader(m.Args)
-			g := waylandGlobal{name: r.U32(), iface: r.Str(), version: r.U32()}
-			if r.Err() != nil {
-				return r.Err()
-			}
-			globals = append(globals, g)
-		}
-		return nil
-	}); err != nil {
+	registry, globals, err := registryGlobals(conn)
+	if err != nil {
 		return nil, err
 	}
 
