@@ -125,14 +125,21 @@ func (h *HUD) syncRegion() {
 	tx, ty := native.SurfaceTransform()
 	r := layout.RoundOut(float64(bounds.X())+tx, float64(bounds.Y())+ty, float64(bounds.Width()), float64(bounds.Height()))
 	if r != h.region {
-		// CreateRectangle ignores its receiver: it wraps cairo_region_create_rectangle.
-		region, err := (*cairo.Region)(nil).CreateRectangle(cairo.RectangleNew(r.X, r.Y, r.W, r.H))
-		if err != nil {
-			slog.Warn("hud: input region", "err", err)
-			return
+		if h.surface != nil && h.surface.PointerSuppressed() {
+			// Suppressed frames still track the visual capsule. The capture participant
+			// owns the actual input region and restores these newest bounds, not the
+			// bounds the capsule had when suppression began.
+			h.region = r
+		} else {
+			region, err := capsuleInputRegion(r)
+			if err != nil {
+				// Keep the old cache key so the next layout retries the failed write.
+				slog.Warn("hud: input region", "err", err)
+				return
+			}
+			gdk.BaseSurface(surface).SetInputRegion(region)
+			h.region = r
 		}
-		gdk.BaseSurface(surface).SetInputRegion(region)
-		h.region = r
 	}
 	// Every sync, not only a new region: the window can grow or move to another monitor
 	// with the capsule at the same place inside it.

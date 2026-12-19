@@ -14,6 +14,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/capture/pointergtk"
 	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
@@ -32,6 +33,7 @@ type Window struct {
 	router  *router
 	theme   *appearance
 	surface *capture.Surface
+	pointer *pointergtk.Participant
 
 	raise  bool        // the next map was asked for by the user: present and raise
 	last   monitorSize // the size at the last unmap; zero before the first map
@@ -90,6 +92,14 @@ func New(app *gtk.Application, coord *capture.Coordinator, pages Factories) (*Wi
 		return nil, fmt.Errorf("window: register capture surface: %w", err)
 	}
 	w.surface = surface
+	pointer, err := pointergtk.NewParticipant(w.win, w.surface, w.restoreInputRegion)
+	if err != nil {
+		w.surface.Unregister()
+		w.theme.close()
+		w.win.Destroy()
+		return nil, fmt.Errorf("window: register pointer participant: %w", err)
+	}
+	w.pointer = pointer
 	return w, nil
 }
 
@@ -134,6 +144,10 @@ func (w *Window) Close() {
 	}
 	w.closed = true
 	w.shell.closed = true
+	if w.pointer != nil {
+		w.pointer.Close()
+		w.pointer = nil
+	}
 	w.surface.Unregister()
 	w.router.close()
 	w.theme.close()
