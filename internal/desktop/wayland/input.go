@@ -79,7 +79,12 @@ func (o *wlOutput) contains(p desktop.Point) bool {
 type Input struct {
 	// OnActive, when set, is told when fazai starts and stops sending input.
 	OnActive func(active bool)
-	mu       sync.Mutex
+	// GlobalPointer forces the version-1 virtual pointer, whose absolute motion maps over the
+	// bounding box of all outputs. niri applies the output's transform to absolute motion of an
+	// output-bound (v2) pointer, so clicks mirror on flipped or rotated outputs; its global
+	// mapping has no such step. NewInput sets it under niri.
+	GlobalPointer bool
+	mu            sync.Mutex
 
 	conn       *wire.Conn
 	registry   uint32
@@ -177,6 +182,9 @@ func (e *Input) handleEvent(m wire.Message) error {
 			}
 		case "zwlr_virtual_pointer_manager_v1":
 			e.vpVersion = min(version, 2)
+			if e.GlobalPointer {
+				e.vpVersion = 1
+			}
 			e.vpManager, err = e.bind(name, iface, e.vpVersion)
 		case "zwp_virtual_keyboard_manager_v1":
 			e.vkManager, err = e.bind(name, iface, 1)
