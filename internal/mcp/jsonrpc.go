@@ -12,6 +12,10 @@ const (
 	codeMethodNotFound = -32601
 	codeInvalidParams  = -32602
 	codeInternalError  = -32603
+
+	// codeNotInitialized rejects tool requests before the initialized
+	// notification (the LSP convention MCP clients also use).
+	codeNotInitialized = -32002
 )
 
 // request is one inbound JSON-RPC message. ID stays raw so string and number

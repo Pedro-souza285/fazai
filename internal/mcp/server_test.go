@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,10 +55,23 @@ func (f *fakeProxy) callCount() int {
 	return len(f.calls)
 }
 
-// client is the test side of the stdio pipe.
+func (f *fakeProxy) waitCalls(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for f.callCount() < n && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if f.callCount() != n {
+		t.Fatalf("proxy saw %d calls, want %d", f.callCount(), n)
+	}
+}
+
+// client is the test side of the stdio pipe pair.
 type client struct {
-	w  *io.PipeWriter
-	ch chan rpcResp
+	w      *io.PipeWriter
+	r      *io.PipeReader
+	ch     chan rpcResp
+	closed bool
 }
 
 type rawResp struct {
@@ -71,11 +85,15 @@ func newClient(t *testing.T, proxy Proxy) (*client, context.CancelFunc, chan err
 	cliIn, srvOut := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, srvIn, srvOut, proxy) }()
-	c := &client{w: cliOut}
-	raw := make(chan rawResp, 64)
-	c.ch = make(chan rpcResp, 64)
+	finished := make(chan struct{})
 	go func() {
+		done <- Serve(ctx, srvIn, srvOut, proxy)
+		close(finished)
+	}()
+	c := &client{w: cliOut, r: cliIn, ch: make(chan rpcResp, 64)}
+	raw := make(chan rawResp, 64)
+	go func() {
+		defer close(raw)
 		r := bufio.NewReader(cliIn)
 		for {
 			line, err := r.ReadBytes('\n')
@@ -83,21 +101,18 @@ func newClient(t *testing.T, proxy Proxy) (*client, context.CancelFunc, chan err
 				raw <- rawResp{line: bytes.TrimSpace(line)}
 			}
 			if err != nil {
-				raw <- rawResp{err: err}
 				return
 			}
 		}
 	}()
 	go func() {
 		for r := range raw {
-			if r.err != nil {
-				c.ch <- rpcResp{ID: json.RawMessage(`"__closed__"`)}
-				return
-			}
 			var resp rpcResp
 			if err := json.Unmarshal(r.line, &resp); err != nil {
-				c.ch <- rpcResp{ID: json.RawMessage(`"__bad__"`)}
-				return
+				resp.Error = &struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				}{Code: 1, Message: "test: response is not valid JSON: " + string(r.line)}
 			}
 			c.ch <- resp
 		}
@@ -107,7 +122,7 @@ func newClient(t *testing.T, proxy Proxy) (*client, context.CancelFunc, chan err
 		_ = cliOut.Close()
 		_ = cliIn.Close()
 		select {
-		case <-done:
+		case <-finished:
 		case <-time.After(5 * time.Second):
 			t.Error("Serve did not return after cleanup")
 		}
@@ -134,12 +149,15 @@ func (c *client) sendRaw(t *testing.T, line string) {
 func (c *client) recv(t *testing.T) rpcResp {
 	t.Helper()
 	select {
-	case r := <-c.ch:
-		if bytes.Equal(r.ID, []byte(`"__closed__"`)) || bytes.Equal(r.ID, []byte(`"__bad__"`)) {
-			t.Fatalf("client stream ended or got invalid JSON: %s", r.ID)
+	case r, ok := <-c.ch:
+		if !ok || c.closed {
+			t.Fatal("client stream ended")
 		}
 		if r.JSONRPC != jsonrpcVersion {
 			t.Fatalf("jsonrpc = %q, want %q", r.JSONRPC, jsonrpcVersion)
+		}
+		if r.Error != nil && r.Error.Code == 1 {
+			t.Fatal(r.Error.Message)
 		}
 		return r
 	case <-time.After(5 * time.Second):
@@ -158,6 +176,33 @@ func (c *client) noReply(t *testing.T) {
 	}
 }
 
+// handshake performs the normal MCP opening: initialize + initialized.
+func (c *client) handshake(t *testing.T) {
+	t.Helper()
+	c.send(t, map[string]any{
+		"jsonrpc": "2.0", "id": "hs", "method": "initialize",
+		"params": map[string]any{
+			"protocolVersion": ProtocolVersion,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "test", "version": "0"},
+		},
+	})
+	if r := c.recv(t); r.Error != nil {
+		t.Fatalf("handshake: %+v", r.Error)
+	}
+	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+}
+
+func (c *client) callTool(t *testing.T, id any, name string, args map[string]any) rpcResp {
+	t.Helper()
+	params := map[string]any{"name": name}
+	if args != nil {
+		params["arguments"] = args
+	}
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+	return c.recv(t)
+}
+
 func TestHandshakeTranscript(t *testing.T) {
 	fp := &fakeProxy{tools: []Tool{{
 		Name:        "screenshot",
@@ -169,7 +214,7 @@ func TestHandshakeTranscript(t *testing.T) {
 	c.send(t, map[string]any{
 		"jsonrpc": "2.0", "id": "init-1", "method": "initialize",
 		"params": map[string]any{
-			"protocolVersion": "2025-11-25",
+			"protocolVersion": "2025-06-18",
 			"capabilities":    map[string]any{},
 			"clientInfo":      map[string]any{"name": "claude-code", "version": "2.0"},
 		},
@@ -191,8 +236,8 @@ func TestHandshakeTranscript(t *testing.T) {
 	if err := json.Unmarshal(r.Result, &init); err != nil {
 		t.Fatal(err)
 	}
-	if init.ProtocolVersion != "2025-11-25" {
-		t.Fatalf("protocolVersion = %q, want client version echoed", init.ProtocolVersion)
+	if init.ProtocolVersion != "2025-06-18" {
+		t.Fatalf("protocolVersion = %q, want supported client version echoed", init.ProtocolVersion)
 	}
 	if init.Capabilities.Tools == nil {
 		t.Fatal("capabilities.tools missing")
@@ -211,18 +256,158 @@ func TestHandshakeTranscript(t *testing.T) {
 	c.noReply(t)
 }
 
-func TestInitializeDefaultVersion(t *testing.T) {
+func TestVersionNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		requested, want string
+	}{
+		{"2025-11-25", "2025-11-25"},
+		{"2025-06-18", "2025-06-18"},
+		{"2025-03-26", "2025-03-26"},
+		{"2024-11-05", "2024-11-05"},
+		{"1999-01-01", ProtocolVersion}, // unknown revision: advertise latest supported
+		{"draft", ProtocolVersion},
+	} {
+		c, _, _ := newClient(t, &fakeProxy{})
+		c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+			"params": map[string]any{"protocolVersion": tc.requested, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "x", "version": "0"}}})
+		r := c.recv(t)
+		var res struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if err := json.Unmarshal(r.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.ProtocolVersion != tc.want {
+			t.Fatalf("requested %q: protocolVersion = %q, want %q", tc.requested, res.ProtocolVersion, tc.want)
+		}
+	}
+}
+
+func TestInitializeValidation(t *testing.T) {
+	for _, params := range []string{``, `42`, `null`, `{"capabilities":{}}`, `{"protocolVersion":""}`, `{"protocolVersion":42}`} {
+		c, _, _ := newClient(t, &fakeProxy{})
+		line := `{"jsonrpc":"2.0","id":1,"method":"initialize"`
+		if params != "" {
+			line += `,"params":` + params
+		}
+		c.sendRaw(t, line+`}`)
+		if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
+			t.Fatalf("params %s: error = %+v", params, r.Error)
+		}
+	}
+
+	// A second initialize after a successful one is rejected.
 	c, _, _ := newClient(t, &fakeProxy{})
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
-	r := c.recv(t)
-	var res struct {
-		ProtocolVersion string `json:"protocolVersion"`
+	c.handshake(t)
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 9, "method": "initialize",
+		"params": map[string]any{"protocolVersion": ProtocolVersion, "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "x", "version": "0"}}})
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "9" {
+		t.Fatalf("re-initialize: error = %+v id %s", r.Error, r.ID)
 	}
-	if err := json.Unmarshal(r.Result, &res); err != nil {
-		t.Fatal(err)
+}
+
+func TestToolsRequireInitialized(t *testing.T) {
+	fp := &fakeProxy{tools: []Tool{{Name: "click", InputSchema: json.RawMessage(`{}`)}}}
+	c, _, _ := newClient(t, fp)
+
+	// Before the initialized notification, tools/* requests are rejected but
+	// ping still works.
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeNotInitialized {
+		t.Fatalf("tools/list pre-init: %+v", r.Error)
 	}
-	if res.ProtocolVersion != ProtocolVersion {
-		t.Fatalf("protocolVersion = %q, want %q", res.ProtocolVersion, ProtocolVersion)
+	r := c.callTool(t, 2, "click", map[string]any{})
+	if r.Error == nil || r.Error.Code != codeNotInitialized {
+		t.Fatalf("tools/call pre-init: %+v", r.Error)
+	}
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "ping"})
+	if r := c.recv(t); r.Error != nil {
+		t.Fatalf("ping pre-init: %+v", r.Error)
+	}
+	if fp.callCount() != 0 {
+		t.Fatal("proxy ran before initialized")
+	}
+
+	c.handshake(t)
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+	if r := c.recv(t); r.Error != nil {
+		t.Fatalf("tools/list post-init: %+v", r.Error)
+	}
+}
+
+func TestNotificationsHaveNoEffect(t *testing.T) {
+	fp := &fakeProxy{tools: []Tool{{Name: "click", InputSchema: json.RawMessage(`{}`)}}}
+	c, _, _ := newClient(t, fp)
+	c.handshake(t)
+
+	// Request-shaped methods sent without an id never reach the proxy and
+	// never get a response.
+	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "tools/call",
+		"params": map[string]any{"name": "click", "arguments": map[string]any{}}})
+	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "tools/list"})
+	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/progress", "params": map[string]any{"x": 1}})
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 9, "method": "ping"})
+	if r := c.recv(t); string(r.ID) != "9" {
+		t.Fatalf("id = %s", r.ID)
+	}
+	c.noReply(t)
+	if fp.callCount() != 0 {
+		t.Fatalf("notification tools/call reached the proxy: %d calls", fp.callCount())
+	}
+}
+
+func TestMalformedAndInvalidIDs(t *testing.T) {
+	c, _, _ := newClient(t, &fakeProxy{})
+	c.handshake(t)
+	for _, tc := range []struct {
+		line string
+		code int
+	}{
+		{`{"jsonrpc":"2.0","id":1,"method":`, codeParseError},
+		{`garbage`, codeParseError},
+		{`[{"jsonrpc":"2.0","id":3,"method":"ping"}]`, codeInvalidRequest},
+		{`{"jsonrpc":"1.0","id":4,"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":5}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":null,"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":true,"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":{},"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":[],"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`, codeInvalidRequest},
+		{`{"jsonrpc":"2.0","id":1e3,"method":"ping"}`, codeInvalidRequest},
+	} {
+		c.sendRaw(t, tc.line)
+		r := c.recv(t)
+		if r.Error == nil || r.Error.Code != tc.code {
+			t.Fatalf("%s: error = %+v, want code %d", tc.line, r.Error, tc.code)
+		}
+		if string(r.ID) != "null" {
+			t.Fatalf("%s: id = %s, want null", tc.line, r.ID)
+		}
+	}
+	// The stream still works after all that.
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 99, "method": "ping"})
+	if r := c.recv(t); string(r.ID) != "99" {
+		t.Fatalf("id = %s", r.ID)
+	}
+}
+
+func TestValidIDs(t *testing.T) {
+	c, _, _ := newClient(t, &fakeProxy{})
+	c.handshake(t)
+	for _, id := range []string{`"abc-123"`, `""`, "42", "0", "-7", "9007199254740993"} {
+		c.sendRaw(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"ping"}`)
+		if r := c.recv(t); string(r.ID) != id {
+			t.Fatalf("id = %s, want %s", r.ID, id)
+		}
+	}
+}
+
+func TestUnknownMethod(t *testing.T) {
+	c, _, _ := newClient(t, &fakeProxy{})
+	c.handshake(t)
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeMethodNotFound || string(r.ID) != "1" {
+		t.Fatalf("error = %+v id %s", r.Error, r.ID)
 	}
 }
 
@@ -233,6 +418,7 @@ func TestToolsListAndCall(t *testing.T) {
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}`),
 	}}}
 	c, _, _ := newClient(t, fp)
+	c.handshake(t)
 
 	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
 	r := c.recv(t)
@@ -266,6 +452,49 @@ func TestToolsListAndCall(t *testing.T) {
 	}
 }
 
+func TestArgumentsValidation(t *testing.T) {
+	fp := &fakeProxy{}
+	c, _, _ := newClient(t, fp)
+	c.handshake(t)
+
+	for _, args := range []string{`[1,2]`, `42`, `"x"`, `null`, `true`} {
+		c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"click","arguments":`+args+`}}`)
+		if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
+			t.Fatalf("arguments %s: error = %+v", args, r.Error)
+		}
+	}
+	if fp.callCount() != 0 {
+		t.Fatalf("proxy ran on invalid arguments: %d calls", fp.callCount())
+	}
+
+	// Absent arguments are fine and reach the proxy as nil.
+	r := c.callTool(t, 2, "click", nil)
+	if r.Error != nil {
+		t.Fatalf("absent arguments: %+v", r.Error)
+	}
+	fp.waitCalls(t, 1)
+	if fp.calls[0].Arguments != nil {
+		t.Fatalf("arguments = %s, want nil", fp.calls[0].Arguments)
+	}
+}
+
+func TestBadCallParams(t *testing.T) {
+	fp := &fakeProxy{}
+	c, _, _ := newClient(t, fp)
+	c.handshake(t)
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
+		t.Fatalf("missing name error = %+v", r.Error)
+	}
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":42}`)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
+		t.Fatalf("bad params error = %+v", r.Error)
+	}
+	if fp.callCount() != 0 {
+		t.Fatal("proxy must not run on invalid params")
+	}
+}
+
 func TestImageContentPassthrough(t *testing.T) {
 	fp := &fakeProxy{callFn: func(context.Context, CallParams) (CallResult, error) {
 		return CallResult{Content: []Content{
@@ -274,9 +503,8 @@ func TestImageContentPassthrough(t *testing.T) {
 		}}, nil
 	}}
 	c, _, _ := newClient(t, fp)
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": "screenshot", "arguments": map[string]any{}}})
-	r := c.recv(t)
+	c.handshake(t)
+	r := c.callTool(t, 1, "screenshot", map[string]any{})
 	var res CallResult
 	if err := json.Unmarshal(r.Result, &res); err != nil {
 		t.Fatal(err)
@@ -287,14 +515,34 @@ func TestImageContentPassthrough(t *testing.T) {
 	}
 }
 
+func TestNilResultsNormalizeToEmptyArrays(t *testing.T) {
+	fp := &fakeProxy{callFn: func(context.Context, CallParams) (CallResult, error) {
+		return CallResult{}, nil
+	}}
+	c, _, _ := newClient(t, fp)
+	c.handshake(t)
+
+	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+	if r := c.recv(t); string(r.Result) != `{"tools":[]}` {
+		t.Fatalf("empty list result = %s", r.Result)
+	}
+	r := c.callTool(t, 2, "x", map[string]any{})
+	var res CallResult
+	if err := json.Unmarshal(r.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Content == nil || len(res.Content) != 0 {
+		t.Fatalf("content = %#v, want non-nil empty", res.Content)
+	}
+}
+
 func TestCallErrorBecomesToolResult(t *testing.T) {
 	fp := &fakeProxy{callFn: func(context.Context, CallParams) (CallResult, error) {
 		return CallResult{}, errors.New("fazai is not running")
 	}}
 	c, _, _ := newClient(t, fp)
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": "click", "arguments": map[string]any{}}})
-	r := c.recv(t)
+	c.handshake(t)
+	r := c.callTool(t, 1, "click", map[string]any{})
 	if r.Error != nil {
 		t.Fatalf("protocol error = %+v", r.Error)
 	}
@@ -311,89 +559,17 @@ func TestCallErrorBecomesToolResult(t *testing.T) {
 func TestListErrorIsProtocolError(t *testing.T) {
 	fp := &fakeProxy{listErr: errors.New("daemon gone")}
 	c, _, _ := newClient(t, fp)
+	c.handshake(t)
 	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-	r := c.recv(t)
-	if r.Error == nil || r.Error.Code != codeInternalError || !strings.Contains(r.Error.Message, "daemon gone") {
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInternalError || !strings.Contains(r.Error.Message, "daemon gone") {
 		t.Fatalf("error = %+v", r.Error)
 	}
-}
-
-func TestUnknownMethodAndMalformed(t *testing.T) {
-	c, _, _ := newClient(t, &fakeProxy{})
-
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeMethodNotFound {
-		t.Fatalf("resources/list error = %+v", r.Error)
-	}
-
-	c.sendRaw(t, `{"jsonrpc":"2.0","id":2,"method":`)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeParseError || string(r.ID) != "null" {
-		t.Fatalf("malformed error = %+v id %s", r.Error, r.ID)
-	}
-
-	c.sendRaw(t, `[{"jsonrpc":"2.0","id":3,"method":"ping"}]`)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest {
-		t.Fatalf("batch error = %+v", r.Error)
-	}
-
-	c.sendRaw(t, `{"jsonrpc":"1.0","id":4,"method":"ping"}`)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "4" {
-		t.Fatalf("bad version error = %+v id %s", r.Error, r.ID)
-	}
-
-	// Unknown notification: silence, server keeps working.
-	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled"})
-	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "ping"})
-	if r := c.recv(t); string(r.ID) != "5" {
-		t.Fatalf("id = %s", r.ID)
-	}
-	c.noReply(t)
-}
-
-func TestBadCallParams(t *testing.T) {
-	fp := &fakeProxy{}
-	c, _, _ := newClient(t, fp)
-	c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}`)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
-		t.Fatalf("missing name error = %+v", r.Error)
-	}
-	c.sendRaw(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":42}`)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidParams {
-		t.Fatalf("bad params error = %+v", r.Error)
-	}
-	if fp.callCount() != 0 {
-		t.Fatal("proxy must not run on invalid params")
-	}
-}
-
-func TestStringAndNumberIDs(t *testing.T) {
-	c, _, _ := newClient(t, &fakeProxy{})
-	for _, id := range []string{`"abc-123"`, "42", "0", `""`} {
-		c.sendRaw(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"ping"}`)
-		if r := c.recv(t); string(r.ID) != id {
-			t.Fatalf("id = %s, want %s", r.ID, id)
-		}
-	}
-}
-
-func TestNotificationToolCallExecutesSilently(t *testing.T) {
-	fp := &fakeProxy{}
-	c, _, _ := newClient(t, fp)
-	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "tools/call",
-		"params": map[string]any{"name": "click", "arguments": map[string]any{"x": 1}}})
-	deadline := time.Now().Add(2 * time.Second)
-	for fp.callCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if fp.callCount() != 1 {
-		t.Fatal("notification tools/call did not reach the proxy")
-	}
-	c.noReply(t)
 }
 
 func TestModelSessionFieldIgnored(t *testing.T) {
 	fp := &fakeProxy{}
 	c, _, _ := newClient(t, fp)
+	c.handshake(t)
 	c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"click","arguments":{},"session":"forged"}}`)
 	c.recv(t)
 	if fp.calls[0].Session != "" {
@@ -405,13 +581,39 @@ func TestOversizeMessage(t *testing.T) {
 	c, _, _ := newClient(t, &fakeProxy{})
 	big := `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("x", MaxMessageBytes) + `"}`
 	c.sendRaw(t, big)
-	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest {
-		t.Fatalf("oversize error = %+v", r.Error)
+	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "null" {
+		t.Fatalf("oversize error = %+v id %s", r.Error, r.ID)
 	}
 	// Stream resynchronizes: the next request still works.
 	c.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "ping"})
 	if r := c.recv(t); string(r.ID) != "2" {
 		t.Fatalf("id = %s", r.ID)
+	}
+}
+
+func TestOversizePartialLineAtEOF(t *testing.T) {
+	srvIn, cliOut := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), srvIn, &out, &fakeProxy{}) }()
+	if _, err := cliOut.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("x", MaxMessageBytes))); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliOut.Close() // EOF mid-line: never parsed, still answered
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve hung on oversize partial line at EOF")
+	}
+	var resp rpcResp
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("output = %q", out.String())
+	}
+	if resp.Error == nil || resp.Error.Code != codeInvalidRequest {
+		t.Fatalf("response = %+v, want -32600", resp)
 	}
 }
 
@@ -425,9 +627,11 @@ func TestConcurrentCorrelation(t *testing.T) {
 		return CallResult{Content: []Content{{Type: "text", Text: p.Name + string(p.Arguments)}}}, nil
 	}}
 	c, _, _ := newClient(t, fp)
+	c.handshake(t)
 	const n = 8
 	for i := 0; i < n; i++ {
-		c.sendRaw(t, `{"jsonrpc":"2.0","id":`+itoa(i)+`,"method":"tools/call","params":{"name":"t","arguments":{"n":`+itoa(i)+`}}}`)
+		id := strconv.Itoa(i)
+		c.sendRaw(t, `{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":{"name":"t","arguments":{"n":`+id+`}}}`)
 	}
 	seen := map[string]string{}
 	for i := 0; i < n; i++ {
@@ -439,9 +643,9 @@ func TestConcurrentCorrelation(t *testing.T) {
 		seen[strings.Trim(string(r.ID), `"`)] = res.Content[0].Text
 	}
 	for i := 0; i < n; i++ {
-		want := `t{"n":` + itoa(i) + `}`
-		if seen[itoa(i)] != want {
-			t.Fatalf("id %d got %q, want %q", i, seen[itoa(i)], want)
+		id := strconv.Itoa(i)
+		if want := `t{"n":` + id + `}`; seen[id] != want {
+			t.Fatalf("id %d got %q, want %q", i, seen[id], want)
 		}
 	}
 }
@@ -458,14 +662,9 @@ func TestCancelledNotification(t *testing.T) {
 	}}
 	c, _, _ := newClient(t, fp)
 	defer close(release)
+	c.handshake(t)
 	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
-	deadline := time.Now().Add(2 * time.Second)
-	for fp.callCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if fp.callCount() != 1 {
-		t.Fatal("call never reached the proxy")
-	}
+	fp.waitCalls(t, 1)
 	c.send(t, map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled",
 		"params": map[string]any{"requestId": 9}})
 	r := c.recv(t)
@@ -475,6 +674,63 @@ func TestCancelledNotification(t *testing.T) {
 	}
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "context canceled") {
 		t.Fatalf("result = %+v, want isError context canceled", res)
+	}
+}
+
+func TestBlockedCallEndsOnEOF(t *testing.T) {
+	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
+		<-ctx.Done() // blocked like an approval wait
+		return CallResult{}, ctx.Err()
+	}}
+	c, _, done := newClient(t, fp)
+	c.handshake(t)
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	fp.waitCalls(t, 1)
+	_ = c.w.Close() // client EOF while a call is still in flight
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve hung with a blocked call after EOF")
+	}
+}
+
+func TestBlockedCallEndsOnCancel(t *testing.T) {
+	fp := &fakeProxy{callFn: func(ctx context.Context, p CallParams) (CallResult, error) {
+		<-ctx.Done()
+		return CallResult{}, ctx.Err()
+	}}
+	c, cancel, done := newClient(t, fp)
+	c.handshake(t)
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"wait","arguments":{}}}`)
+	fp.waitCalls(t, 1)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve hung with a blocked call after cancel")
+	}
+}
+
+func TestWriteFailureStopsServe(t *testing.T) {
+	c, _, done := newClient(t, &fakeProxy{})
+	c.handshake(t)
+	_ = c.r.Close() // the response pipe is gone
+	c.closed = true
+	// The next reply fails to write and must cancel Serve.
+	c.sendRaw(t, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "write") {
+			t.Fatalf("Serve = %v, want a write error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve ignored a write failure")
 	}
 }
 
@@ -510,8 +766,4 @@ func TestContextCancelCloses(t *testing.T) {
 		t.Fatal("Serve did not return on cancel")
 	}
 	_ = cliOut.Close()
-}
-
-func itoa(i int) string {
-	return string(rune('0' + i))
 }

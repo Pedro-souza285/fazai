@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeCall struct {
@@ -18,9 +20,10 @@ type fakeCaller struct {
 	calls  []fakeCall
 	result json.RawMessage
 	err    error
+	fn     func(ctx context.Context, method string, params json.RawMessage) error
 }
 
-func (f *fakeCaller) Call(_ context.Context, method string, params, out any) error {
+func (f *fakeCaller) Call(ctx context.Context, method string, params, out any) error {
 	var raw json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)
@@ -32,6 +35,9 @@ func (f *fakeCaller) Call(_ context.Context, method string, params, out any) err
 	f.mu.Lock()
 	f.calls = append(f.calls, fakeCall{method: method, params: raw})
 	f.mu.Unlock()
+	if f.fn != nil {
+		return f.fn(ctx, method, raw)
+	}
 	if f.err != nil {
 		return f.err
 	}
@@ -39,6 +45,18 @@ func (f *fakeCaller) Call(_ context.Context, method string, params, out any) err
 		return json.Unmarshal(f.result, out)
 	}
 	return nil
+}
+
+func (f *fakeCaller) methodCalls(method string) []fakeCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeCall
+	for _, c := range f.calls {
+		if c.method == method {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func TestIPCProxyListTools(t *testing.T) {
@@ -138,7 +156,7 @@ func TestSessionNeverFromModel(t *testing.T) {
 	// capability wins; the env is the only source.
 	fc := &fakeCaller{result: json.RawMessage(`{"content":[]}`)}
 	p := NewIPCProxy(fc, "real-cap")
-	if _, err := p.CallTool(context.Background(), CallParams{Name: "x", Session: "forged"}); err != nil {
+	if _, err := p.CallTool(context.Background(), CallParams{Name: "x", Session: "forged", RequestID: "forged-id"}); err != nil {
 		t.Fatal(err)
 	}
 	var params map[string]json.RawMessage
@@ -147,5 +165,110 @@ func TestSessionNeverFromModel(t *testing.T) {
 	}
 	if string(params["session"]) != `"real-cap"` {
 		t.Fatalf("session = %s", params["session"])
+	}
+	id := strings.Trim(string(params["requestId"]), `"`)
+	if id == "" || id == "forged-id" {
+		t.Fatalf("requestId = %q, want a fresh generated id", id)
+	}
+}
+
+func TestRequestIDUniquePerCall(t *testing.T) {
+	fc := &fakeCaller{result: json.RawMessage(`{"content":[]}`)}
+	p := NewIPCProxy(fc, "s")
+	ids := map[string]bool{}
+	for i := 0; i < 64; i++ {
+		if _, err := p.CallTool(context.Background(), CallParams{Name: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range fc.methodCalls("tools.call") {
+		var params map[string]json.RawMessage
+		if err := json.Unmarshal(c.params, &params); err != nil {
+			t.Fatal(err)
+		}
+		id := strings.Trim(string(params["requestId"]), `"`)
+		if len(id) < 16 {
+			t.Fatalf("requestId %q too short/predictable", id)
+		}
+		if ids[id] {
+			t.Fatalf("requestId %q reused", id)
+		}
+		ids[id] = true
+	}
+	if len(ids) != 64 {
+		t.Fatalf("got %d unique ids in 64 calls", len(ids))
+	}
+}
+
+func TestCancelSentOnContextCancel(t *testing.T) {
+	fc := &fakeCaller{fn: func(ctx context.Context, method string, params json.RawMessage) error {
+		if method == "tools.call" {
+			<-ctx.Done() // daemon holds the call until canceled
+			return ctx.Err()
+		}
+		return nil
+	}}
+	p := NewIPCProxy(fc, "cap-9")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := p.CallTool(ctx, CallParams{Name: "wait"})
+		done <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fc.methodCalls("tools.call")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled preserved", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallTool did not return after cancel")
+	}
+	if elapsed := time.Since(start); elapsed > 2*cancelTimeout {
+		t.Fatalf("cancel path took %v, want bounded by ~%v", elapsed, cancelTimeout)
+	}
+	cancels := fc.methodCalls("tools.cancel")
+	if len(cancels) != 1 {
+		t.Fatalf("tools.cancel calls = %d, want exactly 1", len(cancels))
+	}
+	var call, canc map[string]json.RawMessage
+	if err := json.Unmarshal(fc.methodCalls("tools.call")[0].params, &call); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(cancels[0].params, &canc); err != nil {
+		t.Fatal(err)
+	}
+	if string(canc["requestId"]) != string(call["requestId"]) {
+		t.Fatalf("cancel requestId %s != call requestId %s", canc["requestId"], call["requestId"])
+	}
+	if string(canc["session"]) != `"cap-9"` {
+		t.Fatalf("cancel session = %s", canc["session"])
+	}
+	if _, ok := canc["name"]; ok {
+		t.Fatal("cancel params must not carry name/arguments")
+	}
+}
+
+func TestNoCancelOnSuccessOrPlainError(t *testing.T) {
+	fc := &fakeCaller{result: json.RawMessage(`{"content":[]}`)}
+	p := NewIPCProxy(fc, "s")
+	if _, err := p.CallTool(context.Background(), CallParams{Name: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.methodCalls("tools.cancel"); len(got) != 0 {
+		t.Fatalf("cancel sent on success: %+v", got)
+	}
+
+	fc2 := &fakeCaller{err: errors.New("daemon rejected the call")}
+	if _, err := NewIPCProxy(fc2, "s").CallTool(context.Background(), CallParams{Name: "x"}); err == nil {
+		t.Fatal("expected error")
+	}
+	if got := fc2.methodCalls("tools.cancel"); len(got) != 0 {
+		t.Fatalf("cancel sent on non-ctx error: %+v", got)
 	}
 }

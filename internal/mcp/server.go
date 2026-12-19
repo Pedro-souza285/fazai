@@ -16,9 +16,13 @@ import (
 // next newline so the stream resynchronizes.
 const MaxMessageBytes = 8 << 20
 
-// ProtocolVersion is reported when a client sends none; a requested version is
-// echoed back instead.
-const ProtocolVersion = "2025-06-18"
+// supportedVersions lists the MCP protocol revisions this subset implements,
+// newest first. An initialize requesting one is echoed; anything else gets the
+// newest supported revision back.
+var supportedVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+
+// ProtocolVersion is the newest supported revision.
+const ProtocolVersion = "2025-11-25"
 
 // ServerVersion is reported in serverInfo; cmd/fazai sets the build version.
 var ServerVersion = "dev"
@@ -32,7 +36,7 @@ var errTooLong = errors.New("message exceeds the 8 MiB limit")
 func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) error {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &server{
-		ctx: ctx, in: bufio.NewReaderSize(in, 64<<10),
+		ctx: ctx, in: bufio.NewReaderSize(in, 64<<10), cancel: cancel,
 		enc: json.NewEncoder(out), proxy: proxy, pending: map[string]context.CancelFunc{},
 	}
 	if c, ok := in.(io.Closer); ok {
@@ -62,6 +66,9 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) error 
 			s.dispatch(line)
 		}
 		if err != nil {
+			if werr := s.writeFailure(); werr != nil {
+				return werr
+			}
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
 				return nil
 			}
@@ -71,15 +78,19 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, proxy Proxy) error 
 }
 
 type server struct {
-	ctx   context.Context
-	in    *bufio.Reader
-	enc   *json.Encoder
-	wmu   sync.Mutex
-	proxy Proxy
-	wg    sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	in     *bufio.Reader
+	enc    *json.Encoder
+	wmu    sync.Mutex
+	werr   error
+	proxy  Proxy
+	wg     sync.WaitGroup
 
-	mu      sync.Mutex
-	pending map[string]context.CancelFunc // request id → cancel, for notifications/cancelled
+	mu          sync.Mutex
+	pending     map[string]context.CancelFunc // request id → cancel, for notifications/cancelled
+	seenInit    bool                          // initialize was answered
+	initialized bool                          // notifications/initialized arrived
 }
 
 // readLine returns one line, resyncing past an oversize one with errTooLong.
@@ -89,23 +100,26 @@ func (s *server) readLine() (line []byte, err error) {
 		var frag []byte
 		frag, err = s.in.ReadSlice('\n')
 		line = append(line, frag...)
-		switch {
-		case err == bufio.ErrBufferFull:
+		if err == bufio.ErrBufferFull {
 			if len(line) > MaxMessageBytes {
-				for err == bufio.ErrBufferFull {
-					_, err = s.in.ReadSlice('\n')
-				}
-				if err != nil {
-					return nil, err
-				}
+				// The newline is still ahead: consume the rest of this line.
+				s.drainLine()
 				return nil, errTooLong
 			}
-		case err != nil:
-			return line, err
-		case len(line) > MaxMessageBytes:
-			return nil, errTooLong
-		default:
-			return line, nil
+			continue
+		}
+		if len(line) > MaxMessageBytes {
+			return nil, errTooLong // complete or truncated line, nothing to drain
+		}
+		return line, err
+	}
+}
+
+// drainLine discards input through the next newline (or EOF/error).
+func (s *server) drainLine() {
+	for {
+		if _, err := s.in.ReadSlice('\n'); err != bufio.ErrBufferFull {
+			return
 		}
 	}
 }
@@ -121,43 +135,66 @@ func (s *server) dispatch(line []byte) {
 		s.writeErr(nil, codeParseError, "invalid JSON")
 		return
 	}
-	notify := len(req.ID) == 0
 	if req.JSONRPC != jsonrpcVersion || req.Method == "" {
-		if !notify {
-			s.writeErr(req.ID, codeInvalidRequest, "not a JSON-RPC 2.0 request")
-		}
+		s.writeErr(nil, codeInvalidRequest, "not a JSON-RPC 2.0 request")
 		return
 	}
+	if len(req.ID) == 0 || strings.HasPrefix(req.Method, "notifications/") {
+		// Recognized notifications act, never reply; anything else without an
+		// id (including request-shaped tools/call) has no effect.
+		s.handleNotify(&req)
+		return
+	}
+	if !validID(req.ID) {
+		s.writeErr(nil, codeInvalidRequest, "id must be a string or integer")
+		return
+	}
+	hctx, cancel := context.WithCancel(s.ctx)
+	key := string(req.ID)
+	s.mu.Lock()
+	s.pending[key] = cancel
+	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		hctx := s.ctx
-		if !notify {
-			var cancel context.CancelFunc
-			hctx, cancel = context.WithCancel(s.ctx)
-			key := string(req.ID)
+		defer func() {
 			s.mu.Lock()
-			s.pending[key] = cancel
+			delete(s.pending, key)
 			s.mu.Unlock()
-			defer func() {
-				s.mu.Lock()
-				delete(s.pending, key)
-				s.mu.Unlock()
-				cancel()
-			}()
-		}
-		s.handle(hctx, &req, notify)
+			cancel()
+		}()
+		s.handle(hctx, &req)
 	}()
 }
 
-func (s *server) handle(ctx context.Context, req *request, notify bool) {
-	var res any
-	var rerr *rpcError
+// validID accepts only the JSON-RPC id shapes: a string or an integer literal.
+func validID(id json.RawMessage) bool {
+	id = bytes.TrimSpace(id)
+	if len(id) == 0 {
+		return false
+	}
+	if id[0] == '"' {
+		var v string
+		return json.Unmarshal(id, &v) == nil
+	}
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(id))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err != nil || n == "" {
+		return false
+	}
+	return !strings.ContainsAny(n.String(), ".eE")
+}
+
+// handleNotify runs recognized notifications synchronously so initialized
+// ordering is guaranteed before later requests. Unknown or request-shaped
+// methods sent without an id have no effect.
+func (s *server) handleNotify(req *request) {
 	switch req.Method {
-	case "initialize":
-		res = s.initialize(req.Params)
-	case "ping":
-		res = struct{}{}
+	case "notifications/initialized":
+		s.mu.Lock()
+		s.initialized = true
+		s.mu.Unlock()
 	case "notifications/cancelled":
 		var p struct {
 			RequestID json.RawMessage `json:"requestId"`
@@ -169,15 +206,34 @@ func (s *server) handle(ctx context.Context, req *request, notify bool) {
 			}
 			s.mu.Unlock()
 		}
-		return
-	case "tools/list":
-		tools, err := s.proxy.ListTools(ctx)
-		if err != nil {
-			rerr = &rpcError{codeInternalError, err.Error()}
-		} else {
-			res = listResult{Tools: tools}
+	}
+}
+
+func (s *server) handle(ctx context.Context, req *request) {
+	var res any
+	var rerr *rpcError
+	switch req.Method {
+	case "initialize":
+		res, rerr = s.initialize(req.Params)
+	case "ping":
+		res = struct{}{}
+	case "tools/list", "tools/call":
+		if !s.isInitialized() {
+			rerr = &rpcError{codeNotInitialized, "client is not initialized"}
+			break
 		}
-	case "tools/call":
+		if req.Method == "tools/list" {
+			tools, err := s.proxy.ListTools(ctx)
+			if err != nil {
+				rerr = &rpcError{codeInternalError, err.Error()}
+			} else {
+				if tools == nil {
+					tools = []Tool{}
+				}
+				res = listResult{Tools: tools}
+			}
+			break
+		}
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -186,42 +242,72 @@ func (s *server) handle(ctx context.Context, req *request, notify bool) {
 			rerr = &rpcError{codeInvalidParams, `tools/call needs params {name, arguments}`}
 			break
 		}
+		if t := bytes.TrimSpace(p.Arguments); len(t) > 0 && t[0] != '{' {
+			rerr = &rpcError{codeInvalidParams, "tools/call arguments must be an object"}
+			break
+		}
 		out, err := s.proxy.CallTool(ctx, CallParams{Name: p.Name, Arguments: p.Arguments})
 		if err != nil {
 			// A daemon/IPC failure reaches the model as an error tool result,
 			// not a protocol error.
 			res = CallResult{IsError: true, Content: []Content{{Type: "text", Text: err.Error()}}}
 		} else {
+			if out.Content == nil {
+				out.Content = []Content{}
+			}
 			res = out
 		}
 	default:
-		if strings.HasPrefix(req.Method, "notifications/") {
-			return // notifications are never answered, known or not
-		}
 		rerr = &rpcError{codeMethodNotFound, "unknown method " + req.Method}
-	}
-	if notify {
-		return
 	}
 	s.write(response{JSONRPC: jsonrpcVersion, ID: req.ID, Result: res, Error: rerr})
 }
 
-func (s *server) initialize(params json.RawMessage) initializeResult {
+func (s *server) isInitialized() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.initialized
+}
+
+func (s *server) initialize(params json.RawMessage) (initializeResult, *rpcError) {
 	var p struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	_ = json.Unmarshal(params, &p)
-	v := p.ProtocolVersion
-	if v == "" {
-		v = ProtocolVersion
+	if err := json.Unmarshal(params, &p); err != nil || p.ProtocolVersion == "" {
+		return initializeResult{}, &rpcError{codeInvalidParams, "initialize needs params.protocolVersion"}
 	}
-	return initializeResult{ProtocolVersion: v, ServerInfo: serverInfo{Name: "fazai", Version: ServerVersion}}
+	s.mu.Lock()
+	if s.seenInit {
+		s.mu.Unlock()
+		return initializeResult{}, &rpcError{codeInvalidRequest, "already initialized"}
+	}
+	s.seenInit = true
+	s.mu.Unlock()
+	v := p.ProtocolVersion
+	for _, sv := range supportedVersions {
+		if v == sv {
+			return initializeResult{ProtocolVersion: v, ServerInfo: serverInfo{Name: "fazai", Version: ServerVersion}}, nil
+		}
+	}
+	return initializeResult{ProtocolVersion: ProtocolVersion, ServerInfo: serverInfo{Name: "fazai", Version: ServerVersion}}, nil
 }
 
 func (s *server) write(resp response) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_ = s.enc.Encode(resp)
+	if s.werr != nil {
+		return
+	}
+	if err := s.enc.Encode(resp); err != nil {
+		s.werr = fmt.Errorf("mcp: write: %w", err)
+		s.cancel() // wakes the read loop via the closable input
+	}
+}
+
+func (s *server) writeFailure() error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return s.werr
 }
 
 func (s *server) writeErr(id json.RawMessage, code int, msg string) {

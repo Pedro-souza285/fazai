@@ -1,6 +1,10 @@
 package mcp
 
-import "context"
+import (
+	"context"
+	"crypto/rand"
+	"time"
+)
 
 // Proxy executes tool operations for the server: the daemon over IPC in
 // `fazai mcp`, or a fake in tests.
@@ -14,8 +18,13 @@ type Caller interface {
 	Call(ctx context.Context, method string, params, out any) error
 }
 
+// cancelTimeout bounds the best-effort tools.cancel sent when a call's
+// context is canceled.
+const cancelTimeout = time.Second
+
 // IPCProxy forwards tool operations to the daemon. It injects the session
-// capability into tools.call only; the capability never comes from model input.
+// capability and a fresh unpredictable request id into tools.call only; neither
+// ever comes from model input.
 type IPCProxy struct {
 	c       Caller
 	session string
@@ -39,8 +48,17 @@ func (p *IPCProxy) ListTools(ctx context.Context) ([]Tool, error) {
 
 func (p *IPCProxy) CallTool(ctx context.Context, params CallParams) (CallResult, error) {
 	params.Session = p.session
+	params.RequestID = rand.Text()
 	var res CallResult
-	if err := p.c.Call(ctx, "tools.call", params, &res); err != nil {
+	err := p.c.Call(ctx, "tools.call", params, &res)
+	if err != nil {
+		if ctx.Err() != nil {
+			// The call may still be running daemon-side; ask it to stop with a
+			// fresh bounded context. Best-effort: the original error is kept.
+			cctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+			_ = p.c.Call(cctx, "tools.cancel", CancelParams{Session: p.session, RequestID: params.RequestID}, nil)
+			cancel()
+		}
 		return CallResult{}, err
 	}
 	if res.Content == nil {
