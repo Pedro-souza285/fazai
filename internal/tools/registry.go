@@ -311,6 +311,15 @@ func (r *Registry) beforeInput(ctx context.Context, target *desktop.Point, kind 
 	}
 }
 
+// passThrough runs a pointer action with every fazai surface ignoring the pointer, so a target
+// under the HUD gets the click instead of the HUD.
+func (r *Registry) passThrough(ctx context.Context, fn func() error) error {
+	if r.deps.Overlay == nil {
+		return fn()
+	}
+	return r.deps.Overlay.PassThrough(ctx, fn)
+}
+
 func (r *Registry) showOverlay() bool {
 	return r.deps.ShowOverlay == nil || r.deps.ShowOverlay()
 }

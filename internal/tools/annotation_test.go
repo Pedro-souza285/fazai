@@ -39,6 +39,7 @@ func (o *annOverlay) ClearAnnotations(id string) {
 
 func (o *annOverlay) Pulse(desktop.Point, core.PulseKind) {}
 
+func (o *annOverlay) PassThrough(_ context.Context, fn func() error) error    { return fn() }
 func (o *annOverlay) HideForCapture(_ context.Context, fn func() error) error { return fn() }
 
 func (o *annOverlay) Annotations() []core.Annotation {

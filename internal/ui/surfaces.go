@@ -173,6 +173,14 @@ func (s *surfaceOverlay) Pulse(p desktop.Point, kind core.PulseKind) {
 	s.post(func() { s.host.pulse(p, kind, start) })
 }
 
+// PassThrough is a placeholder that runs fn as is; phase 2 (fz-ui) empties the input regions.
+func (s *surfaceOverlay) PassThrough(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fn()
+}
+
 // HideForCapture hides every registered fazai surface, waits for the compositor
 // roundtrip, runs fn on the caller goroutine, and restores surfaces on release.
 func (s *surfaceOverlay) HideForCapture(ctx context.Context, fn func() error) error {

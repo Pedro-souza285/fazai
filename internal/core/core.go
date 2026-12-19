@@ -57,6 +57,7 @@ const (
 	EvTurnDone          EventKind = "turn_done"          // Usage
 	EvConversationReset EventKind = "conversation_reset" // Conversation: new id
 	EvHealth            EventKind = "health"             // Health changed
+	EvModels            EventKind = "models"             // Models: answer to Controller.ListModels
 )
 
 // Event is something the UI should render. Only the fields of its Kind are set.
@@ -74,6 +75,7 @@ type Event struct {
 	Approval  *Approval
 	Usage     *Usage
 	Health    *Health
+	Models    *ModelList
 }
 
 // StepStatus is a step's outcome.
@@ -123,18 +125,20 @@ type Usage struct {
 
 // Health is the setup status shown in the Setup page and as HUD notices. Empty string = OK.
 type Health struct {
-	Claude   string // "" or what's wrong ("claude not found", "not logged in")
+	Claude   string // the selected agent CLI (Settings.Agent): "" or what's wrong ("codex isn't logged in")
 	Hex      string // "" or "Hex isn't running", …
 	Takeover string // "" or "add yourself to the input group", …
 	Input    string // "" or "compositor has no virtual input"
 	Capture  string // "" or "compositor has no screencopy"
 	A11y     string // "" or "accessibility bus unavailable" (optional feature)
+	Browser  string // "" when the fazai browser extension is connected, else why not (optional feature)
 }
 
 // Settings are the user's choices. The orchestrator persists them.
 type Settings struct {
-	Model          string        `json:"model"`           // "" = Claude Code's default model
-	Effort         string        `json:"effort"`          // "" = default; low|medium|high|xhigh|max
+	Agent          AgentKind     `json:"agent"`           // which CLI does the work; "" = claude
+	Model          string        `json:"model"`           // for Agent; "" = that CLI's default. OpenCode: "provider/model", vision models only
+	Effort         string        `json:"effort"`          // "" = default; low|medium|high|xhigh|max (agents that support it)
 	Approvals      ApprovalMode  `json:"approvals"`       // when to ask before acting
 	NeedTakeover   bool          `json:"need_takeover"`   // refuse to act without the evdev watcher
 	ContinueWithin time.Duration `json:"continue_within"` // follow-ups within this keep the conversation
@@ -151,7 +155,34 @@ const (
 	ApproveConsequential ApprovalMode = "consequential" // commands, sending, deleting, buying, submitting (default)
 	ApproveEverything    ApprovalMode = "everything"    // every step that changes something
 	ApproveNothing       ApprovalMode = "nothing"       // never ask (commands still ask)
+	// ApproveYolo never asks, not even for run_command. Takeover and Esc still stop it; the HUD
+	// shows it is on the whole time.
+	ApproveYolo ApprovalMode = "yolo"
 )
+
+// AgentKind is the CLI that runs the conversation, always on the user's own subscription/login.
+type AgentKind string
+
+const (
+	AgentClaude   AgentKind = "claude"   // Claude Code (`claude -p`), the default
+	AgentCodex    AgentKind = "codex"    // OpenAI Codex CLI, ChatGPT login
+	AgentOpenCode AgentKind = "opencode" // OpenCode, any provider it is logged in to
+)
+
+// ModelInfo is one model an agent can run. Only models that accept images are listed: fazai
+// works from screenshots.
+type ModelInfo struct {
+	ID      string // what goes in Settings.Model
+	Name    string // human name, e.g. "GPT-6 Astra"
+	Default bool   // the agent's own default
+}
+
+// ModelList answers Controller.ListModels.
+type ModelList struct {
+	Agent  AgentKind
+	Models []ModelInfo
+	Err    string // "" or why the list couldn't be read ("opencode isn't installed")
+}
 
 // DefaultSettings are used on first run.
 func DefaultSettings() Settings {
@@ -231,6 +262,8 @@ type Controller interface {
 	DeleteConversation(id string) error
 	// Recheck re-runs the setup checks (Health); the result arrives as EvHealth.
 	Recheck()
+	// ListModels asks for the vision-capable models of an agent; the answer arrives as EvModels.
+	ListModels(agent AgentKind)
 }
 
 // AnnotationKind is the shape of an overlay annotation.
@@ -279,6 +312,11 @@ type Overlay interface {
 	// the user's desktop, runs fn, then restores them. It must not return before the hidden state
 	// has been presented by the compositor. Nested calls are allowed.
 	HideForCapture(ctx context.Context, fn func() error) error
+	// PassThrough makes every fazai surface ignore pointer input while fn runs, so a click, drag
+	// or scroll aimed at something under the HUD reaches that thing (screenshots never show the
+	// HUD, so the agent can't know it is there). It must not return before the compositor has
+	// applied the empty input regions. Nested calls are allowed.
+	PassThrough(ctx context.Context, fn func() error) error
 }
 
 // NopOverlay is an Overlay that draws nothing (tests, headless runs).
@@ -288,3 +326,4 @@ func (NopOverlay) Annotate(Annotation) string                              { ret
 func (NopOverlay) ClearAnnotations(string)                                 {}
 func (NopOverlay) Pulse(desktop.Point, PulseKind)                          {}
 func (NopOverlay) HideForCapture(_ context.Context, fn func() error) error { return fn() }
+func (NopOverlay) PassThrough(_ context.Context, fn func() error) error    { return fn() }

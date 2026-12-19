@@ -88,7 +88,7 @@ func clickDef(name, verb, did, what string, kind core.PulseKind, b desktop.Butto
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, &g, step.Target, kind, func(ctx context.Context) error {
-					return r.deps.Input.Click(ctx, p, b, count)
+					return r.passThrough(ctx, func() error { return r.deps.Input.Click(ctx, p, b, count) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
@@ -118,7 +118,7 @@ func moveDef() *toolDef {
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, &g, step.Target, core.PulseClick, func(ctx context.Context) error {
-					return r.deps.Input.Move(ctx, p)
+					return r.passThrough(ctx, func() error { return r.deps.Input.Move(ctx, p) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
@@ -170,7 +170,7 @@ func dragDef() *toolDef {
 			step := core.Step{Tool: "drag", Title: title, Detail: stepDetail(detail, args), Target: &desktop.Point{X: from.X, Y: from.Y}}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, &g, step.Target, core.PulseDrag, func(ctx context.Context) error {
-					return r.deps.Input.Drag(ctx, from, to)
+					return r.passThrough(ctx, func() error { return r.deps.Input.Drag(ctx, from, to) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
@@ -219,7 +219,7 @@ func scrollDef() *toolDef {
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, &g, step.Target, core.PulseScroll, func(ctx context.Context) error {
-					return r.deps.Input.Scroll(ctx, p, dx, dy)
+					return r.passThrough(ctx, func() error { return r.deps.Input.Scroll(ctx, p, dx, dy) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err

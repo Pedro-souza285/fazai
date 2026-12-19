@@ -254,6 +254,16 @@ func (c *Controller) forgetLocked(id string) {
 
 // Recheck refreshes the live takeover state at once and re-runs the setup probes in the
 // background; the result arrives as EvHealth. Without probes it re-publishes Health now.
+// ListModels is a placeholder until the backends land (phase 2, fz-back).
+func (c *Controller) ListModels(agent core.AgentKind) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.emitLocked(core.Event{Kind: core.EvModels, Models: &core.ModelList{Agent: agent, Err: "listing models isn't available yet"}})
+}
+
 func (c *Controller) Recheck() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

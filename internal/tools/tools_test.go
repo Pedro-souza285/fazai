@@ -51,6 +51,7 @@ func (o recOverlay) Pulse(p desktop.Point, k core.PulseKind) {
 		o.onPulse()
 	}
 }
+func (o recOverlay) PassThrough(_ context.Context, fn func() error) error { return fn() }
 func (o recOverlay) HideForCapture(_ context.Context, fn func() error) error {
 	o.r.add("hide")
 	err := fn()
