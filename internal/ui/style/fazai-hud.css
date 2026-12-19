@@ -1,0 +1,143 @@
+/* fazai HUD capsule. Scoped: every rule hangs under the .fazai-hud root class so the
+ * provider can load application-wide without leaking into the window.
+ * fz_* placeholders are substituted by internal/ui/style from the Go tokens; fazai_*
+ * colors are emitted as @define-color by the same package. */
+
+.fazai-hud {
+  background-color: @fazai_plate;
+  color: @fazai_text;
+  border-radius: @fz_radius_capsule;
+  border: 1px solid @fazai_hairline;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  font-family: "Inter", "Cantarell", "DejaVu Sans", sans-serif;
+  font-size: @fz_body_size;
+}
+
+.fazai-hud .fazai-label {
+  color: @fazai_text;
+  font-size: @fz_label_size;
+  font-weight: @fz_label_weight;
+}
+
+/* Words that may still change read dimmer. */
+.fazai-hud .fazai-tentative {
+  color: @fazai_muted;
+  font-style: italic;
+}
+
+.fazai-hud .fazai-meta {
+  color: @fazai_muted;
+  font-size: @fz_meta_size;
+}
+
+/* Numbers that change in place. */
+.fazai-hud .fazai-tabular {
+  font-feature-settings: "tnum" 1;
+}
+
+.fazai-hud .fazai-command {
+  font-family: monospace;
+  font-size: @fz_mono_size;
+  color: @fazai_muted;
+}
+
+.fazai-hud .fazai-status-dot {
+  min-width: @fz_dot_size;
+  min-height: @fz_dot_size;
+  border-radius: @fz_dot_radius;
+}
+
+/* One state class on the root recolors the dot (a component) and .fazai-state-label
+ * (words on the plate). */
+.fazai-hud.fazai-listening .fazai-status-dot { background-color: @fazai_dot_listening; }
+.fazai-hud.fazai-listening .fazai-state-label { color: @fazai_text_listening; }
+.fazai-hud.fazai-transcribing .fazai-status-dot { background-color: @fazai_dot_transcribing; }
+.fazai-hud.fazai-transcribing .fazai-state-label { color: @fazai_text_transcribing; }
+.fazai-hud.fazai-thinking .fazai-status-dot { background-color: @fazai_dot_thinking; }
+.fazai-hud.fazai-thinking .fazai-state-label { color: @fazai_text_thinking; }
+.fazai-hud.fazai-acting .fazai-status-dot { background-color: @fazai_dot_acting; }
+.fazai-hud.fazai-acting .fazai-state-label { color: @fazai_text_acting; }
+.fazai-hud.fazai-waiting .fazai-status-dot { background-color: @fazai_dot_waiting; }
+.fazai-hud.fazai-waiting .fazai-state-label { color: @fazai_text_waiting; }
+.fazai-hud.fazai-paused .fazai-status-dot { background-color: @fazai_dot_paused; }
+.fazai-hud.fazai-paused .fazai-state-label { color: @fazai_text_paused; }
+.fazai-hud.fazai-done .fazai-status-dot { background-color: @fazai_dot_done; }
+.fazai-hud.fazai-done .fazai-state-label { color: @fazai_text_done; }
+.fazai-hud.fazai-error .fazai-status-dot { background-color: @fazai_dot_error; }
+.fazai-hud.fazai-error .fazai-state-label { color: @fazai_text_error; }
+
+.fazai-hud .fazai-approval-title {
+  color: @fazai_text;
+  font-size: @fz_label_size;
+  font-weight: @fz_label_weight;
+}
+
+.fazai-hud .fazai-approval-risk {
+  color: @fazai_text_waiting;
+  font-size: @fz_meta_size;
+}
+
+/* The exact command or payload, on a raised fill. */
+.fazai-hud .fazai-approval-detail {
+  background-color: @fazai_entry_fill;
+  border-radius: @fz_radius_button;
+  padding: @fz_pad_y @fz_pad_x;
+  font-family: monospace;
+  font-size: @fz_mono_size;
+  color: @fazai_text;
+}
+
+/* Buttons. background-image and transition are reset so theme gradients and fades can't
+ * delay hover: the fill changes in the frame the pointer arrives. */
+.fazai-hud button {
+  min-height: @fz_button_h;
+  border-radius: @fz_radius_button;
+  padding: 0 @fz_pad_x;
+  background-image: none;
+  background-color: @fazai_button;
+  color: @fazai_text;
+  font-size: @fz_label_size;
+  font-weight: @fz_label_weight;
+  transition: none;
+}
+
+.fazai-hud button:hover {
+  background-color: @fazai_selected;
+}
+
+/* The one primary action per screen (e.g. Allow). Deny stays secondary. */
+.fazai-hud button.fazai-primary {
+  background-color: @fazai_primary_fill;
+  color: @fazai_primary_text;
+}
+
+.fazai-hud button.fazai-primary:hover {
+  background-color: @fazai_primary_hover;
+}
+
+/* Focus ring on interactive children only. */
+.fazai-hud button:focus,
+.fazai-hud entry:focus {
+  box-shadow: 0 0 0 2px @fazai_focus;
+}
+
+.fazai-hud entry.fazai-entry {
+  background-image: none;
+  background-color: @fazai_entry_fill;
+  border: 1px solid @fazai_hairline;
+  border-radius: @fz_radius_button;
+  min-height: @fz_entry_h;
+  color: @fazai_text;
+  caret-color: @fazai_focus;
+  padding: 0 @fz_pad_y;
+  transition: none;
+}
+
+.fazai-hud entry.fazai-entry:focus {
+  border-color: @fazai_focus;
+}
+
+.fazai-hud selection {
+  background-color: alpha(@fazai_focus, 0.35);
+  color: @fazai_text;
+}
