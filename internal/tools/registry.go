@@ -1,5 +1,6 @@
 // Package tools implements the MCP tools fazai exposes to Claude: screenshot, pointer and
-// keyboard input, and window listing/focus. A Registry validates and grounds each call into a
+// keyboard input, window listing/focus, app/URL/clipboard conveniences, overlay annotations,
+// wait and run_command. A Registry validates and grounds each call into a
 // Prepared step; the orchestrator decides admission, approval and takeover gating, then calls Run.
 //
 // Image coordinates: pointer tools take x,y as pixels in the last screenshot of an output; the
@@ -44,6 +45,10 @@ type Dependencies struct {
 	// ShowOverlay reports whether pulse markers should be drawn (Settings.ShowOverlay).
 	// Nil means always draw. The pre-input delay happens either way.
 	ShowOverlay func() bool
+
+	// Exec configures spawned processes (run_command, launch_app, open_url, clipboard tools).
+	// The zero value runs real processes; tests inject a Runner.
+	Exec Exec
 }
 
 // Prepared is a validated, grounded tool call. The orchestrator emits Step, gates on the flags,
@@ -168,7 +173,7 @@ func (r *Registry) Prepare(ctx context.Context, name string, raw json.RawMessage
 		return Prepared{}, err
 	}
 	p.Mutates = d.mutates
-	p.RequiresTakeover = d.mutates
+	p.RequiresTakeover = d.mutates || d.takeover
 	p.Consequential = argBool(args, "consequential")
 	return p, nil
 }

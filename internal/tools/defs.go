@@ -25,5 +25,13 @@ func toolDefs() []*toolDef {
 		elementsDef(),
 		clickElementDef(),
 		setTextDef(),
+		launchAppDef(),
+		openURLDef(),
+		clipboardGetDef(),
+		clipboardSetDef(),
+		annotateDef(),
+		clearAnnotationsDef(),
+		waitDef(),
+		runCommandDef(),
 	}
 }

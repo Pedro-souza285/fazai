@@ -24,6 +24,10 @@ type toolDef struct {
 	desc    string
 	args    []argSpec
 	mutates bool
+	// takeover makes the call refuse to run while the physical-input watcher is unhealthy even
+	// though it does not mutate the desktop (overlay drawing: it must not race the takeover
+	// pause that clears annotations).
+	takeover bool
 	// prepare validates semantics, grounds targets and returns the Prepared step and its Run.
 	prepare func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error)
 
