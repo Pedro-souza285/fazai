@@ -17,10 +17,45 @@ import (
 // tray runner forever.
 const busHandshakeTimeout = 5 * time.Second
 
+// busConn is a private session-bus connection plus its underlying socket. godbus writes
+// synchronously while holding its close RLock and cannot abort a stalled write with a context,
+// so keeping the socket lets cancellation and cleanup interrupt blocked writes directly.
+type busConn struct {
+	conn *dbus.Conn
+	raw  net.Conn
+}
+
+// abortOnCancel interrupts blocked writes when ctx ends; the returned stop ends the watch on
+// normal completion.
+func (b *busConn) abortOnCancel(ctx context.Context) func() bool {
+	return context.AfterFunc(ctx, b.interruptWrites)
+}
+
+// interruptWrites expires the socket write deadline so an in-flight or future godbus write fails
+// promptly instead of holding connections or cleanup hostage. It is safe to call repeatedly.
+func (b *busConn) interruptWrites() {
+	if b != nil && b.raw != nil {
+		_ = b.raw.SetWriteDeadline(time.Now())
+	}
+}
+
+// close interrupts a possibly blocked writer before asking godbus to tear the connection down,
+// because godbus's close waits for its output RLock. Closing the socket drops every bus name
+// owned by this connection; no bus round trip is needed for cleanup.
+func (b *busConn) close() {
+	if b == nil {
+		return
+	}
+	b.interruptWrites()
+	if b.conn != nil {
+		_ = b.conn.Close()
+	}
+}
+
 // busDialSession connects to the user's session bus without ever launching one. godbus's
 // ConnectSessionBus can fall back to dbus-launch, which spawns a process; the tray must not
 // spawn anything. Only unix sockets are supported, which is what a desktop session uses.
-func busDialSession(ctx context.Context) (*dbus.Conn, error) {
+func busDialSession(ctx context.Context) (*busConn, error) {
 	addrs := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
 	if addrs == "" || addrs == "autolaunch:" {
 		addrs = ""
@@ -81,7 +116,7 @@ func busUnixTarget(addr string) (string, error) {
 // busDialUnixAddress dials, authenticates and says Hello within busHandshakeTimeout and ctx.
 // When either ends first, closing the socket unblocks godbus's reader and writer, so the
 // handshake returns instead of hanging.
-func busDialUnixAddress(ctx context.Context, addr string) (*dbus.Conn, error) {
+func busDialUnixAddress(ctx context.Context, addr string) (*busConn, error) {
 	target, err := busUnixTarget(addr)
 	if err != nil {
 		return nil, err
@@ -139,5 +174,5 @@ func busDialUnixAddress(ctx context.Context, addr string) (*dbus.Conn, error) {
 		}
 		return nil, err
 	}
-	return conn, nil
+	return &busConn{conn: conn, raw: uc}, nil
 }

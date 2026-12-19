@@ -13,38 +13,31 @@ import (
 )
 
 const (
-	sniItemPath        dbus.ObjectPath = "/StatusNotifierItem"
-	sniItemInterface                   = "org.kde.StatusNotifierItem"
-	sniItemCategory                    = "ApplicationStatus"
-	sniItemID                          = "fazai"
-	sniItemDescription                 = "fazai"
+	sniItemPath      dbus.ObjectPath = "/StatusNotifierItem"
+	sniItemInterface                 = "org.kde.StatusNotifierItem"
+	sniItemCategory                  = "ApplicationStatus"
+	sniItemID                        = "fazai"
 
 	sniStatusActive         = "Active"
 	sniStatusNeedsAttention = "NeedsAttention"
 )
 
-// sniIconPixmap is one SNI pixmap entry, signature (iiay): width, height, and ARGB32 pixels in
-// network byte order. Data aliases the immutable icon cache.
-type sniIconPixmap struct {
-	Width  int32
-	Height int32
-	Data   []byte
-}
-
-// sniToolTip is the SNI ToolTip property, signature (sa(iiay)ss).
+// sniToolTip is the SNI ToolTip property, signature (sa(iiay)ss). Its Title is the copybook tray
+// title and Description stays empty so the tooltip does not repeat the same word.
 type sniToolTip struct {
 	IconName    string
-	IconPixmap  []sniIconPixmap
+	IconPixmap  []Pixmap
 	Title       string
 	Description string
 }
 
-// sniView is everything on the SNI item that can change with the snapshot.
+// sniView is everything on the SNI item that can change with the snapshot. Pixmarks alias the
+// immutable icon cache and are shared directly.
 type sniView struct {
 	title     string
 	status    string
-	icon      []sniIconPixmap
-	attention []sniIconPixmap
+	icon      []Pixmap
+	attention []Pixmap
 	toolTip   sniToolTip
 }
 
@@ -70,21 +63,13 @@ func sniStatusFor(state core.State) string {
 	return sniStatusActive
 }
 
-func sniIconPixmaps(pixmaps []Pixmap) []sniIconPixmap {
-	out := make([]sniIconPixmap, 0, len(pixmaps))
-	for _, p := range pixmaps {
-		out = append(out, sniIconPixmap{Width: p.Width, Height: p.Height, Data: p.Data})
-	}
-	return out
-}
-
 func sniViewOf(snap Snapshot) sniView {
 	title := snap.Title()
 	status := sniStatusFor(snap.State)
-	icon := sniIconPixmaps(snap.Pixmaps())
+	icon := snap.Pixmaps()
 	// Hosts read AttentionIconPixmap only while Status is NeedsAttention. Snapshot exposes the
 	// current state's icons, so the attention pixmaps are the attention state's icon set.
-	attention := []sniIconPixmap{}
+	attention := []Pixmap{}
 	if status == sniStatusNeedsAttention {
 		attention = icon
 	}
@@ -94,14 +79,13 @@ func sniViewOf(snap Snapshot) sniView {
 		icon:      icon,
 		attention: attention,
 		toolTip: sniToolTip{
-			IconPixmap:  []sniIconPixmap{},
-			Title:       title,
-			Description: sniItemDescription,
+			IconPixmap: []Pixmap{},
+			Title:      title,
 		},
 	}
 }
 
-func sniPixmapsEqual(a, b []sniIconPixmap) bool {
+func sniPixmapsEqual(a, b []Pixmap) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -146,25 +130,25 @@ func sniViewDiff(prev, next sniView) (map[string]dbus.Variant, []sniEmission) {
 	return changed, emissions
 }
 
-// sniItem implements org.kde.StatusNotifierItem at /StatusNotifierItem. Its snapshot is read by
-// D-Bus method handlers on godbus goroutines and written only by update on the Run goroutine.
+// sniItem implements org.kde.StatusNotifierItem at /StatusNotifierItem. Its cached view is read
+// by D-Bus method handlers on godbus goroutines and replaced only by update on the Run goroutine.
 type sniItem struct {
 	conn *dbus.Conn
 	act  func(Action)
 
 	mu   sync.RWMutex
-	snap Snapshot
+	view sniView
 }
 
 // newSNIItem exports the item, its properties and its introspection at sniItemPath.
 func newSNIItem(conn *dbus.Conn, initial Snapshot, act func(Action)) (*sniItem, error) {
+	if act == nil {
+		return nil, errors.New("nil action callback")
+	}
 	if conn == nil {
 		return nil, errors.New("nil bus connection")
 	}
-	if act == nil {
-		act = func(Action) {}
-	}
-	it := &sniItem{conn: conn, act: act, snap: initial}
+	it := &sniItem{conn: conn, act: act, view: sniViewOf(initial)}
 	if err := conn.Export(it, sniItemPath, sniItemInterface); err != nil {
 		return nil, fmt.Errorf("exporting %s: %w", sniItemInterface, err)
 	}
@@ -193,8 +177,16 @@ func (it *sniItem) ContextMenu(x, y int32) *dbus.Error { return nil }
 // Scroll is a wheel event over the icon; fazai has no scroll action.
 func (it *sniItem) Scroll(delta int32, orientation string) *dbus.Error { return nil }
 
-func (it *sniItem) propertiesLocked() map[string]dbus.Variant {
-	v := sniViewOf(it.snap)
+func (it *sniItem) currentView() sniView {
+	it.mu.RLock()
+	v := it.view
+	it.mu.RUnlock()
+	return v
+}
+
+// sniPropertiesMap builds the wire property set from an already cached view. Building it outside
+// the item lock keeps property queries from regenerating icons or blocking update.
+func sniPropertiesMap(v sniView) map[string]dbus.Variant {
 	return map[string]dbus.Variant{
 		"Category":            dbus.MakeVariant(sniItemCategory),
 		"Id":                  dbus.MakeVariant(sniItemID),
@@ -207,7 +199,7 @@ func (it *sniItem) propertiesLocked() map[string]dbus.Variant {
 		"IconName":            dbus.MakeVariant(""),
 		"IconPixmap":          dbus.MakeVariant(v.icon),
 		"OverlayIconName":     dbus.MakeVariant(""),
-		"OverlayIconPixmap":   dbus.MakeVariant([]sniIconPixmap{}),
+		"OverlayIconPixmap":   dbus.MakeVariant([]Pixmap{}),
 		"AttentionIconName":   dbus.MakeVariant(""),
 		"AttentionIconPixmap": dbus.MakeVariant(v.attention),
 		"AttentionMovieName":  dbus.MakeVariant(""),
@@ -215,15 +207,26 @@ func (it *sniItem) propertiesLocked() map[string]dbus.Variant {
 	}
 }
 
-// update installs next and emits only the change signals and PropertiesChanged entries for
-// values that actually changed. It runs on the Run goroutine.
+func sniKnownProperty(name string) bool {
+	switch name {
+	case "Category", "Id", "Title", "Status", "WindowId", "IconThemePath", "Menu",
+		"ItemIsMenu", "IconName", "IconPixmap", "OverlayIconName", "OverlayIconPixmap",
+		"AttentionIconName", "AttentionIconPixmap", "AttentionMovieName", "ToolTip":
+		return true
+	}
+	return false
+}
+
+// update installs next's cached view and emits only the change signals and PropertiesChanged
+// entries for values that actually changed. It runs on the Run goroutine.
 func (it *sniItem) update(next Snapshot) error {
+	nextView := sniViewOf(next)
 	it.mu.Lock()
-	prev := it.snap
-	it.snap = next
+	prevView := it.view
+	it.view = nextView
 	it.mu.Unlock()
 
-	changed, emissions := sniViewDiff(sniViewOf(prev), sniViewOf(next))
+	changed, emissions := sniViewDiff(prevView, nextView)
 	for _, em := range emissions {
 		var err error
 		if em.member == "NewStatus" {
@@ -254,9 +257,10 @@ func (p *sniProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) {
 	if iface != sniItemInterface {
 		return dbus.Variant{}, prop.ErrIfaceNotFound
 	}
-	p.item.mu.RLock()
-	v, ok := p.item.propertiesLocked()[name]
-	p.item.mu.RUnlock()
+	if !sniKnownProperty(name) {
+		return dbus.Variant{}, prop.ErrPropNotFound
+	}
+	v, ok := sniPropertiesMap(p.item.currentView())[name]
 	if !ok {
 		return dbus.Variant{}, prop.ErrPropNotFound
 	}
@@ -267,20 +271,14 @@ func (p *sniProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Err
 	if iface != sniItemInterface {
 		return nil, prop.ErrIfaceNotFound
 	}
-	p.item.mu.RLock()
-	all := p.item.propertiesLocked()
-	p.item.mu.RUnlock()
-	return all, nil
+	return sniPropertiesMap(p.item.currentView()), nil
 }
 
-func (p *sniProperties) Set(iface, name string, value dbus.Variant) *dbus.Error {
+func (p *sniProperties) Set(iface, name string, _ dbus.Variant) *dbus.Error {
 	if iface != sniItemInterface {
 		return prop.ErrIfaceNotFound
 	}
-	p.item.mu.RLock()
-	_, ok := p.item.propertiesLocked()[name]
-	p.item.mu.RUnlock()
-	if !ok {
+	if !sniKnownProperty(name) {
 		return prop.ErrPropNotFound
 	}
 	return prop.ErrReadOnly

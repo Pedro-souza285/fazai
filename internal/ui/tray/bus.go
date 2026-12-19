@@ -19,10 +19,9 @@ const (
 	busItemPrefix   = "org.kde.StatusNotifierItem"
 
 	// busCallTimeout bounds every outbound method call the tray makes (name request, watcher
-	// registration, name release) so a stalled peer cannot wedge the runner.
-	busCallTimeout    = 2 * time.Second
-	busReleaseTimeout = 500 * time.Millisecond
-	busSignalBuffer   = 32
+	// registration) so a stalled peer cannot wedge the runner.
+	busCallTimeout  = 2 * time.Second
+	busSignalBuffer = 32
 )
 
 // Run exports fazai's StatusNotifierItem and menu on a private session-bus connection and keeps
@@ -31,45 +30,63 @@ const (
 //
 // A missing session bus or watcher is silent: Run returns nil immediately when no bus can be
 // dialed, and with a bus but no watcher it keeps serving and registers as soon as a watcher
-// appears or replaces the previous owner. It returns nil on cancellation or a closed changes
-// channel after releasing its bus name and closing the connection.
+// appears or replaces the previous owner. It returns nil on cancellation, a closed changes
+// channel or a lost bus connection after closing the connection (which drops its bus name).
 func Run(ctx context.Context, initial Snapshot, changes <-chan Snapshot, act func(Action)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if act == nil {
-		act = func(Action) {}
+		return errors.New("tray: nil action callback")
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-
-	conn, err := busDialSession(ctx)
+	bc, err := busDialSession(ctx)
 	if err != nil {
 		// No usable session bus (headless session, no tray host): stay silent.
+		return nil
+	}
+	return run(ctx, bc, initial, changes, act)
+}
+
+// run serves an already dialed connection. Run owns dialing; tests call run directly so they
+// can drop the underlying bus socket while the runner is live.
+func run(ctx context.Context, bc *busConn, initial Snapshot, changes <-chan Snapshot, act func(Action)) error {
+	if act == nil {
+		bc.close()
+		return errors.New("tray: nil action callback")
+	}
+	conn := bc.conn
+	var (
+		sigs chan *dbus.Signal
+		wg   sync.WaitGroup
+	)
+	defer func() {
+		// Interrupt a blocked write before waiting for the watcher goroutine and before closing
+		// conn: godbus writes hold its close RLock, so cleanup must not wait behind a stalled
+		// write from this runner or godbus teardown.
+		bc.interruptWrites()
+		wg.Wait()
+		if sigs != nil {
+			conn.RemoveSignal(sigs)
+		}
+		bc.close()
+	}()
+	if ctx.Err() != nil {
 		return nil
 	}
 
 	itemName, err := busRequestItemName(ctx, conn)
 	if err != nil {
-		_ = conn.Close()
 		if ctx.Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("tray: requesting bus name: %w", err)
 	}
 
-	sigs := make(chan *dbus.Signal, busSignalBuffer)
+	sigs = make(chan *dbus.Signal, busSignalBuffer)
 	conn.Signal(sigs)
-	wctx, wcancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer func() {
-		wcancel()
-		wg.Wait()
-		conn.RemoveSignal(sigs)
-		busReleaseName(conn, itemName)
-		_ = conn.Close()
-	}()
 
 	it, err := newSNIItem(conn, initial, act)
 	if err != nil {
@@ -80,19 +97,17 @@ func Run(ctx context.Context, initial Snapshot, changes <-chan Snapshot, act fun
 		return fmt.Errorf("tray: exporting menu: %w", err)
 	}
 
-	watchErr := busWatchOwnerChanges(ctx, conn)
-	if watchErr != nil && ctx.Err() != nil {
-		return nil
+	if err := busWatchOwnerChanges(ctx, conn); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("tray: watching StatusNotifierWatcher: %w", err)
 	}
+	wctx, wcancel := context.WithCancel(ctx)
+	defer wcancel() // stops the watcher goroutine before the cleanup defer interrupts and waits
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if watchErr != nil {
-			// Without the match rule we can still register with a watcher that is already there,
-			// but we cannot hear about later ones.
-			busWatchWatcher(wctx, conn, itemName, nil)
-			return
-		}
 		busWatchWatcher(wctx, conn, itemName, sigs)
 	}()
 
@@ -152,17 +167,6 @@ func busRequestItemName(ctx context.Context, conn *dbus.Conn) (string, error) {
 	return "", errors.New("no unique StatusNotifierItem bus name available")
 }
 
-// busReleaseName best-effort releases the item name before the connection closes.
-func busReleaseName(conn *dbus.Conn, name string) {
-	if conn == nil || name == "" {
-		return
-	}
-	cctx, cancel := context.WithTimeout(context.Background(), busReleaseTimeout)
-	defer cancel()
-	_ = conn.BusObject().CallWithContext(cctx, "org.freedesktop.DBus.ReleaseName",
-		dbus.FlagNoAutoStart, name).Err
-}
-
 // busWatchOwnerChanges subscribes to watcher ownership changes before the first registration
 // attempt, so a watcher that appears or is replaced is never missed.
 func busWatchOwnerChanges(ctx context.Context, conn *dbus.Conn) error {
@@ -193,12 +197,13 @@ func busWatcherOwner(sig *dbus.Signal) (owner string, ok bool) {
 	if sig == nil || sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) != 3 {
 		return "", false
 	}
-	name, _ := sig.Body[0].(string)
-	if name != busWatcherName {
+	name, nameOK := sig.Body[0].(string)
+	_, oldOK := sig.Body[1].(string)
+	newOwner, newOK := sig.Body[2].(string)
+	if !nameOK || !oldOK || !newOK || name != busWatcherName {
 		return "", false
 	}
-	owner, _ = sig.Body[2].(string)
-	return owner, true
+	return newOwner, true
 }
 
 // busWatchWatcher registers with a watcher already on the bus and re-registers whenever a
