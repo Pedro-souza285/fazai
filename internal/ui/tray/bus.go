@@ -58,6 +58,8 @@ func run(ctx context.Context, bc *busConn, initial Snapshot, changes <-chan Snap
 		return errors.New("tray: nil action callback")
 	}
 	conn := bc.conn
+	stopCancel := bc.abortOnCancel(ctx)
+	defer stopCancel()
 	var (
 		sigs chan *dbus.Signal
 		wg   sync.WaitGroup
@@ -79,7 +81,7 @@ func run(ctx context.Context, bc *busConn, initial Snapshot, changes <-chan Snap
 
 	itemName, err := busRequestItemName(ctx, conn)
 	if err != nil {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || conn.Context().Err() != nil {
 			return nil
 		}
 		return fmt.Errorf("tray: requesting bus name: %w", err)
@@ -118,19 +120,21 @@ func run(ctx context.Context, bc *busConn, initial Snapshot, changes <-chan Snap
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-conn.Context().Done():
+			return nil
 		case next, ok := <-changes:
 			if !ok {
 				return nil
 			}
 			if err := it.update(next); err != nil {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || conn.Context().Err() != nil {
 					return nil
 				}
 				return fmt.Errorf("tray: updating status notifier item: %w", err)
 			}
 			if m != nil {
 				if err := m.update(next); err != nil {
-					if ctx.Err() != nil {
+					if ctx.Err() != nil || conn.Context().Err() != nil {
 						return nil
 					}
 					return fmt.Errorf("tray: updating tray menu: %w", err)
