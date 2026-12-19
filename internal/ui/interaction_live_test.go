@@ -260,6 +260,7 @@ func TestLiveInteraction(t *testing.T) {
 	x.run("conversations-select-on-press", x.rowPress)
 	x.run("settings-discard-keeps-focus", func() { x.settingsHeaderFocus(copybook.SettingsDiscard) })
 	x.run("settings-save-keeps-focus", func() { x.settingsHeaderFocus(copybook.SettingsSave) })
+	x.run("settings-model-search-keyboard", x.settingsModelSearchKeyboard)
 	x.run("settings-notice-dismiss-keeps-focus", x.settingsNoticeFocus)
 	x.run("conversations-dismiss-keeps-focus", x.dismissFocus)
 	x.run("conversations-dismiss-space-keeps-focus", x.dismissSpace)
@@ -469,6 +470,60 @@ func (x *ix) settingsHeaderFocus(which copybook.Key) {
 	x.requireStaysIn(root, "after "+copybook.Text(which)+" turned itself off")
 }
 
+// settingsModelSearchKeyboard: the fake Claude catalog answers through the ordinary event
+// route with sonnet as a returned non-default model. Typing the search filters it without
+// dirtying the draft and keeps focus in the search; Tab and Space select the row by keyboard,
+// which turns Save and Discard on without moving focus. Discard is then reached and used from
+// the keyboard, and the G1 focus proof still holds after it turns itself off.
+func (x *ix) settingsModelSearchKeyboard() {
+	nav := x.openPage(window.PageSettings)
+	root := x.set.Root()
+	discard := x.button(root, copybook.SettingsDiscard, true)
+	save := x.button(root, copybook.SettingsSave, true)
+	if save.Sensitive() { // a draft left by an earlier step; not under test
+		if !discard.Activate() {
+			x.fail("reset: Discard did not activate")
+		}
+		x.waitState("reset: a clean form", func() bool { return !save.Sensitive() })
+	}
+	x.waitState("the form hydrated", func() bool {
+		e := x.entryByPlaceholder(root, copybook.SettingsModelSearch)
+		return e != nil && e.IsSensitive()
+	})
+	search := x.entryByPlaceholder(root, copybook.SettingsModelSearch)
+	x.waitState("sonnet returned through the model event route", func() bool {
+		return x.modelRow(root, "sonnet") != nil
+	})
+	x.grab(nav[1])
+	x.tabTo("the model search field", x.is(search), search)
+	x.typeKeys("sonnet")
+	x.waitState("the model search filtered", func() bool { return search.Text() == "sonnet" })
+	x.quiet()
+	x.requireFocus("the search field after filtering", search)
+	if save.Sensitive() || discard.Sensitive() {
+		x.fail("searching dirtied the draft: Save sensitive %v, Discard sensitive %v", save.Sensitive(), discard.Sensitive())
+	}
+	row := x.modelRow(root, "sonnet")
+	if row == nil || !row.Mapped() {
+		x.fail("the filtered sonnet row is not shown")
+	}
+	x.tabTo("the sonnet model row", x.is(row), row)
+	x.key("space")
+	x.waitState("sonnet selected from the keyboard", func() bool {
+		return row.Active() && row.HasCSSClass(style.ClassSelected) && save.Sensitive() && discard.Sensitive()
+	})
+	x.quiet()
+	x.requireFocus("the sonnet row after selecting it", row)
+	x.grab(nav[1])
+	x.tabTo(copybook.Text(copybook.SettingsDiscard), x.is(discard), discard)
+	x.key("space")
+	x.waitState("the model draft discarded", func() bool {
+		return !save.Sensitive() && !discard.Sensitive() && !row.Active() && !row.HasCSSClass(style.ClassSelected)
+	})
+	x.quiet()
+	x.requireStaysIn(root, "after Discard reverted the model choice")
+}
+
 // dismissFocus (finding G3): a refused delete raises the inline notice; Space on Dismiss
 // hides it. Focus must stay in the page, and the next Tab must stay in it.
 func (x *ix) dismissFocus() {
@@ -627,6 +682,11 @@ func (x *ix) resetAll() {
 			if !d.Activate() || !x.until(ixKeyWait, func() bool { return !d.IsVisible() }) {
 				bad("dismissing the settings notice")
 			}
+		}
+		// The model search is filter state, not a draft. Clear it directly after a step so
+		// one failure cannot narrow the rows another step sees.
+		if search := x.entryByPlaceholder(root, copybook.SettingsModelSearch); search != nil && search.Text() != "" {
+			search.SetText("")
 		}
 	}
 	if x.conv != nil {
@@ -837,6 +897,18 @@ func (x *ix) key(keys ...string) {
 	x.offFatal(what, func(ctx context.Context) error { return x.in.Keys(ctx, keys) })
 	if slices.Contains(keys, "tab") {
 		x.tabDelivered(what, p0, r0)
+	}
+}
+
+// typeKeys types one lowercase ASCII word as individual real key chords. Input.Type is not
+// used here: it may commit through the input method, while these steps prove key delivery.
+func (x *ix) typeKeys(text string) {
+	x.t.Helper()
+	for _, r := range text {
+		if r < 'a' || r > 'z' {
+			x.fail("typeKeys types lowercase ASCII letters only, got %q", text)
+		}
+		x.key(string(r))
 	}
 }
 
@@ -1167,6 +1239,38 @@ func (x *ix) firstEntry(root gtk.Widgetter) *gtk.Entry {
 	for _, w := range ixWidgets(root) {
 		if e, ok := w.(*gtk.Entry); ok && e.Mapped() {
 			return e
+		}
+	}
+	return nil
+}
+
+// entryByPlaceholder is the shown entry whose placeholder is k's text, or nil. The
+// placeholder property remains set while the entry holds text, so it identifies the field
+// before and after the edit.
+func (x *ix) entryByPlaceholder(root gtk.Widgetter, k copybook.Key) *gtk.Entry {
+	text := copybook.Text(k)
+	for _, w := range ixWidgets(root) {
+		if e, ok := w.(*gtk.Entry); ok && e.Mapped() && e.PlaceholderText() == text {
+			return e
+		}
+	}
+	return nil
+}
+
+// modelRow is the shown picker row whose exact-ID meta label is id, or nil. The exact ID
+// is matched because display names need not be unique; a model the agent itself marks as
+// default carries a decorated meta instead, which is why this test selects non-default
+// sonnet.
+func (x *ix) modelRow(root gtk.Widgetter, id string) *gtk.ToggleButton {
+	for _, w := range ixWidgets(root) {
+		b, ok := w.(*gtk.ToggleButton)
+		if !ok || !b.Mapped() || !b.HasCSSClass(style.ClassRow) {
+			continue
+		}
+		for _, d := range ixWidgets(b) {
+			if l, ok := d.(*gtk.Label); ok && l.HasCSSClass(style.ClassMono) && l.Text() == id {
+				return b
+			}
 		}
 	}
 	return nil
