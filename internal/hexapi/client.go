@@ -255,39 +255,49 @@ func (c *Client) createDictationWithLifetime(reqParentCtx, lifeCtx context.Conte
 		return nil, fmt.Errorf("encode start dictation request: %w", err)
 	}
 
-	var resp struct {
-		ID         string          `json:"id"`
-		OwnerToken string          `json:"ownerToken"`
-		SampleRate json.RawMessage `json:"sampleRate"`
-	}
-	if err := c.doJSON(reqParentCtx, "start dictation", http.MethodPost, ep.baseURL()+"/dictations", ep.token, "", reqPayload, &resp); err != nil {
-		// If decoding a 2xx response failed partway after extracting a usable lease id and
-		// ownerToken, release the acquired lease instead of leaving Hex busy.
-		if isValidLeaseIdentity(resp.ID, resp.OwnerToken) {
-			_ = c.sendBestEffortCancel(ep, resp.ID, resp.OwnerToken)
+	respBody, err := c.doRequest(reqParentCtx, "start dictation", http.MethodPost, ep.baseURL()+"/dictations", ep.token, "", reqPayload)
+	if err != nil {
+		// doRequest hands back a bounded body prefix with its error only when Hex answered 2xx
+		// but the body could not be read in full (connection cut, oversized). Hex may already
+		// have created the lease, so release it when the prefix still identifies it.
+		if len(respBody) > 0 {
+			if lease, _ := decodeStartResponse(respBody); isValidLeaseIdentity(lease.id, lease.ownerToken) {
+				_ = c.sendBestEffortCancel(ep, lease.id, lease.ownerToken)
+			}
 		}
 		return nil, err
 	}
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return nil, errors.New("start dictation: Hex returned an empty response body")
+	}
 
-	sampleRate, srOK := parseSampleRate(resp.SampleRate)
-	if !isValidLeaseIdentity(resp.ID, resp.OwnerToken) || !srOK {
-		// If Hex allocated a lease with a usable id and ownerToken but returned invalid
-		// metadata (missing, non-positive, or wrong-type sampleRate), release the lease now.
-		if isValidLeaseIdentity(resp.ID, resp.OwnerToken) {
-			_ = c.sendBestEffortCancel(ep, resp.ID, resp.OwnerToken)
-			return nil, errors.New("start dictation: Hex returned missing or invalid sampleRate")
+	lease, decodeErr := decodeStartResponse(respBody)
+	hasLease := isValidLeaseIdentity(lease.id, lease.ownerToken)
+	if decodeErr != nil || lease.sampleRate <= 0 || !hasLease {
+		// Hex answered 2xx, so it may have allocated a lease even though the body is not what
+		// we expected. Release whatever lease we could still identify instead of leaving Hex
+		// recording until the 10s heartbeat expiry. Errors never echo the body or the token.
+		if hasLease {
+			_ = c.sendBestEffortCancel(ep, lease.id, lease.ownerToken)
 		}
-		return nil, errors.New("start dictation: Hex returned incomplete dictation metadata")
+		switch {
+		case decodeErr != nil:
+			return nil, fmt.Errorf("start dictation: %w", decodeErr)
+		case hasLease:
+			return nil, errors.New("start dictation: Hex returned missing or invalid sampleRate")
+		default:
+			return nil, errors.New("start dictation: Hex returned incomplete dictation metadata")
+		}
 	}
 
 	// If the caller cancelled right as POST /dictations succeeded, release the lease
 	// immediately with a bounded cleanup request instead of stranding Hex busy for 10s.
 	if lifeCtx.Err() != nil {
-		_ = c.sendBestEffortCancel(ep, resp.ID, resp.OwnerToken)
+		_ = c.sendBestEffortCancel(ep, lease.id, lease.ownerToken)
 		return nil, lifeCtx.Err()
 	}
 
-	return newDictation(c, ep, resp.ID, resp.OwnerToken, sampleRate, lifeCtx), nil
+	return newDictation(c, ep, lease.id, lease.ownerToken, lease.sampleRate, lifeCtx), nil
 }
 
 func isValidLeaseIdentity(id, ownerToken string) bool {
@@ -318,6 +328,27 @@ func (c *Client) sendBestEffortCancel(ep endpoint, id, ownerToken string) error 
 }
 
 func (c *Client) doJSON(ctx context.Context, op, method, rawURL, apiToken, ownerToken string, reqBody []byte, dst any) error {
+	respBody, err := c.doRequest(ctx, op, method, rawURL, apiToken, ownerToken, reqBody)
+	if err != nil {
+		return err
+	}
+	if dst != nil {
+		if len(bytes.TrimSpace(respBody)) == 0 {
+			return fmt.Errorf("%s: Hex returned an empty response body", op)
+		}
+		if err := json.Unmarshal(respBody, dst); err != nil {
+			return fmt.Errorf("%s: decode response JSON: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
+		}
+	}
+	return nil
+}
+
+// doRequest performs one bounded request and returns the body of a 2xx response; any other
+// status is classified into an APIError. When a 2xx body cannot be read in full (read error or
+// over maxResponseBytes) the error is returned together with the bounded prefix that was
+// read, so start can still release a lease named in it. A non-2xx response never returns a
+// body.
+func (c *Client) doRequest(ctx context.Context, op, method, rawURL, apiToken, ownerToken string, reqBody []byte) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 
@@ -328,7 +359,7 @@ func (c *Client) doJSON(ctx context.Context, op, method, rawURL, apiToken, owner
 
 	req, err := http.NewRequestWithContext(reqCtx, method, rawURL, body)
 	if err != nil {
-		return fmt.Errorf("%s: build request: %w", op, errors.New(redactTokens(err.Error(), apiToken, ownerToken)))
+		return nil, fmt.Errorf("%s: build request: %w", op, errors.New(redactTokens(err.Error(), apiToken, ownerToken)))
 	}
 	req.ContentLength = int64(len(reqBody))
 	req.Header.Set("Authorization", "Bearer "+apiToken)
@@ -343,45 +374,45 @@ func (c *Client) doJSON(ctx context.Context, op, method, rawURL, apiToken, owner
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		if reqCtx.Err() != nil {
-			return fmt.Errorf("%s: %w", op, reqCtx.Err())
+			return nil, fmt.Errorf("%s: %w", op, reqCtx.Err())
 		}
 		if isDialError(err) {
-			return fmt.Errorf("%s: %w", op, ErrNotRunning)
+			return nil, fmt.Errorf("%s: %w", op, ErrNotRunning)
 		}
-		return fmt.Errorf("%s: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
+		return nil, fmt.Errorf("%s: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	var prefix []byte
+	if success {
+		prefix = respBody
+		if len(prefix) > maxResponseBytes {
+			prefix = prefix[:maxResponseBytes]
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return prefix, ctx.Err()
 		}
 		if reqCtx.Err() != nil {
-			return fmt.Errorf("%s: %w", op, reqCtx.Err())
+			return prefix, fmt.Errorf("%s: %w", op, reqCtx.Err())
 		}
-		return fmt.Errorf("%s: read response: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
+		return prefix, fmt.Errorf("%s: read response: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
 	}
 	if len(respBody) > maxResponseBytes {
-		return fmt.Errorf("%s: response exceeded %d byte limit", op, maxResponseBytes)
+		return prefix, fmt.Errorf("%s: response exceeded %d byte limit", op, maxResponseBytes)
 	}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return classifyHTTPError(op, resp.StatusCode, respBody, apiToken, ownerToken)
+	if !success {
+		return nil, classifyHTTPError(op, resp.StatusCode, respBody, apiToken, ownerToken)
 	}
 
-	if dst != nil {
-		if len(bytes.TrimSpace(respBody)) == 0 {
-			return fmt.Errorf("%s: Hex returned an empty response body", op)
-		}
-		if err := json.Unmarshal(respBody, dst); err != nil {
-			return fmt.Errorf("%s: decode response JSON: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
-		}
-	}
-	return nil
+	return respBody, nil
 }
 
 func dictationURL(ep endpoint, id, suffix string) string {
