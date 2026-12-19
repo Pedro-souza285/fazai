@@ -22,5 +22,8 @@ func toolDefs() []*toolDef {
 		pressKeysDef(),
 		windowsDef(),
 		focusWindowDef(),
+		elementsDef(),
+		clickElementDef(),
+		setTextDef(),
 	}
 }

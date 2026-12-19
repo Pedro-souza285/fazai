@@ -32,11 +32,13 @@ const (
 )
 
 // Dependencies are the desktop services tools act through. Overlay may be nil (no drawing);
-// Screen, Input and Windows are required by their tools and fail clearly when absent.
+// Screen, Input, Windows and A11y are required by their respective tools and fail clearly when
+// absent.
 type Dependencies struct {
 	Screen  desktop.Screen
 	Input   desktop.Input
 	Windows desktop.Windows
+	A11y    desktop.A11y
 	Overlay core.Overlay
 
 	// ShowOverlay reports whether pulse markers should be drawn (Settings.ShowOverlay).
@@ -87,11 +89,15 @@ type Registry struct {
 
 	delay time.Duration // pulse → input pause; tests shorten it
 
-	mu    sync.Mutex
-	shots map[string]shot
-	last  string // most recently captured output name
-	gen   uint64 // bumps on Reset
-	rev   uint64 // bumps on every recorded shot
+	mu      sync.Mutex
+	shots   map[string]shot
+	last    string    // most recently captured output name
+	snap    *a11ySnap // latest accessibility snapshot in this generation
+	snapRev uint64    // bumps on every recorded accessibility snapshot
+	snapSeq uint64    // monotonic sequence assigned when an elements capture starts
+	snapRec uint64    // highest snapSeq recorded in this generation
+	gen     uint64    // bumps on Reset
+	rev     uint64    // bumps on every recorded shot
 }
 
 // New builds the registry. The screenshot map starts empty: input tools require a screenshot of
@@ -119,12 +125,15 @@ func New(deps Dependencies) (*Registry, error) {
 	return r, nil
 }
 
-// Reset drops the screenshot map and bumps the generation, so calls prepared before a
-// conversation reset can never inject input afterwards.
+// Reset drops the screenshot and accessibility snapshot maps and bumps the generation, so calls
+// prepared before a conversation reset can never inject input or perform accessibility actions
+// afterwards.
 func (r *Registry) Reset() {
 	r.mu.Lock()
 	r.shots = map[string]shot{}
 	r.last = ""
+	r.snap = nil
+	r.snapRec = 0
 	r.gen++
 	r.mu.Unlock()
 }

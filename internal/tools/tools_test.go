@@ -222,7 +222,8 @@ func TestListTools(t *testing.T) {
 	d := newDeps(t)
 	list := d.reg.List()
 	want := []string{"screenshot", "click", "double_click", "right_click", "move", "drag",
-		"scroll", "type_text", "press_keys", "windows", "focus_window"}
+		"scroll", "type_text", "press_keys", "windows", "focus_window",
+		"elements", "click_element", "set_text"}
 	if len(list) != len(want) {
 		t.Fatalf("got %d tools, want %d", len(list), len(want))
 	}
