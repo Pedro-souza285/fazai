@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
-	"image/jpeg"
+	"image/png"
 	"math"
 	"strings"
 	"sync"
@@ -194,18 +194,28 @@ func decodeImage(t *testing.T, res mcp.CallResult) (int, int) {
 		t.Fatalf("want text+image content, got %d blocks", len(res.Content))
 	}
 	img := res.Content[1]
-	if img.Type != "image" || img.MimeType != "image/jpeg" {
-		t.Fatalf("bad image block: %+v", img)
+	if img.Type != "image" || img.MimeType != "image/png" {
+		t.Fatalf("bad image block: type %q, mime %q", img.Type, img.MimeType)
 	}
 	raw, err := base64.StdEncoding.DecodeString(img.Data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := jpeg.Decode(strings.NewReader(string(raw)))
+	m, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m.Bounds().Dx(), m.Bounds().Dy()
+	w, h := m.Bounds().Dx(), m.Bounds().Dy()
+	// The inventory line reports the image's size; it must match the decoded pixels exactly.
+	var hw, hh int
+	i := strings.Index(res.Content[0].Text, "The image is ")
+	if i < 0 {
+		t.Fatalf("inventory lacks the image-size line:\n%s", res.Content[0].Text)
+	}
+	if _, err := fmt.Sscanf(res.Content[0].Text[i:], "The image is %dx%d", &hw, &hh); err != nil || hw != w || hh != h {
+		t.Fatalf("inventory reports %dx%d but decoded image is %dx%d (err %v):\n%s", hw, hh, w, h, err, res.Content[0].Text)
+	}
+	return w, h
 }
 
 func TestListTools(t *testing.T) {
@@ -960,7 +970,7 @@ func TestOddSizeScalingEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := base64.StdEncoding.DecodeString(res.Content[1].Data)
-	img, err := jpeg.Decode(bytes.NewReader(raw))
+	img, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		t.Fatal(err)
 	}

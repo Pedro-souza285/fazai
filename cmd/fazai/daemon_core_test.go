@@ -11,7 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"image"
-	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -475,14 +475,14 @@ func decodeShot(res mcp.CallResult) (shotInfo, error) {
 			if err != nil {
 				return si, err
 			}
-			cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+			m, format, err := image.Decode(bytes.NewReader(raw))
 			if err != nil {
 				return si, err
 			}
-			if format != "jpeg" {
-				return si, errors.New("image data is " + format + ", not jpeg")
+			if format != "png" {
+				return si, errors.New("image data is " + format + ", not png")
 			}
-			si.mime, si.width, si.height = c.MimeType, cfg.Width, cfg.Height
+			si.mime, si.width, si.height = c.MimeType, m.Bounds().Dx(), m.Bounds().Dy()
 		}
 	}
 	return si, nil

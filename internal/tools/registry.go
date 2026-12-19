@@ -26,7 +26,6 @@ import (
 const (
 	// maxImageEdge caps a screenshot's long edge, per the model's vision budget.
 	maxImageEdge = 1280
-	jpegQuality  = 80
 	// pulseDelay is the pause between the overlay pulse and the injected input: the user's last
 	// chance to grab the mouse or press Esc before fazai acts.
 	pulseDelay = 300 * time.Millisecond

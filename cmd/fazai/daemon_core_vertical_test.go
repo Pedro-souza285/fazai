@@ -17,7 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"os"
 	"os/exec"
@@ -330,11 +330,11 @@ func decodeCall(r rpcReply) toolOutcome {
 			if err != nil {
 				return toolOutcome{isError: true, text: "image is not base64"}
 			}
-			cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-			if err != nil || format != "jpeg" {
-				return toolOutcome{isError: true, text: "image is not a decodable jpeg"}
+			m, format, err := image.Decode(bytes.NewReader(raw))
+			if err != nil || format != "png" {
+				return toolOutcome{isError: true, text: "image is not a decodable png"}
 			}
-			o.mime, o.width, o.height = c.MimeType, cfg.Width, cfg.Height
+			o.mime, o.width, o.height = c.MimeType, m.Bounds().Dx(), m.Bounds().Dy()
 		}
 	}
 	return o
@@ -650,7 +650,7 @@ func TestVerticalTypedAskWithFakeClaude(t *testing.T) {
 
 	h.ask("take a screenshot")
 	c.untilState(core.StateDone)
-	if got := c.reply(); got != "saw image/jpeg 1280x800" {
+	if got := c.reply(); got != "saw image/png 1280x800" {
 		t.Errorf("reply = %q, want the decoded image the fake saw", got)
 	}
 	// Streamed deltas must add up to the final message exactly once.
@@ -675,7 +675,7 @@ func TestVerticalTypedAskWithFakeClaude(t *testing.T) {
 	c2 := h.subscribe()
 	h.ask("take another screenshot")
 	c2.untilState(core.StateDone)
-	if got := c2.reply(); got != "saw image/jpeg 1280x800" {
+	if got := c2.reply(); got != "saw image/png 1280x800" {
 		t.Errorf("second reply = %q", got)
 	}
 	if streamed := c2.streamed(); streamed == "" || streamed != c2.reply() {
@@ -712,7 +712,7 @@ func TestVerticalVoiceWithFakeClaude(t *testing.T) {
 	if um := userMessage(c); um != "take a screenshot please" {
 		t.Errorf("user message = %q", um)
 	}
-	if got := c.reply(); got != "saw image/jpeg 1280x800" {
+	if got := c.reply(); got != "saw image/png 1280x800" {
 		t.Errorf("reply = %q", got)
 	}
 	h.closeNow()

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/jpeg"
+	"image/png"
 	"math"
 	"strings"
 
@@ -78,7 +78,8 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
 			var buf bytes.Buffer
-			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
+			enc := png.Encoder{CompressionLevel: png.BestSpeed}
+			if err := enc.Encode(&buf, img); err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: encode screenshot: %w", err)
 			}
 			ib := img.Bounds()
@@ -89,7 +90,7 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 			}
 			return mcp.CallResult{Content: []mcp.Content{
 				{Type: "text", Text: inventory(outs, cap.Output, ib)},
-				{Type: "image", Data: base64.StdEncoding.EncodeToString(buf.Bytes()), MimeType: "image/jpeg"},
+				{Type: "image", Data: base64.StdEncoding.EncodeToString(buf.Bytes()), MimeType: "image/png"},
 			}}, nil
 		},
 	}, nil

@@ -256,8 +256,8 @@ func TestTypedAskStreamsAndReturnsAnImage(t *testing.T) {
 		t.Fatalf("screenshot call: %v", callErr)
 	}
 	// The laptop panel is 1536x960 logical at scale 1.25: 1920x1200 pixels, scaled to 1280 wide.
-	if got.mime != "image/jpeg" || got.width != 1280 || got.height != 800 {
-		t.Errorf("image = %s %dx%d, want image/jpeg 1280x800", got.mime, got.width, got.height)
+	if got.mime != "image/png" || got.width != 1280 || got.height != 800 {
+		t.Errorf("image = %s %dx%d, want image/png 1280x800", got.mime, got.width, got.height)
 	}
 	if !strings.Contains(got.text, "1280x800") || !strings.Contains(got.text, "eDP-1") || !strings.Contains(got.text, "DP-7") {
 		t.Errorf("screenshot text lacks the output inventory: %q", got.text)
