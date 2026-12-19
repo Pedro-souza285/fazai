@@ -53,13 +53,19 @@ func claudeModels() []core.ModelInfo {
 }
 
 // TestLiveSettings drives the real page through its widgets in the private sway of
-// live-outputs.sh settings: hydration without a write, select on press (gesture signal) and
+// live-outputs.sh settings: two same-thread chapters, the page itself and the picker.
+func TestLiveSettings(t *testing.T) {
+	t.Run("page", testLiveSettings)
+	t.Run("picker", testLiveSettingsPicker)
+}
+
+// testLiveSettings: hydration without a write, select on press (gesture signal) and
 // by keyboard with exactly one segment pressed, a refused draft kept across a
 // reopen, a refused controller write, the retry applying once, overlay and HUD edge saved
 // with Enter, the Setup link, notices, a 540 wide page under a very long notice and the
 // close. Five frames are captured across both appearances, each with positive pixel
 // checks; every other state is asserted on widgets.
-func TestLiveSettings(t *testing.T) {
+func testLiveSettings(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 
 	base := core.DefaultSettings()
@@ -342,11 +348,12 @@ func TestLiveSettings(t *testing.T) {
 	}
 }
 
-// TestLiveSettingsPicker drives the agent picker itself: a held loading answer, a huge
-// catalog in bounded pages, search, cross-page keyboard movement, retry, per-agent status,
-// effort hiding, a clean reopen and a narrow frame. Key chords are passed to the same key
-// handler GTK uses; picker_test.go pins their keyval mapping, and no input is injected.
-func TestLiveSettingsPicker(t *testing.T) {
+// testLiveSettingsPicker drives the agent picker itself: a held loading answer, a pure
+// repaint, a huge catalog in bounded pages, uninterrupted focus, search, cross-page keyboard
+// movement through the list's own key controller, retry, per-agent status, effort hiding,
+// discard and clean reopen, a provider/model ID save with health updates, a light 2x frame
+// and a narrow frame. No desktop input is injected.
+func testLiveSettingsPicker(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 
 	base := core.DefaultSettings()
@@ -358,25 +365,33 @@ func TestLiveSettingsPicker(t *testing.T) {
 	t.Cleanup(p.Close)
 	p.Open()
 
-	if len(ctl.requests) != 1 || ctl.requests[0] != core.AgentClaude {
-		t.Fatalf("opening requested models %v, want once for Claude", ctl.requests)
-	}
+	requireRequests(t, ctl, core.AgentClaude)
 	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsLoading) {
 		t.Errorf("while loading, catalog status %q", got)
 	}
-	if got, want := p.picker.setupStatus.Text(), copybook.SettingsSetupFailed("Claude Code isn't logged in"); got != want {
-		t.Errorf("setup status %q, want %q", got, want)
+	if got, want := p.picker.setupStatus.Text(), "Claude Code isn't logged in"; got != want {
+		t.Errorf("setup status %q, want the literal health reason %q", got, want)
+	}
+
+	// A repaint is pure: even with an uncached agent and no request in flight, render
+	// never asks the controller for models.
+	delete(p.st.cat.pending, core.AgentClaude)
+	p.render()
+	requireRequests(t, ctl, core.AgentClaude)
+	p.st.cat.pending[core.AgentClaude] = true
+	p.render()
+	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsLoading) {
+		t.Errorf("restored loading status %q", got)
 	}
 	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
 
 	huge := pickerModels(23)
 	applyModels(p, core.AgentClaude, "", huge...)
 	w.Settle()
-	if len(ctl.requests) != 1 {
-		t.Errorf("a rendered catalog requested again: %v", ctl.requests)
-	}
-	if len(p.picker.rows) != pickerPageSize {
-		t.Fatalf("first page has %d model rows, want the bounded %d", len(p.picker.rows), pickerPageSize)
+	requireRequests(t, ctl, core.AgentClaude)
+	requireRowCount(t, p, pickerPageSize)
+	if p.picker.rows[0].id != "vision-00" {
+		t.Fatalf("first page starts at %q, want vision-00", p.picker.rows[0].id)
 	}
 	if got, want := p.picker.pageLabel.Text(), copybook.SettingsModelsPage(1, 3); got != want {
 		t.Errorf("page label %q, want %q", got, want)
@@ -384,17 +399,18 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if got, want := p.picker.catalogStatus.Text(), copybook.SettingsModelsCount(len(huge)); got != want {
 		t.Errorf("catalog status %q, want %q", got, want)
 	}
-	if got, want := p.picker.setupStatus.Text(), copybook.SettingsSetupFailed("Claude Code isn't logged in"); got != want {
+	if got, want := p.picker.setupStatus.Text(), "Claude Code isn't logged in"; got != want {
 		t.Errorf("catalog availability changed the setup status: %q, want %q", got, want)
 	}
 	if got, want := p.picker.selectionNote.Text(), copybook.SettingsModelUnavailable("missing-model"); !p.picker.selectionNote.Visible() || got != want {
 		t.Errorf("unavailable note %q visible %v, want %q", got, p.picker.selectionNote.Visible(), want)
 	}
+	first := p.picker.rows[0]
 	if !gtk.TestAccessibleHasProperty(p.picker.search, gtk.AccessiblePropertyLabel) ||
 		!gtk.TestAccessibleHasProperty(p.picker.prev, gtk.AccessiblePropertyLabel) ||
 		!gtk.TestAccessibleHasProperty(p.picker.next, gtk.AccessiblePropertyLabel) ||
 		!gtk.TestAccessibleHasProperty(p.picker.defaultRow.btn, gtk.AccessiblePropertyLabel) ||
-		!gtk.TestAccessibleHasProperty(p.picker.rows[0].btn, gtk.AccessiblePropertyLabel) {
+		!gtk.TestAccessibleHasProperty(first.btn, gtk.AccessiblePropertyLabel) {
 		t.Error("picker controls are missing accessible names")
 	}
 	if h := p.picker.scroll.Height(); h > pickerListMaxH {
@@ -405,14 +421,42 @@ func TestLiveSettingsPicker(t *testing.T) {
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
 
 	// A saved model absent from the returned vision list stays until another choice; picking
-	// a listed row replaces it by ID and enables Save.
-	selectModel(t, w, p, "vision-02")
+	// a listed row replaces it by ID, enables Save, reuses the row widget and keeps focus.
+	row := modelRow(t, p, "vision-02")
+	if !row.btn.GrabFocus() {
+		t.Fatal("the vision-02 row did not take focus")
+	}
+	activate(t, w, "select the focused vision-02 row", &row.btn.Button)
 	if p.st.form.Model != "vision-02" || !p.save.Sensitive() {
 		t.Fatalf("selected model %q, Save on %v", p.st.form.Model, p.save.Sensitive())
+	}
+	if got := modelRow(t, p, "vision-02"); got != row {
+		t.Error("selecting recreated the row widget")
+	}
+	if !row.btn.IsFocus() {
+		t.Error("selecting the row moved focus off it")
 	}
 	if p.picker.selectionNote.Visible() {
 		t.Error("a listed selection kept the unavailable note")
 	}
+
+	// A repaint and an unrelated health update leave the rows and focus alone.
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Hex: "Hex isn't running", Claude: "Claude Code isn't logged in"}})
+	if got := p.setupHint.Text(); got != "Hex isn't running" {
+		t.Errorf("setup hint %q, want the Hex status", got)
+	}
+	if got := modelRow(t, p, "vision-02"); got != row {
+		t.Error("an unrelated health update recreated the selected row")
+	}
+	if !row.btn.IsFocus() {
+		t.Error("an unrelated health update moved focus off the row")
+	}
+	p.render()
+	if got := modelRow(t, p, "vision-02"); got != row || !row.btn.IsFocus() {
+		t.Error("a repaint replaced the selected row or moved focus")
+	}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "Claude Code isn't logged in"}})
+	requireRequests(t, ctl, core.AgentClaude)
 
 	// Search narrows the cached catalog, resets to page one and never creates extra rows.
 	p.picker.search.SetText("vision-1")
@@ -420,8 +464,9 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if got := p.st.catalogView(p.st.agent()).Query; got != "vision-1" {
 		t.Fatalf("model query %q, want vision-1", got)
 	}
-	if len(p.picker.rows) != pickerPageSize || p.picker.rows[0].id != "vision-10" {
-		t.Errorf("search page rows %+v, want %d starting at vision-10", pickerRowIDs(p), pickerPageSize)
+	requireRowCount(t, p, pickerPageSize)
+	if p.picker.rows[0].id != "vision-10" {
+		t.Errorf("search page rows %v, want first vision-10", pickerRowIDs(p))
 	}
 	if got, want := p.picker.pageLabel.Text(), copybook.SettingsModelsPage(1, 2); got != want {
 		t.Errorf("search page label %q, want %q", got, want)
@@ -429,8 +474,9 @@ func TestLiveSettingsPicker(t *testing.T) {
 
 	p.picker.search.SetText("zzzz")
 	w.Settle()
-	if len(p.picker.rows) != 0 || !p.picker.matchNote.Visible() {
-		t.Errorf("no-match search has %d rows, note visible %v", len(p.picker.rows), p.picker.matchNote.Visible())
+	requireRowCount(t, p, 0)
+	if !p.picker.matchNote.Visible() {
+		t.Error("a no-match search hid its note")
 	}
 	if got := p.picker.selectionNote.Text(); !p.picker.selectionNote.Visible() || got != copybook.Text(copybook.SettingsModelHiddenBySearch) {
 		t.Errorf("filtered selection note %q visible %v", got, p.picker.selectionNote.Visible())
@@ -441,37 +487,84 @@ func TestLiveSettingsPicker(t *testing.T) {
 
 	p.picker.search.SetText("")
 	w.Settle()
-	if len(p.picker.rows) != pickerPageSize || p.picker.page != 0 {
-		t.Fatalf("cleared search has %d rows on page %d", len(p.picker.rows), p.picker.page)
+	requireRowCount(t, p, pickerPageSize)
+	if p.picker.page != 0 {
+		t.Fatalf("cleared search left page %d, want 0", p.picker.page)
 	}
 	requireModelPressed(t, p, "vision-02")
+	requireRequests(t, ctl, core.AgentClaude)
 
 	// Arrow keys cross page boundaries without losing the ID selection; Home/End and Page
 	// Up/Down cover the whole filtered list while only pickerPageSize rows exist at once.
-	last := p.picker.rows[len(p.picker.rows)-1]
-	if !last.btn.GrabFocus() {
+	lastRow := p.picker.rows[pickerPageSize-1]
+	if !lastRow.btn.GrabFocus() {
 		t.Fatal("the last visible model row did not take focus")
 	}
-	if !p.picker.key(gdk.KEY_Down, 0) || p.picker.page != 1 || !p.picker.rows[0].btn.IsFocus() {
-		t.Fatalf("Down at the page end: page %d focus %v", p.picker.page, p.picker.rows[0].btn.IsFocus())
+	if !pickerDispatchKey(t, p, gdk.KEY_Down, 0) {
+		t.Fatal("Down at the page end was not handled")
 	}
-	if !p.picker.key(gdk.KEY_Up, 0) || p.picker.page != 0 || !p.picker.rows[len(p.picker.rows)-1].btn.IsFocus() {
-		t.Fatalf("Up at the page start: page %d", p.picker.page)
+	if p.picker.page != 1 {
+		t.Fatalf("Down at the page end went to page %d, want 1", p.picker.page)
 	}
-	if !p.picker.key(gdk.KEY_End, 0) || p.picker.page != 2 {
+	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("Down at the page end did not focus the first row of the next page")
+	}
+	if !pickerDispatchKey(t, p, gdk.KEY_Up, 0) {
+		t.Fatal("Up at the page start was not handled")
+	}
+	if p.picker.page != 0 {
+		t.Fatalf("Up at the page start went to page %d, want 0", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[pickerPageSize-1].btn.IsFocus() {
+		t.Error("Up at the page start did not focus the last row of the previous page")
+	}
+	if !pickerDispatchKey(t, p, gdk.KEY_End, 0) {
+		t.Fatal("End was not handled")
+	}
+	if p.picker.page != 2 {
 		t.Fatalf("End went to page %d, want the last page 2", p.picker.page)
 	}
-	if len(p.picker.rows) != 7 || !p.picker.rows[6].btn.IsFocus() {
-		t.Errorf("last page has %d rows, last focused %v", len(p.picker.rows), p.picker.rows[len(p.picker.rows)-1].btn.IsFocus())
+	requireRowCount(t, p, 7)
+	if !p.picker.rows[6].btn.IsFocus() {
+		t.Error("End did not focus the last row")
 	}
-	if !p.picker.key(gdk.KEY_Home, 0) || p.picker.page != 0 || !p.picker.rows[0].btn.IsFocus() {
-		t.Fatalf("Home went to page %d", p.picker.page)
+	if !pickerDispatchKey(t, p, gdk.KEY_Home, 0) {
+		t.Fatal("Home was not handled")
 	}
-	if !p.picker.key(gdk.KEY_Page_Down, 0) || p.picker.page != 1 || !p.picker.rows[0].btn.IsFocus() {
-		t.Fatalf("Page Down went to page %d", p.picker.page)
+	if p.picker.page != 0 {
+		t.Fatalf("Home went to page %d, want 0", p.picker.page)
 	}
-	if !p.picker.key(gdk.KEY_Page_Up, 0) || p.picker.page != 0 || !p.picker.rows[0].btn.IsFocus() {
-		t.Fatalf("Page Up went to page %d", p.picker.page)
+	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("Home did not focus the first row")
+	}
+	if !pickerDispatchKey(t, p, gdk.KEY_Page_Down, 0) {
+		t.Fatal("Page Down was not handled")
+	}
+	if p.picker.page != 1 {
+		t.Fatalf("Page Down went to page %d, want 1", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("Page Down did not keep the row position on the next page")
+	}
+	if !pickerDispatchKey(t, p, gdk.KEY_Page_Up, 0) {
+		t.Fatal("Page Up was not handled")
+	}
+	if p.picker.page != 0 {
+		t.Fatalf("Page Up went to page %d, want 0", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("Page Up did not keep the row position on the previous page")
+	}
+	if pickerDispatchKey(t, p, gdk.KEY_Down, gdk.ShiftMask) {
+		t.Error("Shift+Down was consumed by the picker")
+	}
+	if p.picker.page != 0 {
+		t.Errorf("Shift+Down moved the picker to page %d", p.picker.page)
 	}
 	if p.st.form.Model != "vision-02" {
 		t.Errorf("keyboard paging changed the selected model to %q", p.st.form.Model)
@@ -480,9 +573,13 @@ func TestLiveSettingsPicker(t *testing.T) {
 
 	// The paging buttons are keyboard-accessible controls; a boundary never leaves focus on
 	// a button it just disabled.
-	for p.picker.page < 2 {
+	for i := 0; p.picker.page < 2; i++ {
+		if i >= 3 {
+			t.Fatalf("Next did not reach the last page: still page %d", p.picker.page)
+		}
 		activate(t, w, "next model page", p.picker.next)
 	}
+	requireRowCount(t, p, 7)
 	if p.picker.next.Sensitive() || p.picker.next.IsFocus() {
 		t.Errorf("at the last page Next sensitive %v focused %v", p.picker.next.Sensitive(), p.picker.next.IsFocus())
 	}
@@ -490,16 +587,26 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if p.picker.page != 1 {
 		t.Errorf("Previous went to page %d, want 1", p.picker.page)
 	}
-	if !p.picker.key(gdk.KEY_Home, 0) {
+	if !pickerDispatchKey(t, p, gdk.KEY_Home, 0) {
 		t.Fatal("Home was not handled")
 	}
+	requireRowCount(t, p, pickerPageSize)
 
-	// A draft agent is separate from the saved CLI's setup check. Its own catalog status
-	// shows loading, failure and retry without implying anything about login.
-	press(t, w, "Codex agent", p.agent, string(core.AgentCodex))
-	if len(ctl.requests) != 2 || ctl.requests[1] != core.AgentCodex {
-		t.Fatalf("Codex requests %v, want one new Codex request", ctl.requests)
+	// A draft agent is separate from the saved agent's setup check, and a real agent switch
+	// clears the stored query and the search field.
+	p.picker.search.SetText("vision-1")
+	w.Settle()
+	if got := p.st.catalogView(core.AgentClaude).Query; got != "vision-1" {
+		t.Fatalf("query before agent switch %q, want vision-1", got)
 	}
+	requireRowCount(t, p, pickerPageSize)
+	press(t, w, "Codex agent", p.agent, string(core.AgentCodex))
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex)
+	if p.picker.search.Text() != "" || p.st.catalogView(core.AgentCodex).Query != "" {
+		t.Errorf("agent switch kept search %q (state %q), want cleared",
+			p.picker.search.Text(), p.st.catalogView(core.AgentCodex).Query)
+	}
+	requireRowCount(t, p, 0)
 	if got := p.picker.setupStatus.Text(); got != copybook.Text(copybook.SettingsSetupSavedOnly) {
 		t.Errorf("unsaved draft setup status %q", got)
 	}
@@ -517,55 +624,243 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Fatal("a catalog failure does not offer retry")
 	}
 	activate(t, w, "retry the Codex model list", p.picker.retry)
-	if len(ctl.requests) != 3 || ctl.requests[2] != core.AgentCodex {
-		t.Fatalf("retry requests %v, want a second Codex request", ctl.requests)
-	}
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex)
+	p.render()
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex)
 	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsLoading) {
 		t.Errorf("after retry catalog status %q, want loading", got)
 	}
 	applyModels(p, core.AgentCodex, "", core.ModelInfo{ID: "gpt-vision", Name: "GPT Vision", Default: true})
+	requireRowCount(t, p, 1)
+	requireModelPressed(t, p, "")
+	if got, want := p.picker.catalogStatus.Text(), copybook.SettingsModelsCount(1); got != want {
+		t.Errorf("Codex catalog status %q, want %q", got, want)
+	}
 
 	// OpenCode has no effort control; the value is only hidden and comes back with Claude.
 	press(t, w, "OpenCode agent", p.agent, string(core.AgentOpenCode))
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
 	if p.effortRow.Visible() || p.effortSep.Visible() {
 		t.Error("OpenCode left the effort row or its separator visible")
 	}
-	if len(ctl.requests) != 4 || ctl.requests[3] != core.AgentOpenCode {
-		t.Fatalf("OpenCode requests %v, want one request", ctl.requests)
+	requireRowCount(t, p, 0)
+	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsLoading) {
+		t.Errorf("OpenCode loading status %q", got)
 	}
+	opencode := []core.ModelInfo{
+		{ID: "openai/gpt-6-astra", Name: "GPT-6 Astra"},
+		{ID: "kimi-code-plan-global/k3.1-pro", Name: "Kimi K3.1 Pro"},
+	}
+	applyModels(p, core.AgentOpenCode, "", opencode...)
+	requireRowCount(t, p, len(opencode))
+	requireModelPressed(t, p, "")
 	press(t, w, "Claude agent again", p.agent, string(core.AgentClaude))
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
 	if !p.effortRow.Visible() || !p.effortSep.Visible() {
 		t.Error("Claude did not restore the effort row and separator")
 	}
 	requirePressed(t, "effort preserved", p.effort, "high")
+	requireRowCount(t, p, pickerPageSize)
 	requireModelPressed(t, p, "")
-	if len(ctl.requests) != 4 {
-		t.Errorf("returning to a cached agent requested again: %v", ctl.requests)
+	if p.picker.search.Text() != "" {
+		t.Errorf("returning to Claude kept search %q, want empty", p.picker.search.Text())
 	}
 
-	// A clean reopen rebases without losing the picker or duplicating a cached catalog request.
-	before := len(ctl.requests)
+	// Discard returns the draft to the saved missing-model selection without writing
+	// anything; a clean reopen then neither rebases a draft nor asks for a cached catalog.
+	activate(t, w, "discard the picker draft", p.discard)
+	if p.st.dirty() || p.save.Sensitive() || p.discard.Sensitive() {
+		t.Fatalf("after discard: dirty %v Save %v Discard %v",
+			p.st.dirty(), p.save.Sensitive(), p.discard.Sensitive())
+	}
+	if p.st.form.Agent != core.AgentClaude || p.st.form.Model != base.Model {
+		t.Fatalf("discard left agent %q model %q, want Claude %q", p.st.form.Agent, p.st.form.Model, base.Model)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if note := p.picker.selectionNote; !note.Visible() || note.Text() != copybook.SettingsModelUnavailable(base.Model) {
+		t.Errorf("discarded missing model note %q visible %v", note.Text(), note.Visible())
+	}
+	requireNoModelPressed(t, p)
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
+
 	p.Open()
 	w.Settle()
-	if len(ctl.requests) != before {
-		t.Errorf("clean reopen requested models again: before %d after %d", before, len(ctl.requests))
+	if p.st.dirty() || p.save.Sensitive() {
+		t.Fatalf("clean reopen dirtied the form: dirty %v Save %v", p.st.dirty(), p.save.Sensitive())
 	}
-	if p.picker.search.Text() != "" || len(p.picker.rows) != pickerPageSize {
-		t.Errorf("reopen picker query %q rows %d", p.picker.search.Text(), len(p.picker.rows))
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
+	if p.picker.search.Text() != "" || p.picker.page != 0 {
+		t.Errorf("clean reopen picker query %q page %d", p.picker.search.Text(), p.picker.page)
 	}
+	requireRowCount(t, p, pickerPageSize)
+	requireNoModelPressed(t, p)
 
-	// At the window's narrowest width the bounded picker still fits and scrolls inside its cap.
+	// At the window's narrowest width the bounded picker still fits and scrolls inside its
+	// cap; every model row stays inside the page horizontally.
 	p.root.SetMarginEnd(p.root.Width() - maxPageMinW)
 	w.Settle()
 	if p.root.Width() != maxPageMinW {
 		t.Fatalf("narrow page is %d wide, want %d", p.root.Width(), maxPageMinW)
 	}
+	requireRowCount(t, p, pickerPageSize)
 	if h := p.picker.scroll.Height(); h > pickerListMaxH {
 		t.Errorf("narrow model list is %d tall, want at most %d", h, pickerListMaxH)
 	}
+	rb := boundsIn(t, p, p.root)
+	pb := boundsIn(t, p, p.picker.box)
+	if pb.X < rb.X || pb.X+pb.W > rb.X+rb.W+0.5 {
+		t.Errorf("narrow picker box %+v overflows page %+v", pb, rb)
+	}
+	for _, r := range append([]*modelPickerRow{p.picker.defaultRow}, p.picker.rows...) {
+		b := boundsIn(t, p, r.btn)
+		if b.X < rb.X || b.X+b.W > rb.X+rb.W+0.5 {
+			t.Errorf("narrow model row %q %+v overflows page %+v", r.id, b, rb)
+		}
+	}
 	c = w.Capture("settings-picker-narrow-dark")
-	requireText(t, c, p, "narrow picker status", p.picker.catalogStatus, style.Dark.Base)
+	requireText(t, c, p, "narrow picker setup status", p.picker.setupStatus, style.Dark.Base)
+	requireText(t, c, p, "narrow picker catalog status", p.picker.catalogStatus, style.Dark.Base)
 	p.root.SetMarginEnd(0)
+	w.Settle()
+
+	// Save a real provider/model ID for OpenCode (cached, so no new request). The saved
+	// agent changes, so its setup line waits for a fresh health report, shown literally
+	// whether it is a diagnosis or an in-progress notice.
+	press(t, w, "OpenCode for the provider model", p.agent, string(core.AgentOpenCode))
+	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
+	if p.effortRow.Visible() || p.effortSep.Visible() {
+		t.Error("OpenCode left the effort row visible before saving")
+	}
+	requireRowCount(t, p, len(opencode))
+	provider := "openai/gpt-6-astra"
+	selectModel(t, w, p, provider)
+	if p.st.form.Agent != core.AgentOpenCode || p.st.form.Model != provider {
+		t.Fatalf("draft agent %q model %q, want OpenCode %q", p.st.form.Agent, p.st.form.Model, provider)
+	}
+	if !p.save.Sensitive() {
+		t.Fatal("a provider/model selection did not offer Save")
+	}
+	updates := ctl.updates
+	activate(t, w, "save the provider model", p.save)
+	if ctl.updates != updates+1 {
+		t.Fatalf("save made %d updates, want %d", ctl.updates, updates+1)
+	}
+	stored := ctl.Controller.Settings()
+	if stored.Agent != core.AgentOpenCode || stored.Model != provider || stored.Model == "" || stored.Effort != "high" {
+		t.Errorf("saved settings %+v, want OpenCode model %q with effort preserved", stored, provider)
+	}
+	if !p.status.Visible() || p.save.Sensitive() || p.failure.Visible() || p.st.dirty() {
+		t.Errorf("after save: status %v Save %v failure %v dirty %v",
+			p.status.Visible(), p.save.Sensitive(), p.failure.Visible(), p.st.dirty())
+	}
+	if got := p.picker.setupStatus.Text(); got != copybook.Text(copybook.SettingsSetupUnchecked) {
+		t.Errorf("after saving a new agent, setup status %q, want unchecked until health arrives", got)
+	}
+	wantCatalog := copybook.SettingsModelsCount(len(opencode))
+	if got := p.picker.catalogStatus.Text(); got != wantCatalog {
+		t.Errorf("catalog status %q, want %q", got, wantCatalog)
+	}
+	requireModelPressed(t, p, provider)
+
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "Checking OpenCode…"}})
+	if got := p.picker.setupStatus.Text(); got != "Checking OpenCode…" {
+		t.Errorf("in-progress health shown as %q, want the literal reason", got)
+	}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "OpenCode isn't logged in"}})
+	if got, want := p.picker.setupStatus.Text(), "OpenCode isn't logged in"; got != want {
+		t.Errorf("setup status after health failure %q, want %q", got, want)
+	}
+	if got := p.picker.catalogStatus.Text(); got != wantCatalog {
+		t.Errorf("health changed catalog status to %q", got)
+	}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}})
+	if got := p.picker.setupStatus.Text(); got != copybook.Text(copybook.SettingsSetupPassed) {
+		t.Errorf("healthy setup status %q", got)
+	}
+	if got := p.picker.catalogStatus.Text(); got != wantCatalog {
+		t.Errorf("recovered health changed catalog status to %q", got)
+	}
+
+	// The picker is sustained at 2x in both light and dark frames.
+	w.Style(style.WindowCSS(true))
+	w.Settle()
+	c = w.Capture("settings-picker-light")
+	requireText(t, c, p, "light picker setup status", p.picker.setupStatus, style.Light.Base)
+	requireText(t, c, p, "light picker catalog status", p.picker.catalogStatus, style.Light.Base)
+	requireModelPressed(t, p, provider)
+	p.root.SetMarginEnd(0)
+}
+
+// requireRequests asserts the exact model requests made, in order: repaints and cached
+// agents never ask again.
+func requireRequests(t *testing.T, ctl *pickerCtl, want ...core.AgentKind) {
+	t.Helper()
+	if len(ctl.requests) != len(want) {
+		t.Fatalf("model requests %v, want %v", ctl.requests, want)
+	}
+	for i := range want {
+		if ctl.requests[i] != want[i] {
+			t.Fatalf("model requests %v, want %v", ctl.requests, want)
+		}
+	}
+}
+
+// requireRowCount guards every subsequent index into the picker's bounded page rows.
+func requireRowCount(t *testing.T, p *Page, want int) {
+	t.Helper()
+	if len(p.picker.rows) != want {
+		t.Fatalf("picker shows %d rows (%v), want %d", len(p.picker.rows), pickerRowIDs(p), want)
+	}
+}
+
+// requireNoModelPressed checks the visible rows and the CLI-default row are all unpressed,
+// as when the draft selection is an unavailable ID not on this page.
+func requireNoModelPressed(t *testing.T, p *Page) {
+	t.Helper()
+	rows := append([]*modelPickerRow{p.picker.defaultRow}, p.picker.rows...)
+	for _, r := range rows {
+		if r.btn.Active() || r.btn.HasCSSClass(style.ClassSelected) {
+			t.Errorf("model row %q: pressed %v selected class %v, want none pressed",
+				r.id, r.btn.Active(), r.btn.HasCSSClass(style.ClassSelected))
+		}
+	}
+}
+
+// pickerKeyController finds the list's own EventControllerKey, the one GTK delivers
+// key-pressed to for a focused model row.
+func pickerKeyController(t *testing.T, p *Page) *gtk.EventControllerKey {
+	t.Helper()
+	ctrls := p.picker.list.ObserveControllers()
+	var found *gtk.EventControllerKey
+	for i := uint(0); i < ctrls.NItems(); i++ {
+		obj := ctrls.Item(i)
+		if obj == nil {
+			continue
+		}
+		if k, ok := obj.Cast().(*gtk.EventControllerKey); ok {
+			if found != nil {
+				t.Fatal("model list has more than one key controller")
+			}
+			found = k
+		}
+	}
+	if found == nil {
+		t.Fatal("model list has no key controller")
+	}
+	return found
+}
+
+// pickerDispatchKey emits key-pressed on the picker's own controller, the handler GTK
+// invokes for a focused row, so the list's connection and return value are exercised
+// without injecting desktop input.
+func pickerDispatchKey(t *testing.T, p *Page, keyval uint, mods gdk.ModifierType) bool {
+	t.Helper()
+	ret := pickerKeyController(t, p).Emit("key-pressed", uint32(keyval), uint32(0), uint32(mods))
+	handled, ok := ret.(bool)
+	if !ok {
+		t.Fatalf("key-pressed returned %T, want bool", ret)
+	}
+	return handled
 }
 
 // activate is Space or Enter on a button: GTK animates the press and emits clicked when

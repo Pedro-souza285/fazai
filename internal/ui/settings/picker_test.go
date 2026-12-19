@@ -11,25 +11,9 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 )
 
-func TestAgentNameCopy(t *testing.T) {
-	for _, tc := range []struct {
-		agent core.AgentKind
-		want  copybook.Key
-	}{
-		{"", copybook.SetupCheckClaude},
-		{core.AgentClaude, copybook.SetupCheckClaude},
-		{core.AgentCodex, copybook.AgentNameCodex},
-		{core.AgentOpenCode, copybook.AgentNameOpenCode},
-		{"future", copybook.AgentNameUnknown},
-	} {
-		if got := copybook.AgentName(tc.agent); got != tc.want {
-			t.Errorf("AgentName(%q) = %q, want %q", tc.agent, got, tc.want)
-		}
-	}
-}
-
-// TestPickerSetupStatus keeps the saved CLI's setup check apart from the draft agent's
-// catalog availability, and keeps the backend's failure text literal.
+// TestPickerSetupStatus keeps the saved agent's setup check apart from the draft agent's
+// catalog availability, and shows the backend's health reason literally whether it is a
+// diagnosis or an in-progress notice.
 func TestPickerSetupStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -42,7 +26,14 @@ func TestPickerSetupStatus(t *testing.T) {
 		{
 			"failed saved agent",
 			CatalogView{Saved: true, HealthChecked: true, Health: "Claude Code isn't logged in"},
-			copybook.SettingsSetupFailed("Claude Code isn't logged in"),
+			"Claude Code isn't logged in",
+		},
+		{
+			// Part A publishes a literal in-progress reason under Health.Claude as soon as
+			// the agent changes; it must not be reworded into a failed check.
+			"checking saved agent",
+			CatalogView{Saved: true, HealthChecked: true, Health: "Checking Claude Code…"},
+			"Checking Claude Code…",
 		},
 	} {
 		if got := pickerSetupStatus(tc.view); got != tc.want {
@@ -82,13 +73,13 @@ func TestPickerSliceBoundsHugeLists(t *testing.T) {
 		total, page int
 		want        pickerPageSlice
 	}{
-		{0, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: 0, total: 0}},
-		{1, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: 1, total: 1}},
-		{pickerPageSize, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: pickerPageSize, total: pickerPageSize}},
-		{pickerPageSize + 1, 0, pickerPageSlice{page: 0, pages: 2, start: 0, end: pickerPageSize, total: pickerPageSize + 1}},
-		{pickerPageSize + 1, 1, pickerPageSlice{page: 1, pages: 2, start: pickerPageSize, end: pickerPageSize + 1, total: pickerPageSize + 1}},
-		{10_000, 1_000_000, pickerPageSlice{page: 1249, pages: 1250, start: 9992, end: 10_000, total: 10_000}},
-		{10_000, -3, pickerPageSlice{page: 0, pages: 1250, start: 0, end: pickerPageSize, total: 10_000}},
+		{0, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: 0}},
+		{1, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: 1}},
+		{pickerPageSize, 0, pickerPageSlice{page: 0, pages: 1, start: 0, end: pickerPageSize}},
+		{pickerPageSize + 1, 0, pickerPageSlice{page: 0, pages: 2, start: 0, end: pickerPageSize}},
+		{pickerPageSize + 1, 1, pickerPageSlice{page: 1, pages: 2, start: pickerPageSize, end: pickerPageSize + 1}},
+		{10_000, 1_000_000, pickerPageSlice{page: 1249, pages: 1250, start: 9992, end: 10_000}},
+		{10_000, -3, pickerPageSlice{page: 0, pages: 1250, start: 0, end: pickerPageSize}},
 	} {
 		if got := pickerSlice(tc.total, tc.page); got != tc.want {
 			t.Errorf("pickerSlice(%d, %d) = %+v, want %+v", tc.total, tc.page, got, tc.want)
@@ -189,8 +180,8 @@ func TestPickerCopy(t *testing.T) {
 	}
 	for _, k := range keys {
 		s := copybook.Text(k)
-		if s == "" || strings.Contains(s, "!") || strings.Contains(s, "...") {
-			t.Errorf("copy %q breaks the rules (empty, exclamation or three dots)", s)
+		if s == "" || strings.Contains(s, "!") || strings.Contains(s, "...") || strings.Contains(s, "CLI") {
+			t.Errorf("copy %q breaks the rules (empty, exclamation, three dots or CLI jargon)", s)
 		}
 	}
 	if got := copybook.SettingsModelsCount(1); got != "1 vision model returned" {
@@ -204,6 +195,15 @@ func TestPickerCopy(t *testing.T) {
 	}
 	if got := copybook.SettingsModelUnavailable("openai/gpt-x"); got != "The selected model isn't in the returned vision models: openai/gpt-x. It stays selected until you choose another." {
 		t.Errorf("unavailable copy = %q", got)
+	}
+	if got := copybook.SettingsModelLabel("GPT-6 Astra", "openai/gpt-6-astra"); got != "GPT-6 Astra, openai/gpt-6-astra" {
+		t.Errorf("model accessible label = %q", got)
+	}
+	if got := copybook.SettingsModelLabel(copybook.Text(copybook.SettingsModelDefault), ""); got != copybook.Text(copybook.SettingsModelDefault) {
+		t.Errorf("CLI default accessible label = %q", got)
+	}
+	if got := copybook.SettingsModelDefaultMeta("openai/gpt-6-astra"); got != copybook.Text(copybook.SettingsModelAgentDefault)+" · openai/gpt-6-astra" {
+		t.Errorf("default model meta = %q", got)
 	}
 }
 

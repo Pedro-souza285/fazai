@@ -440,8 +440,7 @@ func TestCloseIsPermanent(t *testing.T) {
 func TestSettingsCopy(t *testing.T) {
 	keys := []copybook.Key{
 		copybook.SettingsTitle, copybook.SettingsSave, copybook.SettingsDiscard, copybook.SettingsApplied,
-		copybook.SettingsGroupClaude, copybook.SettingsModel, copybook.SettingsModelHint,
-		copybook.SettingsModelPlaceholder, copybook.SettingsEffort, copybook.SettingsEffortHint,
+		copybook.SettingsEffort, copybook.SettingsEffortHint,
 		copybook.SettingsEffortDefault, copybook.SettingsEffortLow, copybook.SettingsEffortMedium,
 		copybook.SettingsEffortHigh, copybook.SettingsEffortXHigh, copybook.SettingsEffortMax,
 		copybook.SettingsGroupApprovals, copybook.SettingsApprovals, copybook.SettingsApprovalsHint,
