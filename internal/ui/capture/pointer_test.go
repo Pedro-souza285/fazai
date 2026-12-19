@@ -1092,3 +1092,97 @@ func TestPassThroughInterruptedRestoreWait(t *testing.T) {
 		}
 	})
 }
+
+func TestPointerSuppressedFollowsActualPush(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	result := startPass(c, context.Background(), func() error { return nil })
+	suppress := loop.pop(t)
+	// Acquired but not yet enrolled: no push reached this surface, so it
+	// must not report suppression. A map or remap in this window comes up
+	// normal and is covered by the enrollment push itself.
+	if s.PointerSuppressed() {
+		t.Fatal("suppressed before the enrollment batch")
+	}
+	loop.run(suppress)
+	wantApplies(t, p, []bool{true})
+	if !s.PointerSuppressed() {
+		t.Fatal("not suppressed after the enrollment push")
+	}
+	p.complete(t, 0, nil)
+	loop.runNext(t) // restore pass pushes the restore
+	wantApplies(t, p, []bool{true, false})
+	if s.PointerSuppressed() {
+		t.Fatal("still suppressed after the restore push")
+	}
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
+
+func TestPointerSuppressedCanceledBatch(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	called := false
+	result := startPass(c, ctx, func() error { called = true; return nil })
+	suppress := loop.pop(t)
+	// The batch never ran: nothing was pushed, so nothing is owed and the
+	// surface must read unsuppressed throughout.
+	if s.PointerSuppressed() {
+		t.Fatal("suppressed before the enrollment batch")
+	}
+	cancel()
+	if err := receivePass(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	loop.run(suppress) // stale: skips enrollment
+	loop.runAll()      // restore pass: nothing was pushed, nothing to restore
+	if called {
+		t.Fatal("fn called after cancellation")
+	}
+	if got := p.applied(); len(got) != 0 {
+		t.Fatalf("stale batch pushed: %v", got)
+	}
+	if s.PointerSuppressed() {
+		t.Fatal("suppressed after a canceled batch")
+	}
+}
+
+func TestPointerSuppressedUnregisterMidSuppression(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	fnRan := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnRan)
+		return nil
+	})
+	loop.runNext(t) // suppress pass
+	wantApplies(t, p, []bool{true})
+	if !s.PointerSuppressed() {
+		t.Fatal("not suppressed after the enrollment push")
+	}
+	s.Unregister()
+	if s.PointerSuppressed() {
+		t.Fatal("suppressed after unregister")
+	}
+	p.complete(t, 0, nil) // inert after unregister
+	waitSignal(t, fnRan, "capture fn")
+	loop.runNext(t) // restore pass: surface is gone, nothing pushed
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
