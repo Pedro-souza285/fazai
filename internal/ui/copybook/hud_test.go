@@ -21,6 +21,7 @@ var englishHUD = map[copybook.Key]string{
 	copybook.HUDPauseFallback: "You took over the mouse or keyboard",
 	copybook.HUDTakeoverOff:   "Takeover detection is off",
 	copybook.HUDEntryPrompt:   "Type a request…",
+	copybook.HUDYolo:          "Yolo mode",
 
 	copybook.HUDAllow:    "Allow",
 	copybook.HUDDeny:     "Deny",

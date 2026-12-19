@@ -3,6 +3,7 @@ package hud
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
@@ -12,6 +13,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
+	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
 
 // The review's pixel checks. Text is looked for where Pango says its glyphs are, in the
@@ -216,6 +218,20 @@ func (p *problems) text(l *liveHUD, s reviewShot, name string, w *gtk.Label, wan
 	return k
 }
 
+func inkNRGBA(c [3]uint8) color.NRGBA {
+	return color.NRGBA{R: c[0], G: c[1], B: c[2], A: 0xff}
+}
+
+func (p *problems) yoloMarker(l *liveHUD, s reviewShot) {
+	k := p.text(l, s, "yolo marker", l.h.w.yolo, copybook.Text(copybook.HUDYolo))
+	if k.count == 0 {
+		return
+	}
+	if r := uitest.ContrastRatio(inkNRGBA(k.fg), inkNRGBA(k.fill)); r < uitest.MinTextContrast {
+		p.addf("yolo marker contrast %.2f:1, want >= %.1f:1 (%v)", r, uitest.MinTextContrast, k)
+	}
+}
+
 // inked checks a control: shown, and drawn inside its bounds less a logical pixel of edge.
 func (p *problems) inked(l *liveHUD, s reviewShot, name string, w gtk.Widgetter) {
 	if !gtk.BaseWidget(w).Visible() {
@@ -269,6 +285,34 @@ func checkListening(l *liveHUD, s reviewShot, v hudmodel.View) []string {
 func checkIsland(l *liveHUD, s reviewShot, v hudmodel.View) []string {
 	var p problems
 	p.text(l, s, "status label", l.h.w.label, copybook.Text(copybook.HUDThinking))
+	p.fixed(s, layout.Island)
+	return p
+}
+
+func checkYoloIdle(l *liveHUD, s reviewShot, v hudmodel.View) []string {
+	var p problems
+	w := l.h.w
+	if w.label.Visible() {
+		p.addf("compact idle shows the status label")
+	}
+	if w.words.Visible() {
+		p.addf("compact idle shows live words")
+	}
+	if w.count.Visible() {
+		p.addf("compact idle shows the counter")
+	}
+	if w.close.Visible() {
+		p.addf("compact idle shows the close button")
+	}
+	p.yoloMarker(l, s)
+	p.fixed(s, layout.Island)
+	return p
+}
+
+func checkYoloBusy(l *liveHUD, s reviewShot, v hudmodel.View) []string {
+	var p problems
+	p.text(l, s, "status label", l.h.w.label, copybook.Text(copybook.HUDThinking))
+	p.yoloMarker(l, s)
 	p.fixed(s, layout.Island)
 	return p
 }

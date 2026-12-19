@@ -25,6 +25,39 @@ func TestHiddenViewIsHidden(t *testing.T) {
 	}
 }
 
+func TestHiddenYoloViewIsACompactIdleIsland(t *testing.T) {
+	v := hudmodel.View{Visible: false, State: core.StateIdle, Yolo: true}
+	want := layout.Scene{Shape: layout.Island, Field: dots.Rest, Accent: style.HUDMuted, Yolo: true}
+	if s := layout.Present(v); s != want {
+		t.Fatalf("hidden yolo view = %+v, want the compact idle island %+v", s, want)
+	}
+}
+
+func TestYoloOnlyAddsTheMarkerToVisibleScenes(t *testing.T) {
+	entry := visible(core.StateIdle)
+	entry.EntryOpen = true
+	question := waiting(false, false)
+	words := visible(core.StateListening)
+	words.Stable, words.Tentative = "open", "the menu"
+	for _, c := range []struct {
+		name string
+		view hudmodel.View
+	}{
+		{"island", visible(core.StateThinking)},
+		{"banner", words},
+		{"panel", question},
+		{"entry", entry},
+	} {
+		plain := layout.Present(c.view)
+		c.view.Yolo = true
+		want := plain
+		want.Yolo = true
+		if got := layout.Present(c.view); got != want {
+			t.Errorf("%s: yolo scene = %+v, want the plain scene plus only the marker %+v", c.name, got, want)
+		}
+	}
+}
+
 func TestEveryStateHasLabelClassAndField(t *testing.T) {
 	cases := []struct {
 		state core.State
