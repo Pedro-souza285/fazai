@@ -73,10 +73,6 @@ type Participant struct {
 // NewParticipant registers p as surface's pointer handler. restore must be stable for the
 // life of win and is called only on the GTK main thread.
 func NewParticipant(win *gtk.Window, surface *capture.Surface, restore RestoreRegion) (*Participant, error) {
-	return newParticipant(win, surface, restore, confirmationTimeout)
-}
-
-func newParticipant(win *gtk.Window, surface *capture.Surface, restore RestoreRegion, timeout time.Duration) (*Participant, error) {
 	switch {
 	case win == nil:
 		return nil, errors.New("pointergtk: a GTK window is required")
@@ -93,7 +89,7 @@ func newParticipant(win *gtk.Window, surface *capture.Surface, restore RestoreRe
 		win:     win,
 		reg:     surface,
 		restore: restore,
-		timeout: timeout,
+		timeout: confirmationTimeout,
 		empty:   empty,
 	}
 	p.winHandles = append(p.winHandles,
@@ -139,9 +135,6 @@ func (p *Participant) disconnectWindow() {
 // the coordinator has already moved to a newer generation, so completing the stale apply
 // nil is safer than reporting an intentional supersede as a user-visible failure.
 func (p *Participant) apply(ignore bool, done func(error)) {
-	if done == nil {
-		done = func(error) {}
-	}
 	if p.closed {
 		done(errClosed)
 		return

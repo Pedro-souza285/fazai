@@ -6,7 +6,6 @@ import (
 	"time"
 
 	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
-	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -20,6 +19,7 @@ import (
 // it, and the confirmed restore accepts a press in those newest bounds. The probe is the panel's
 // new right edge, outside the island's old rect, so restoring the stale island rect cannot pass.
 func TestLiveHUDPointerRestore(t *testing.T) {
+	uitest.Live(t)
 	env := uitest.RequireLiveOutputs(t)
 	l := startLiveHUD(t)
 	h := l.h
@@ -44,7 +44,7 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	})
 
 	presses := 0
-	controller, handle := gtkLegacyPressCounter(h, &presses)
+	controller, handle := gtkPressCounter(h, &presses)
 	defer func() {
 		coreglib.BaseObject(controller).HandlerDisconnect(handle)
 		h.w.win.RemoveController(controller)
@@ -127,17 +127,14 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	l.iterate("HUD restored newest-edge press", func() bool { return presses >= 2 })
 }
 
-func gtkLegacyPressCounter(h *HUD, presses *int) (*gtk.EventControllerLegacy, coreglib.SignalHandle) {
-	legacy := gtk.NewEventControllerLegacy()
-	legacy.SetPropagationPhase(gtk.PhaseCapture)
-	handle := legacy.ConnectEvent(func(ev gdk.Eventer) bool {
-		if gdk.BaseEvent(ev).EventType() == gdk.ButtonPress {
-			*presses++
-		}
-		return false
+func gtkPressCounter(h *HUD, presses *int) (*gtk.GestureClick, coreglib.SignalHandle) {
+	press := gtk.NewGestureClick()
+	press.SetPropagationPhase(gtk.PhaseCapture)
+	handle := press.ConnectPressed(func(int, float64, float64) {
+		*presses++
 	})
-	h.w.win.AddController(legacy)
-	return legacy, handle
+	h.w.win.AddController(press)
+	return press, handle
 }
 
 // requireHUDPlacement checks the capsule sits on the layout's focused output at its

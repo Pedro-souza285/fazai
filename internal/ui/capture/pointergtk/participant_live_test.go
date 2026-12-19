@@ -124,11 +124,15 @@ func TestLiveParticipantCommitBarrier(t *testing.T) {
 }
 
 type participantInput struct {
-	t     *testing.T
-	env   uitest.OutputEnv
-	in    *wayland.Input
-	coord *capture.Coordinator
-	app   *gtk.Application
+	t        *testing.T
+	env      uitest.OutputEnv
+	in       *wayland.Input
+	coord    *capture.Coordinator
+	app      *gtk.Application
+	win      *gtk.Window
+	root     *gtk.Box
+	receiver *gtk.Button
+	title    string
 }
 
 // TestLiveParticipantInputRegions uses the harness's virtual pointer, not emitted GTK
@@ -169,7 +173,7 @@ func TestLiveParticipantInputRegions(t *testing.T) {
 	}()
 	x.off("warm the virtual keyboard", func(ctx context.Context) error { return x.in.Keys(ctx, []string{"shift"}) })
 	x.off("warm the virtual pointer", func(ctx context.Context) error {
-		return x.in.Move(ctx, desktop.Point{X: out.Logical.X + out.Logical.W - 8, Y: out.Logical.Y + out.Logical.H - 8})
+		return x.in.Move(ctx, desktop.Point{X: out.Logical.X + 4, Y: out.Logical.Y + 4})
 	})
 	seat := display.DefaultSeat()
 	if seat == nil {
@@ -194,10 +198,8 @@ func (x *participantInput) checkNormalToplevel() {
 			return RestoreNormal(win)
 		}
 	}
-	title := "pointergtk normal input"
-	win, reg, participant, presses := x.openTarget(title, restore)
-	rect := x.windowRect(title)
-	center := desktop.Point{X: float64(rect.x + rect.w/2), Y: float64(rect.y + rect.h/2)}
+	win, reg, participant, presses, node := x.openTarget("pointergtk normal input", restore)
+	center := desktop.Point{X: float64(node.x + node.w/2), Y: float64(node.y + node.h/2)}
 
 	x.click("normal baseline", center)
 	x.waitPresses(presses, 1, "the normal window baseline press")
@@ -214,16 +216,16 @@ func (x *participantInput) checkLatestCustomRegion() {
 	restore := func() (*cairo.Region, error) {
 		return participantCustomRegion(regionX)
 	}
-	win, reg, participant, presses := x.openTarget(title, func(*gtk.Window) RestoreRegion { return restore })
-	rect := x.windowRect(title)
-	left := desktop.Point{X: float64(rect.x + 40), Y: float64(rect.y + 100)}
-	right := desktop.Point{X: float64(rect.x + 200), Y: float64(rect.y + 100)}
+	win, reg, participant, presses, node := x.openTarget(title, func(*gtk.Window) RestoreRegion { return restore })
+	left := desktop.Point{X: float64(node.x + 40), Y: float64(node.y + 100)}
+	right := desktop.Point{X: float64(node.x + 200), Y: float64(node.y + 100)}
 
 	initial, err := participantCustomRegion(0)
 	if err != nil {
 		participant.Close()
 		reg.Unregister()
 		win.Destroy()
+		x.clearTarget()
 		x.t.Fatalf("initial custom region: %v", err)
 	}
 	x.installRegion(win, participant, initial, "initial left custom region")
@@ -257,23 +259,32 @@ func (x *participantInput) checkLatestCustomRegion() {
 	x.closeTarget(win, reg, participant)
 }
 
-func (x *participantInput) openTarget(title string, restoreFor func(*gtk.Window) RestoreRegion) (*gtk.Window, *capture.Surface, *Participant, *int) {
+func (x *participantInput) openTarget(title string, restoreFor func(*gtk.Window) RestoreRegion) (*gtk.Window, *capture.Surface, *Participant, *int, participantWindow) {
 	x.t.Helper()
 	win := gtk.NewWindow()
 	win.SetApplication(x.app)
 	win.SetTitle(title)
 	win.SetDefaultSize(240, 160)
-	win.SetChild(gtk.NewLabel("input target"))
+	// Keep CSD shadow and resize edges without a title bar, like the shell window, so the
+	// root box and the full-window receiver button cover the content area.
+	titlebar := gtk.NewBox(gtk.OrientationHorizontal, 0)
+	titlebar.SetVisible(false)
+	win.SetTitlebar(titlebar)
+	root := gtk.NewBox(gtk.OrientationVertical, 0)
+	root.SetHExpand(true)
+	root.SetVExpand(true)
+	receiver := gtk.NewButtonWithLabel("input target")
+	receiver.SetHExpand(true)
+	receiver.SetVExpand(true)
+	root.Append(receiver)
+	win.SetChild(root)
 	presses := new(int)
-	legacy := gtk.NewEventControllerLegacy()
-	legacy.SetPropagationPhase(gtk.PhaseCapture)
-	legacy.ConnectEvent(func(ev gdk.Eventer) bool {
-		if gdk.BaseEvent(ev).EventType() == gdk.ButtonPress {
-			*presses++
-		}
-		return false
+	press := gtk.NewGestureClick()
+	press.SetPropagationPhase(gtk.PhaseCapture)
+	press.ConnectPressed(func(int, float64, float64) {
+		*presses++
 	})
-	win.AddController(legacy)
+	win.AddController(press)
 
 	reg, err := x.coord.RegisterSurface(func(bool) {})
 	if err != nil {
@@ -286,9 +297,13 @@ func (x *participantInput) openTarget(title string, restoreFor func(*gtk.Window)
 		win.Destroy()
 		x.t.Fatalf("NewParticipant: %v", err)
 	}
+	x.win, x.root, x.receiver, x.title = win, root, receiver, title
 	win.Present()
 	waitParticipant(x.t, title+" to map", func() bool { return participantMapped(win) })
-	return win, reg, participant, presses
+	waitPainted(x.t, win)
+	node := x.waitArmed()
+	x.t.Logf("target %q ready: sway %+v; GTK mapped %v active %v size %dx%d", title, node, win.Mapped(), win.IsActive(), win.Width(), win.Height())
+	return win, reg, participant, presses, node
 }
 
 func (x *participantInput) closeTarget(win *gtk.Window, reg *capture.Surface, participant *Participant) {
@@ -296,7 +311,12 @@ func (x *participantInput) closeTarget(win *gtk.Window, reg *capture.Surface, pa
 	participant.Close()
 	reg.Unregister()
 	win.Destroy()
+	x.clearTarget()
 	x.idle(100 * time.Millisecond)
+}
+
+func (x *participantInput) clearTarget() {
+	x.win, x.root, x.receiver, x.title = nil, nil, nil, ""
 }
 
 func (x *participantInput) startBlockedPass() (chan struct{}, <-chan participantPass) {
@@ -338,15 +358,67 @@ func (x *participantInput) suppressedClick(p desktop.Point, presses *int, before
 
 func (x *participantInput) waitPresses(presses *int, want int, what string) {
 	x.t.Helper()
-	waitParticipant(x.t, what, func() bool { return *presses >= want })
+	deadline := time.Now().Add(participantLiveBudget)
+	for *presses < want {
+		if time.Now().After(deadline) {
+			x.t.Fatalf("%s: %d presses, want at least %d; %s", what, *presses, want, x.diag())
+		}
+		x.idle(20 * time.Millisecond)
+	}
+}
+
+func (x *participantInput) diag() string {
+	x.t.Helper()
+	n := x.swayWindow(x.title)
+	active, mapped := false, false
+	if x.win != nil {
+		active, mapped = x.win.IsActive(), x.win.Mapped()
+	}
+	return fmt.Sprintf("GTK mapped %v active %v; sway %+v", mapped, active, n)
 }
 
 func (x *participantInput) click(what string, p desktop.Point) {
 	x.t.Helper()
+	x.armed(what, p)
+	x.off(what, func(ctx context.Context) error { return x.in.Click(ctx, p, desktop.ButtonLeft, 1) })
+}
+
+// armed mirrors interaction_live_test.go: before every click the private session, sway's
+// focused window and GTK's active state must all hold, and the point must lie inside the
+// receiver button's actual placed bounds.
+func (x *participantInput) armed(what string, p desktop.Point) {
+	x.t.Helper()
 	if err := uitest.PrivateWayland(); err != nil {
 		x.t.Fatalf("%s: refusing to send input: %v", what, err)
 	}
-	x.off(what, func(ctx context.Context) error { return x.in.Click(ctx, p, desktop.ButtonLeft, 1) })
+	if x.win == nil || x.root == nil || x.receiver == nil {
+		x.t.Fatalf("%s: no target window", what)
+	}
+	n := x.swayWindow(x.title)
+	if !n.found || !n.focused || n.otherFocused != "" {
+		x.t.Fatalf("%s: refusing to click %+v: sway does not focus %q (%+v); GTK mapped %v active %v",
+			what, p, x.title, n, x.win.Mapped(), x.win.IsActive())
+	}
+	if !x.win.Mapped() || !x.win.IsActive() {
+		x.t.Fatalf("%s: refusing to click %+v: GTK target mapped %v active %v; sway %+v",
+			what, p, x.win.Mapped(), x.win.IsActive(), n)
+	}
+	b, ok := x.receiver.ComputeBounds(x.root)
+	if !ok || b.Width() <= 0 || b.Height() <= 0 {
+		x.t.Fatalf("%s: receiver button has no placed bounds (ok %v)", what, ok)
+	}
+	rx, ry := float64(n.x)+float64(b.X()), float64(n.y)+float64(b.Y())
+	rw, rh := float64(b.Width()), float64(b.Height())
+	if p.X < rx || p.X >= rx+rw || p.Y < ry || p.Y >= ry+rh {
+		x.t.Fatalf("%s: refusing to click %+v: outside receiver %.1f,%.1f %.1fx%.1f; sway %+v; GTK mapped %v active %v",
+			what, p, rx, ry, rw, rh, n, x.win.Mapped(), x.win.IsActive())
+	}
+	if !n.contains(p) {
+		x.t.Fatalf("%s: refusing to click %+v: outside sway window %+v; GTK mapped %v active %v",
+			what, p, n, x.win.Mapped(), x.win.IsActive())
+	}
+	x.t.Logf("%s: click logical %+v in receiver %.1f,%.1f %.1fx%.1f; sway %+v; GTK active %v",
+		what, p, rx, ry, rw, rh, n, x.win.IsActive())
 }
 
 func (x *participantInput) idle(d time.Duration) {
@@ -376,11 +448,20 @@ func (x *participantInput) off(what string, fn func(ctx context.Context) error) 
 	}
 }
 
-type participantRect struct{ x, y, w, h int }
+type participantWindow struct {
+	found, focused bool
+	otherFocused   string
+	x, y, w, h     int
+}
+
+func (n participantWindow) contains(p desktop.Point) bool {
+	return p.X >= float64(n.x) && p.Y >= float64(n.y) && p.X < float64(n.x+n.w) && p.Y < float64(n.y+n.h)
+}
 
 type participantSwayNode struct {
 	Name       string                `json:"name"`
 	PID        int                   `json:"pid"`
+	Focused    bool                  `json:"focused"`
 	Rect       participantSwayRect   `json:"rect"`
 	WindowRect participantSwayRect   `json:"window_rect"`
 	Nodes      []participantSwayNode `json:"nodes"`
@@ -389,23 +470,37 @@ type participantSwayNode struct {
 
 type participantSwayRect struct{ X, Y, Width, Height int }
 
-func (x *participantInput) windowRect(title string) participantRect {
+func (x *participantInput) swayWindow(title string) participantWindow {
+	x.t.Helper()
+	var n participantWindow
+	x.off("sway's tree", func(ctx context.Context) error {
+		var err error
+		n, err = queryParticipantSway(ctx, x.env.SwaySock, title)
+		return err
+	})
+	return n
+}
+
+func (x *participantInput) waitArmed() participantWindow {
 	x.t.Helper()
 	deadline := time.Now().Add(participantLiveBudget)
-	var last error
 	for {
-		var rect participantRect
-		x.off("sway's tree", func(ctx context.Context) error {
-			rect, last = queryParticipantSway(ctx, x.env.SwaySock, title)
-			return nil
-		})
-		if last == nil {
-			return rect
+		n := x.swayWindow(x.title)
+		if n.found && n.focused && n.otherFocused == "" && n.w > 0 && n.h > 0 &&
+			x.win != nil && x.win.Mapped() && x.win.IsActive() {
+			return n
 		}
 		if time.Now().After(deadline) {
-			x.t.Fatalf("sway never placed window %q: %v", title, last)
+			active, mapped := false, false
+			var ww, wh int
+			if x.win != nil {
+				active, mapped = x.win.IsActive(), x.win.Mapped()
+				ww, wh = x.win.Width(), x.win.Height()
+			}
+			x.t.Fatalf("target %q never became ready: sway %+v; GTK mapped %v active %v size %dx%d",
+				x.title, n, mapped, active, ww, wh)
 		}
-		x.idle(20 * time.Millisecond)
+		x.idle(50 * time.Millisecond)
 	}
 }
 
@@ -423,6 +518,27 @@ func participantMapped(win *gtk.Window) bool {
 	}
 	s := gdk.BaseSurface(surface)
 	return s.Mapped() && s.Width() > 0 && s.Height() > 0
+}
+
+// waitPainted waits until the target has painted two frames, like interaction_live_test's
+// settle: a mapped toplevel with a committed buffer before any click is sent.
+func waitPainted(t *testing.T, win *gtk.Window) {
+	t.Helper()
+	clocker := win.FrameClock()
+	if clocker == nil {
+		t.Fatal("target window has no frame clock")
+	}
+	fc := gdk.BaseFrameClock(clocker)
+	painted := 0
+	handle := fc.ConnectAfterPaint(func() {
+		painted++
+		if painted < 2 {
+			win.QueueDraw()
+		}
+	})
+	defer fc.HandlerDisconnect(handle)
+	win.QueueDraw()
+	waitParticipant(t, "target window to paint two frames", func() bool { return painted >= 2 })
 }
 
 func participantCustomRegion(x int) (*cairo.Region, error) {
@@ -445,8 +561,8 @@ func (x *participantInput) installRegion(win *gtk.Window, participant *Participa
 	x.idle(250 * time.Millisecond)
 }
 
-func queryParticipantSway(ctx context.Context, sock, title string) (participantRect, error) {
-	var zero participantRect
+func queryParticipantSway(ctx context.Context, sock, title string) (participantWindow, error) {
+	var zero participantWindow
 	if sock == "" {
 		return zero, errors.New("no SWAYSOCK of the private sway")
 	}
@@ -463,17 +579,19 @@ func queryParticipantSway(ctx context.Context, sock, title string) (participantR
 		return zero, fmt.Errorf("read sway's tree: %w", err)
 	}
 	pid, count := os.Getpid(), 0
-	var rect participantRect
+	var out participantWindow
 	var walk func(n participantSwayNode)
 	walk = func(n participantSwayNode) {
 		if n.PID == pid && n.Name == title {
 			count++
-			rect = participantRect{
-				x: n.Rect.X + n.WindowRect.X,
-				y: n.Rect.Y + n.WindowRect.Y,
-				w: n.WindowRect.Width,
-				h: n.WindowRect.Height,
-			}
+			out.found = true
+			out.focused = n.Focused
+			out.x = n.Rect.X + n.WindowRect.X
+			out.y = n.Rect.Y + n.WindowRect.Y
+			out.w = n.WindowRect.Width
+			out.h = n.WindowRect.Height
+		} else if n.PID > 0 && n.Focused {
+			out.otherFocused = fmt.Sprintf("pid %d %q", n.PID, n.Name)
 		}
 		for _, child := range n.Nodes {
 			walk(child)
@@ -483,13 +601,10 @@ func queryParticipantSway(ctx context.Context, sock, title string) (participantR
 		}
 	}
 	walk(root)
-	if count != 1 {
+	if count > 1 {
 		return zero, fmt.Errorf("sway has %d windows of pid %d titled %q, want one", count, pid, title)
 	}
-	if rect.w <= 0 || rect.h <= 0 {
-		return zero, fmt.Errorf("sway window %q has empty rect %+v", title, rect)
-	}
-	return rect, nil
+	return out, nil
 }
 
 func startParticipantPass(coord *capture.Coordinator, fn func(context.Context) error) <-chan participantPass {
