@@ -120,6 +120,20 @@ func (c *Controller) HandleTakeover(ev takeover.Event) {
 	c.pauseLocked(tr, pauseReason(ev.Kind))
 }
 
+// Pause pauses a thinking or acting turn as a takeover does (the tray's Pause); Resume continues.
+func (c *Controller) Pause() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	tr := c.cur
+	if tr == nil || tr.phase != phaseAgent || (c.state != core.StateThinking && c.state != core.StateActing) {
+		return
+	}
+	c.pauseLocked(tr, "Paused")
+}
+
 func pauseReason(k takeover.Kind) string {
 	switch k {
 	case takeover.Key:

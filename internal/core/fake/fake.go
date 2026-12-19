@@ -331,8 +331,9 @@ func (c *Controller) Settings() core.Settings {
 // UpdateSettings stores the settings in memory.
 func (c *Controller) UpdateSettings(s core.Settings) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.settings = s
+	c.mu.Unlock()
+	c.bus.Publish(core.Event{Kind: core.EvSettings})
 	return nil
 }
 

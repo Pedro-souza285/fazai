@@ -58,6 +58,7 @@ const (
 	EvConversationReset EventKind = "conversation_reset" // Conversation: new id
 	EvHealth            EventKind = "health"             // Health changed
 	EvModels            EventKind = "models"             // Models: answer to Controller.ListModels
+	EvSettings          EventKind = "settings"           // settings changed (UI, tray or ctl); read Controller.Settings()
 )
 
 // Event is something the UI should render. Only the fields of its Kind are set.
@@ -246,7 +247,8 @@ type Controller interface {
 	CancelListening() // stop voice capture and discard it
 	Submit(text string)
 	Cancel() // stop the current turn now
-	Resume() // continue after a takeover pause
+	Pause()  // pause a thinking or acting turn, as a takeover does (no-op otherwise)
+	Resume() // continue after a pause
 	Answer(approvalID string, allow bool)
 	NewConversation()
 

@@ -155,6 +155,7 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 	old := c.settings
 	c.settings = s
 	c.queueLocked(&persistOp{kind: opSettings, settings: s})
+	c.emitLocked(core.Event{Kind: core.EvSettings})
 	if s.NeedTakeover && !old.NeedTakeover && !c.takeoverOKLocked() {
 		// Requiring takeover now while the watcher is down stops what is acting.
 		c.stopForWatcherLocked(c.takeoverTextLocked())

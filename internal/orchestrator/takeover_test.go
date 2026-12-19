@@ -573,3 +573,37 @@ func TestInterruptedOrFailedEffectReleasesFirst(t *testing.T) {
 		}
 	})
 }
+
+func TestPauseFromTrayPausesLikeATakeover(t *testing.T) {
+	h := newHarness(t)
+	h.c.Pause() // idle: nothing to pause
+	if st := h.c.Status(); st.State == core.StatePaused {
+		t.Fatal("Pause while idle must do nothing")
+	}
+	block := make(chan struct{})
+	defer close(block)
+	h.tools.setBlock("click", block, false)
+	a, _ := h.startTurn("do it")
+	out := h.call(a, "r1", "click")
+	<-h.tools.runs
+	h.untilKind(core.EvStepStarted)
+
+	h.c.Pause()
+	if r := h.result(out); r.err != nil || !r.res.IsError {
+		t.Fatalf("in-flight call must fail on pause: %+v", r)
+	}
+	if st := h.c.Status(); st.State != core.StatePaused {
+		t.Fatalf("state %s", st.State)
+	}
+	eventually(t, "ReleaseAll", func() bool { return h.input.count() == 1 })
+}
+
+func TestUpdateSettingsAnnouncesTheChange(t *testing.T) {
+	h := newHarness(t)
+	s := h.c.Settings()
+	s.Approvals = core.ApproveEverything
+	if err := h.c.UpdateSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	h.untilKind(core.EvSettings)
+}
