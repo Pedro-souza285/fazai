@@ -139,6 +139,14 @@ class FakeElement extends FakeNode {
     this._value = String(value);
   }
 
+  get href() {
+    if (!["a", "area"].includes(this.localName)) {
+      return undefined;
+    }
+    const value = this.getAttribute("href");
+    return value === null ? "" : new URL(value, this.ownerDocument.baseURI).href;
+  }
+
   get labels() {
     if (!["input", "select", "textarea"].includes(this.localName)) {
       return [];
@@ -174,6 +182,11 @@ class FakeDocument extends FakeNode {
         return element.style;
       },
     };
+  }
+
+  get baseURI() {
+    const base = allElements(this).find((element) => element.localName === "base" && element.getAttribute("href"));
+    return base ? new URL(base.getAttribute("href"), "https://fixture.test/").href : "https://fixture.test/";
   }
 
   createElement(tag) {
@@ -450,6 +463,94 @@ test("regression: a reused element with changed label, href or role requires a f
   link.setAttribute("href", "https://example.test/docs");
   link.setAttribute("role", "button");
   assert.throws(() => state.resolve(document, result.snapshot_id, ref), /changed/);
+});
+
+test("regression: hidden ancestors suppress aria-labelledby and associated label text", () => {
+  const { document, body } = makeDocument();
+  const hiddenWrapper = element(document, "div", { hidden: "" });
+  hiddenWrapper.appendChild(element(document, "span", { id: "hidden-labelled" }, "secret aria label"));
+  hiddenWrapper.appendChild(element(document, "label", { for: "hidden-associated" }, "secret associated label"));
+  body.appendChild(hiddenWrapper);
+  body.appendChild(element(document, "input", {
+    "aria-labelledby": "hidden-labelled",
+    "aria-label": "Visible fallback",
+  }));
+  body.appendChild(element(document, "input", { id: "hidden-associated", placeholder: "Visible placeholder" }));
+
+  const result = createSnapshotState().snapshot(document);
+
+  assert.ok(result.text.includes("Visible fallback"));
+  assert.ok(result.text.includes("Visible placeholder"));
+  assert.ok(!result.text.includes("secret aria label"));
+  assert.ok(!result.text.includes("secret associated label"));
+});
+
+test("regression: input type changes invalidate a reused element ref", () => {
+  const { document, body } = makeDocument();
+  const input = element(document, "input", { type: "text", "aria-label": "Token" });
+  body.appendChild(input);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const [ref] = refsIn(result.text);
+
+  input.setAttribute("type", "password");
+
+  assert.throws(() => state.resolve(document, result.snapshot_id, ref), /changed/);
+});
+
+test("regression: base URL changes invalidate a reused link ref", () => {
+  const { document, body } = makeDocument();
+  const base = element(document, "base", { href: "https://one.test/root/" });
+  const link = element(document, "a", { href: "docs" }, "Docs");
+  body.appendChild(base);
+  body.appendChild(link);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const [ref] = refsIn(result.text);
+
+  base.setAttribute("href", "https://two.test/root/");
+
+  assert.throws(() => state.resolve(document, result.snapshot_id, ref), /changed/);
+});
+
+test("regression: ancestor aria-disabled disables descendant controls", () => {
+  const { document, body } = makeDocument();
+  const wrapper = element(document, "div", { "aria-disabled": "true" });
+  wrapper.appendChild(element(document, "button", {}, "Delete"));
+  body.appendChild(wrapper);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const [ref] = refsIn(result.text);
+
+  assert.ok(result.text.includes("[disabled]"));
+  assert.throws(() => state.resolve(document, result.snapshot_id, ref), /element is disabled/);
+});
+
+test("regression: role input is capped and validated and prototype names are not roles", () => {
+  const { document, body } = makeDocument();
+  body.appendChild(element(document, "input", { type: "constructor", "aria-label": "Constructor input" }));
+  body.appendChild(element(document, "div", { role: "button,link", tabindex: "0" }, "Invalid role"));
+  body.appendChild(element(document, "div", { role: `button${"x".repeat(200)}`, tabindex: "0" }, "Long role"));
+
+  const result = createSnapshotState().snapshot(document);
+
+  assert.match(result.text, /@e1 textbox "Constructor input"/);
+  assert.match(result.text, /@e2 clickable "Invalid role"/);
+  assert.ok(!result.text.includes("x".repeat(150)));
+});
+
+test("regression: aria-labelledby input is capped before tokenization", () => {
+  const { document, body } = makeDocument();
+  body.appendChild(element(document, "span", { id: "real-label" }, "real label"));
+  body.appendChild(element(document, "input", {
+    "aria-labelledby": `${"x".repeat(300)} real-label`,
+    "aria-label": "fallback label",
+  }));
+
+  const result = createSnapshotState().snapshot(document);
+
+  assert.ok(result.text.includes("fallback label"));
+  assert.ok(!result.text.includes('@e1 textbox "real label"'));
 });
 
 test("large snapshots are bounded and carry a truncation marker", () => {

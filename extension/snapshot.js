@@ -13,7 +13,10 @@
   const MAX_TEXT_NODES = 64;
   const MAX_NAME_REFERENCES = 8;
   const MAX_LABEL_ELEMENTS = 4;
+  const MAX_LABELLEDBY_CHARS = 256;
+  const MAX_ROLE_CHARS = 80;
   const TRUNCATION_RESERVE = 256;
+  const ROLE_TOKEN = /^[a-z][a-z0-9-]*$/;
 
   const INTERACTIVE_ROLES = new Set([
     "button", "checkbox", "combobox", "link", "listbox", "menuitem", "menuitemcheckbox",
@@ -83,7 +86,7 @@
       if (isInert(element)) throw new Error("element is inert");
       if (isDisabled(element)) throw new Error("element is disabled");
       const target = targetFingerprint(element, document);
-      if (target.role !== entry.role || target.name !== entry.name || target.href !== entry.href) {
+      if (target.role !== entry.role || target.name !== entry.name || target.href !== entry.href || target.type !== entry.type) {
         throw new Error("element changed since snapshot");
       }
       return element;
@@ -135,8 +138,8 @@
         if (interactive.length < MAX_INTERACTIVE) {
           const name = accessibleName(node, document);
           interactive.push({
-            element: node, ref: refForElement(node), role: details.role, name,
-            href: node.getAttribute("href") || "", states: elementStates(node, inert, disabled), depth: frame.depth,
+            element: node, ref: refForElement(node), role: details.role, name, type: inputType(node),
+            href: effectiveHref(node), states: elementStates(node, inert, disabled), depth: frame.depth,
           });
           interactiveEntry = true;
         } else {
@@ -148,7 +151,7 @@
       pushFrame(
         frames, node, frame.depth, frame.inInteractive || details.interactive,
         frame.suppressText || details.interactive || details.role === "heading", inert,
-        frame.disabled || (tag === "fieldset" && disabled),
+        frame.disabled || (tag === "fieldset" && disabled) || ariaTrue(node, "aria-disabled"),
       );
     }
     return { interactive, context, stats };
@@ -274,12 +277,12 @@
   }
 
   function accessibleName(element, document) {
-    const labelledby = (element.getAttribute("aria-labelledby") || "").trim();
+    const labelledby = (element.getAttribute("aria-labelledby") || "").slice(0, MAX_LABELLEDBY_CHARS).trim();
     if (labelledby) {
       const parts = [];
       for (const id of labelledby.split(/\s+/u).slice(0, MAX_NAME_REFERENCES)) {
         const target = document.getElementById(id);
-        const text = target && target !== element ? visibleText(target, MAX_LABEL_CHARS) : "";
+        const text = target && target !== element ? visibleLabelText(target) : "";
         if (text) parts.push(text);
       }
       if (parts.length > 0) return clipText(parts.join(" "), MAX_LABEL_CHARS);
@@ -307,7 +310,7 @@
     function addLabel(label) {
       if (!label || seen.has(label)) return;
       seen.add(label);
-      const text = visibleText(label, MAX_LABEL_CHARS);
+      const text = visibleLabelText(label);
       if (text) parts.push(text);
     }
 
@@ -323,12 +326,21 @@
     return parts.join(" ");
   }
 
+  function visibleLabelText(element) {
+    for (let node = element.parentElement; node; node = node.parentElement) {
+      if (hiddenSelf(node, computedStyle(node))) return "";
+    }
+    return visibleText(element, MAX_LABEL_CHARS);
+  }
+
   function targetFingerprint(element, document) {
-    return { role: elementDetails(element).role, name: accessibleName(element, document), href: element.getAttribute("href") || "" };
+    return { role: elementDetails(element).role, name: accessibleName(element, document), href: effectiveHref(element), type: inputType(element) };
   }
 
   function elementDetails(element, tag = tagName(element)) {
-    const explicit = (element.getAttribute("role") || "").trim().toLowerCase().split(/\s+/u)[0] || "";
+    const rawRole = (element.getAttribute("role") || "").slice(0, MAX_ROLE_CHARS).trim().toLowerCase();
+    const token = rawRole.split(/\s+/u)[0] || "";
+    const explicit = ROLE_TOKEN.test(token) ? token : "";
     const implicit = implicitRole(element, tag);
     const presentation = explicit === "presentation" || explicit === "none";
     const role = explicit && !presentation ? explicit : implicit;
@@ -341,9 +353,13 @@
 
   function implicitRole(element, tag) {
     if ((tag === "a" || tag === "area") && element.hasAttribute("href")) return "link";
-    if (tag === "input") return INPUT_ROLES[inputType(element)] || (inputType(element) === "hidden" ? "" : "textbox");
+    if (tag === "input") {
+      const type = inputType(element);
+      const mapped = Object.hasOwn(INPUT_ROLES, type) ? INPUT_ROLES[type] : "";
+      return mapped || (type === "hidden" ? "" : "textbox");
+    }
     if (/^h[1-6]$/.test(tag)) return "heading";
-    return TAG_ROLES[tag] || "";
+    return Object.hasOwn(TAG_ROLES, tag) ? TAG_ROLES[tag] : "";
   }
 
   function isNativeInteractive(element, tag) {
@@ -411,6 +427,7 @@
   function isDisabled(element) {
     if (element.disabled === true || element.hasAttribute("disabled") || ariaTrue(element, "aria-disabled")) return true;
     for (let node = element.parentElement; node; node = node.parentElement) {
+      if (ariaTrue(node, "aria-disabled")) return true;
       if (tagName(node) === "fieldset" && (node.disabled === true || node.hasAttribute("disabled"))) return true;
     }
     return false;
@@ -422,6 +439,12 @@
   }
 
   function inputType(element) { return tagName(element) === "input" ? (element.getAttribute("type") || element.type || "text").toLowerCase() : ""; }
+
+  function effectiveHref(element) {
+    const tag = tagName(element);
+    return (tag === "a" || tag === "area") && typeof element.href === "string" ? element.href : "";
+  }
+
   function computedStyle(element) { return element.ownerDocument.defaultView.getComputedStyle(element); }
   function tagName(element) { return element.localName.toLowerCase(); }
   function ariaTrue(element, name) { return (element.getAttribute(name) || "").toLowerCase() === "true"; }
