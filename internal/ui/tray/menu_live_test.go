@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"os"
@@ -66,7 +67,7 @@ func privateTrayBus(t *testing.T) *dbus.Conn {
 		t.Fatalf("private bus socket %q must be a real unix socket (mode %v)", path, info.Mode())
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid != uint32(os.Getuid()) {
+	if !ok || int(st.Uid) != os.Getuid() {
 		t.Fatalf("private bus socket %q is not owned by uid %d", path, os.Getuid())
 	}
 
@@ -77,7 +78,7 @@ func privateTrayBus(t *testing.T) *dbus.Conn {
 		t.Fatalf("connect private tray bus: %v", err)
 	}
 	var names []string
-	if err := conn.BusObject().Call("org.freedesktop.DBus.ListNames", 0).Store(&names); err != nil {
+	if err := trayCall(conn.BusObject(), "org.freedesktop.DBus.ListNames").Store(&names); err != nil {
 		_ = conn.Close()
 		t.Fatalf("list private bus names: %v", err)
 	}
@@ -107,13 +108,16 @@ func validTrayBusGUID(guid string) bool {
 
 func TestLiveTrayMenuIntrospectionAndProperties(t *testing.T) {
 	conn := privateTrayBus(t)
+	if _, err := exportMenu(conn, Snapshot{State: core.StateIdle}, nil); err == nil {
+		t.Fatal("exportMenu accepted a nil action callback")
+	}
 	if _, err := exportMenu(conn, Snapshot{State: core.StateIdle}, func(Action) {}); err != nil {
 		t.Fatalf("exportMenu: %v", err)
 	}
 	obj := trayMenuObject(conn)
 
 	var text string
-	if err := obj.Call("org.freedesktop.DBus.Introspectable.Introspect", 0).Store(&text); err != nil {
+	if err := trayCall(obj, "org.freedesktop.DBus.Introspectable.Introspect").Store(&text); err != nil {
 		t.Fatalf("Introspect: %v", err)
 	}
 	var node introspect.Node
@@ -126,7 +130,7 @@ func TestLiveTrayMenuIntrospectionAndProperties(t *testing.T) {
 	assertIntrospectionProperties(t, iface)
 
 	var props map[string]dbus.Variant
-	if err := obj.Call("org.freedesktop.DBus.Properties.GetAll", 0, menuInterface).Store(&props); err != nil {
+	if err := trayCall(obj, "org.freedesktop.DBus.Properties.GetAll", menuInterface).Store(&props); err != nil {
 		t.Fatalf("Properties.GetAll: %v", err)
 	}
 	assertVariantValue(t, props, "Version", uint32(3))
@@ -134,7 +138,7 @@ func TestLiveTrayMenuIntrospectionAndProperties(t *testing.T) {
 	assertVariantValue(t, props, "Status", "normal")
 	assertVariantValue(t, props, "IconThemePath", []string{})
 
-	err := obj.Call("org.freedesktop.DBus.Properties.Set", 0, menuInterface, "Status", dbus.MakeVariant("broken")).Err
+	err := trayCall(obj, "org.freedesktop.DBus.Properties.Set", menuInterface, "Status", dbus.MakeVariant("broken")).Err
 	if err == nil {
 		t.Fatal("read-only Status property accepted Set")
 	}
@@ -195,10 +199,10 @@ func TestLiveTrayMenuLayoutAndPropertyFilters(t *testing.T) {
 	if leaf.ID != int32(ToggleYolo) || len(leaf.Children) != 0 {
 		t.Fatalf("leaf layout = %#v, want id 5 with no children", leaf)
 	}
-	if call := obj.Call(menuInterface+".GetLayout", 0, int32(99), int32(-1), []string{}); call.Err == nil {
+	if call := trayCall(obj, menuInterface+".GetLayout", int32(99), int32(-1), []string{}); call.Err == nil {
 		t.Fatal("GetLayout accepted an unknown parent id")
 	}
-	if call := obj.Call(menuInterface+".GetLayout", 0, int32(0), int32(-2), []string{}); call.Err == nil {
+	if call := trayCall(obj, menuInterface+".GetLayout", int32(0), int32(-2), []string{}); call.Err == nil {
 		t.Fatal("GetLayout accepted recursionDepth -2")
 	}
 }
@@ -235,17 +239,30 @@ func TestLiveTrayMenuGroupPropertiesAndErrors(t *testing.T) {
 	if value.Value() != int32(0) {
 		t.Fatalf("toggle-state = %#v, want int32(0)", value.Value())
 	}
-	if got := callMenuProperty(t, obj, int32(Talk), "enabled").Value(); got != true {
-		t.Fatalf("default enabled = %#v, want true", got)
+	defaults := []struct {
+		name string
+		want any
+	}{
+		{name: "type", want: "standard"},
+		{name: "enabled", want: true},
+		{name: "visible", want: true},
+		{name: "icon-name", want: ""},
+		{name: "icon-data", want: []byte{}},
+		{name: "shortcut", want: [][]string{}},
+		{name: "toggle-type", want: ""},
+		{name: "toggle-state", want: int32(-1)},
+		{name: "children-display", want: ""},
 	}
-	if got := callMenuProperty(t, obj, int32(Talk), "visible").Value(); got != true {
-		t.Fatalf("default visible = %#v, want true", got)
+	for _, tt := range defaults {
+		if got := callMenuProperty(t, obj, int32(Talk), tt.name).Value(); !reflect.DeepEqual(got, tt.want) {
+			t.Fatalf("default %s = %#v, want %#v", tt.name, got, tt.want)
+		}
 	}
-	if got := callMenuProperty(t, obj, int32(Talk), "type").Value(); got != "standard" {
-		t.Fatalf("default type = %#v, want standard", got)
+	if got := callMenuProperty(t, obj, 0, "children-display").Value(); got != "submenu" {
+		t.Fatalf("root children-display = %#v, want submenu", got)
 	}
-	assertDBusInvalidArgs(t, obj.Call(menuInterface+".GetProperty", 0, int32(99), "label").Err)
-	assertDBusInvalidArgs(t, obj.Call(menuInterface+".GetProperty", 0, int32(Talk), "missing").Err)
+	assertDBusInvalidArgs(t, trayCall(obj, menuInterface+".GetProperty", int32(99), "label").Err)
+	assertDBusInvalidArgs(t, trayCall(obj, menuInterface+".GetProperty", int32(Talk), "missing").Err)
 }
 
 func TestLiveTrayMenuEvents(t *testing.T) {
@@ -264,7 +281,7 @@ func TestLiveTrayMenuEvents(t *testing.T) {
 	callMenuEvent(t, obj, int32(TypeRequest), "hovered")
 	callMenuEvent(t, obj, int32(PauseResume), "clicked")
 	assertNoMenuAction(t, actions)
-	assertDBusInvalidArgs(t, obj.Call(menuInterface+".Event", 0, int32(99), "clicked", dbus.MakeVariant(""), uint32(1)).Err)
+	assertDBusInvalidArgs(t, trayCall(obj, menuInterface+".Event", int32(99), "clicked", dbus.MakeVariant(""), uint32(1)).Err)
 
 	if err := menu.update(Snapshot{State: core.StateThinking}); err != nil {
 		t.Fatalf("update thinking: %v", err)
@@ -276,7 +293,7 @@ func TestLiveTrayMenuEvents(t *testing.T) {
 		{ID: 99, EventID: "clicked", Data: dbus.MakeVariant(""), Timestamp: 5},
 	}
 	var idErrors []int32
-	if err := obj.Call(menuInterface+".EventGroup", 0, events).Store(&idErrors); err != nil {
+	if err := trayCall(obj, menuInterface+".EventGroup", events).Store(&idErrors); err != nil {
 		t.Fatalf("EventGroup: %v", err)
 	}
 	if !reflect.DeepEqual(idErrors, []int32{99}) {
@@ -296,17 +313,17 @@ func TestLiveTrayMenuAboutToShow(t *testing.T) {
 
 	for _, id := range []int32{0, int32(Talk)} {
 		var needUpdate bool
-		if err := obj.Call(menuInterface+".AboutToShow", 0, id).Store(&needUpdate); err != nil {
+		if err := trayCall(obj, menuInterface+".AboutToShow", id).Store(&needUpdate); err != nil {
 			t.Fatalf("AboutToShow(%d): %v", id, err)
 		}
 		if needUpdate {
 			t.Fatalf("AboutToShow(%d) requested an update for an immutable current menu", id)
 		}
 	}
-	assertDBusInvalidArgs(t, obj.Call(menuInterface+".AboutToShow", 0, int32(99)).Err)
+	assertDBusInvalidArgs(t, trayCall(obj, menuInterface+".AboutToShow", int32(99)).Err)
 
 	var updatesNeeded, idErrors []int32
-	err := obj.Call(menuInterface+".AboutToShowGroup", 0, []int32{0, int32(Talk), 99}).Store(&updatesNeeded, &idErrors)
+	err := trayCall(obj, menuInterface+".AboutToShowGroup", []int32{0, int32(Talk), 99}).Store(&updatesNeeded, &idErrors)
 	if err != nil {
 		t.Fatalf("AboutToShowGroup: %v", err)
 	}
@@ -431,6 +448,13 @@ func trayMenuObject(conn *dbus.Conn) dbus.BusObject {
 	return conn.Object(conn.Names()[0], menuPath)
 }
 
+// trayCall bounds every live-bus method call so a broken export cannot hang the test binary.
+func trayCall(obj dbus.BusObject, method string, args ...any) *dbus.Call {
+	ctx, cancel := context.WithTimeout(context.Background(), trayLiveTimeout)
+	defer cancel()
+	return obj.CallWithContext(ctx, method, 0, args...)
+}
+
 func introspectionInterface(t *testing.T, node *introspect.Node, name string) introspect.Interface {
 	t.Helper()
 	for _, iface := range node.Interfaces {
@@ -541,7 +565,7 @@ func callMenuLayout(t *testing.T, obj dbus.BusObject, parent, depth int32, names
 	if names == nil {
 		names = []string{}
 	}
-	if err := obj.Call(menuInterface+".GetLayout", 0, parent, depth, names).Store(&rev, &layout); err != nil {
+	if err := trayCall(obj, menuInterface+".GetLayout", parent, depth, names).Store(&rev, &layout); err != nil {
 		t.Fatalf("GetLayout(%d,%d,%q): %v", parent, depth, names, err)
 	}
 	return rev, layout
@@ -565,7 +589,7 @@ func callMenuGroupProperties(t *testing.T, obj dbus.BusObject, ids []int32, name
 		names = []string{}
 	}
 	var rows []menuPropsRow
-	if err := obj.Call(menuInterface+".GetGroupProperties", 0, ids, names).Store(&rows); err != nil {
+	if err := trayCall(obj, menuInterface+".GetGroupProperties", ids, names).Store(&rows); err != nil {
 		t.Fatalf("GetGroupProperties(%v,%q): %v", ids, names, err)
 	}
 	return rows
@@ -574,7 +598,7 @@ func callMenuGroupProperties(t *testing.T, obj dbus.BusObject, ids []int32, name
 func callMenuProperty(t *testing.T, obj dbus.BusObject, id int32, name string) dbus.Variant {
 	t.Helper()
 	var value dbus.Variant
-	if err := obj.Call(menuInterface+".GetProperty", 0, id, name).Store(&value); err != nil {
+	if err := trayCall(obj, menuInterface+".GetProperty", id, name).Store(&value); err != nil {
 		t.Fatalf("GetProperty(%d,%q): %v", id, name, err)
 	}
 	return value
@@ -582,7 +606,7 @@ func callMenuProperty(t *testing.T, obj dbus.BusObject, id int32, name string) d
 
 func callMenuEvent(t *testing.T, obj dbus.BusObject, id int32, eventID string) {
 	t.Helper()
-	if err := obj.Call(menuInterface+".Event", 0, id, eventID, dbus.MakeVariant(""), uint32(1)).Err; err != nil {
+	if err := trayCall(obj, menuInterface+".Event", id, eventID, dbus.MakeVariant(""), uint32(1)).Err; err != nil {
 		t.Fatalf("Event(%d,%q): %v", id, eventID, err)
 	}
 }
@@ -602,7 +626,10 @@ func assertDBusInvalidArgs(t *testing.T, err error) {
 func assertMenuAction(t *testing.T, actions <-chan Action, want Action) {
 	t.Helper()
 	select {
-	case got := <-actions:
+	case got, ok := <-actions:
+		if !ok {
+			t.Fatal("action channel closed")
+		}
 		if got != want {
 			t.Fatalf("action = %v, want %v", got, want)
 		}
@@ -614,7 +641,10 @@ func assertMenuAction(t *testing.T, actions <-chan Action, want Action) {
 func assertNoMenuAction(t *testing.T, actions <-chan Action) {
 	t.Helper()
 	select {
-	case got := <-actions:
+	case got, ok := <-actions:
+		if !ok {
+			t.Fatal("action channel closed")
+		}
 		t.Fatalf("unexpected action %v", got)
 	case <-time.After(50 * time.Millisecond):
 	}
@@ -623,7 +653,10 @@ func assertNoMenuAction(t *testing.T, actions <-chan Action) {
 func receiveMenuSignal(t *testing.T, signals <-chan *dbus.Signal) *dbus.Signal {
 	t.Helper()
 	select {
-	case sig := <-signals:
+	case sig, ok := <-signals:
+		if !ok {
+			t.Fatal("signal channel closed")
+		}
 		return sig
 	case <-time.After(trayLiveTimeout):
 		t.Fatal("timed out waiting for menu signal")
@@ -634,7 +667,10 @@ func receiveMenuSignal(t *testing.T, signals <-chan *dbus.Signal) *dbus.Signal {
 func assertNoMenuSignal(t *testing.T, signals <-chan *dbus.Signal) {
 	t.Helper()
 	select {
-	case sig := <-signals:
+	case sig, ok := <-signals:
+		if !ok {
+			t.Fatal("signal channel closed")
+		}
 		t.Fatalf("unexpected menu signal %s body %#v", sig.Name, sig.Body)
 	case <-time.After(50 * time.Millisecond):
 	}
