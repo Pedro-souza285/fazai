@@ -85,9 +85,9 @@ type Delta struct {
 	Text string
 }
 
-// AssistantText is the complete text of one assistant message from the stream, delivered after
-// that message's deltas. Consumers that already accumulated deltas can ignore it unless Replace
-// is set, which means the streamed deltas diverged from the final text and the final text wins.
+// AssistantText is the complete text so far of one assistant message (by message ID), delivered
+// after the deltas it reconciles. Consumers that already accumulated deltas can ignore it unless
+// Replace is set, which means the streamed deltas diverged from the final text and Text wins.
 type AssistantText struct {
 	ID      string
 	Text    string
