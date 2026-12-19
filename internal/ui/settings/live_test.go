@@ -3,6 +3,7 @@ package settings
 import (
 	"errors"
 	"image/color"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -420,6 +421,35 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireText(t, c, p, "picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
 
+	// A catalog that shrinks while the selection has no listed ID still clamps paging into
+	// the new page range instead of keeping a stale page index.
+	activate(t, w, "next model page", p.picker.next)
+	activate(t, w, "next model page", p.picker.next)
+	if p.picker.page != 2 {
+		t.Fatalf("paging before the catalog shrink left page %d, want 2", p.picker.page)
+	}
+	small := pickerModels(3)
+	p.st.cat.pending[core.AgentClaude] = true
+	applyModels(p, core.AgentClaude, "", small...)
+	w.Settle()
+	if p.picker.page != 0 {
+		t.Errorf("catalog shrink kept stale page %d, want clamped 0", p.picker.page)
+	}
+	requireRowCount(t, p, len(small))
+	if got, want := p.picker.pageLabel.Text(), copybook.SettingsModelsPage(1, 1); got != want {
+		t.Errorf("shrunk catalog page label %q, want %q", got, want)
+	}
+	p.st.cat.pending[core.AgentClaude] = true
+	applyModels(p, core.AgentClaude, "", huge...)
+	w.Settle()
+	if p.picker.page != 0 {
+		t.Errorf("restored catalog page %d, want 0", p.picker.page)
+	}
+	requireRowCount(t, p, pickerPageSize)
+	if got, want := p.picker.catalogStatus.Text(), copybook.SettingsModelsCount(len(huge)); got != want {
+		t.Errorf("restored catalog status %q, want %q", got, want)
+	}
+
 	// A saved model absent from the returned vision list stays until another choice; picking
 	// a listed row replaces it by ID, enables Save, reuses the row widget and keeps focus.
 	row := modelRow(t, p, "vision-02")
@@ -455,6 +485,14 @@ func testLiveSettingsPicker(t *testing.T) {
 	if got := modelRow(t, p, "vision-02"); got != row || !row.btn.IsFocus() {
 		t.Error("a repaint replaced the selected row or moved focus")
 	}
+	pageBefore, viewBefore := p.picker.page, p.picker.view
+	p.st.form.Model = "vision-03"
+	p.render()
+	if p.picker.page != pageBefore || !reflect.DeepEqual(p.picker.view, viewBefore) {
+		t.Error("a pure repaint rewrote the picker page or cached view")
+	}
+	requireModelPressed(t, p, "vision-02")
+	p.st.form.Model = "vision-02"
 	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "Claude Code isn't logged in"}})
 	requireRequests(t, ctl, core.AgentClaude)
 
@@ -665,11 +703,18 @@ func testLiveSettingsPicker(t *testing.T) {
 		t.Errorf("Codex catalog status %q, want %q", got, want)
 	}
 
-	// OpenCode has no effort control; the value is only hidden and comes back with Claude.
+	// OpenCode has no effort control; a focused effort segment hands focus to the agent
+	// choice when the row hides, and the value comes back with Claude.
+	if !segment(t, p.effort, "high").GrabFocus() {
+		t.Fatal("the effort segment did not take focus")
+	}
 	press(t, w, "OpenCode agent", p.agent, string(core.AgentOpenCode))
 	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
 	if p.effortRow.Visible() || p.effortSep.Visible() {
 		t.Error("OpenCode left the effort row or its separator visible")
+	}
+	if !p.agent.buttons[0].IsFocus() {
+		t.Error("hiding the focused effort row did not hand focus to the agent choice")
 	}
 	requireRowCount(t, p, 0)
 	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsLoading) {
