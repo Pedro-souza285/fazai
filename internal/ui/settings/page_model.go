@@ -15,14 +15,15 @@ type state struct {
 	ctl     core.Controller
 	applied func(core.Settings)
 
-	form        *Form  // nil until the first open
-	failed      string // the last refused save's error, kept while its drafts are: until a save, discard or a clean form
-	saved       bool   // the last save wrote (the header says Applied); any edit or reopen clears it
-	notice      string // the latest EvNotice, whatever it is about, until dismissed
-	hex         string // Health.Hex: "" while Hex is fine
-	agentHealth string // Health.Claude: the saved agent's check ("" = fine); applies to no other agent
-	closed      bool
-	cat         catalog // model lists fetched on demand and the search query
+	form           *Form          // nil until the first open
+	failed         string         // the last refused save's error, kept while its drafts are: until a save, discard or a clean form
+	saved          bool           // the last save wrote (the header says Applied); any edit or reopen clears it
+	notice         string         // the latest EvNotice, whatever it is about, until dismissed
+	hex            string         // Health.Hex: "" while Hex is fine
+	agentHealth    string         // Health.Claude from the latest check ("" = fine)
+	agentHealthFor core.AgentKind // the agent that check belongs to
+	closed         bool
+	cat            catalog // model lists fetched on demand and the search query
 }
 
 // open hydrates the form on the first call and later rebases it on the controller's current
@@ -38,8 +39,9 @@ func (s *state) open() bool {
 		s.form = newForm(fresh)
 		h := s.ctl.Status().Health
 		s.hex, s.agentHealth = h.Hex, h.Claude
+		s.agentHealthFor = effectiveAgent(fresh.Agent)
 	} else {
-		s.form.rebase(fresh)
+		s.rebaseForm(fresh)
 	}
 	s.saved = false
 	s.dropStaleFailure()
@@ -76,7 +78,7 @@ func (s *state) save() {
 		return
 	}
 	if s.ctl != nil {
-		s.form.rebase(s.ctl.Settings())
+		s.rebaseForm(s.ctl.Settings())
 	}
 	if !s.form.Dirty() {
 		s.dropStaleFailure()
@@ -94,7 +96,9 @@ func (s *state) discard() {
 	if s.closed || s.form == nil {
 		return
 	}
+	before := s.agent()
 	s.form.Reset()
+	s.clearQueryForAgentChange(before)
 	s.failed, s.saved = "", false
 }
 
@@ -112,11 +116,16 @@ func (s *state) apply(ev core.Event) bool {
 		s.notice = ev.Text
 		return true
 	case core.EvHealth:
-		if ev.Health == nil || (ev.Health.Hex == s.hex && ev.Health.Claude == s.agentHealth) {
+		if ev.Health == nil {
+			return false
+		}
+		healthFor := s.healthAgent()
+		if ev.Health.Hex == s.hex && ev.Health.Claude == s.agentHealth && healthFor == s.agentHealthFor {
 			return false
 		}
 		s.hex = ev.Health.Hex
 		s.agentHealth = ev.Health.Claude
+		s.agentHealthFor = healthFor
 		return true
 	case core.EvModels:
 		return s.applyModels(ev.Models)
@@ -124,7 +133,11 @@ func (s *state) apply(ev core.Event) bool {
 		if s.ctl == nil || s.form == nil {
 			return false
 		}
-		s.form.rebase(s.ctl.Settings())
+		fresh := s.ctl.Settings()
+		if sameSettings(fresh, s.form.base) {
+			return false
+		}
+		s.rebaseForm(fresh)
 		s.saved = false
 		s.dropStaleFailure()
 		return true
@@ -132,8 +145,17 @@ func (s *state) apply(ev core.Event) bool {
 	return false
 }
 
-// setAgent picks the draft agent; a real switch clears the draft model. It reports whether
-// anything in the selection changed.
+// agent is the effective draft agent; the empty setting is Claude. Before the first open —
+// and after close — there is none.
+func (s *state) agent() core.AgentKind {
+	if s.closed || s.form == nil {
+		return ""
+	}
+	return effectiveAgent(s.form.Agent)
+}
+
+// setAgent picks the draft agent; a real switch clears the draft model and the model search.
+// It reports whether anything in the selection changed.
 func (s *state) setAgent(a core.AgentKind) bool {
 	if s.closed || s.form == nil {
 		return false
@@ -143,6 +165,7 @@ func (s *state) setAgent(a core.AgentKind) bool {
 	if effectiveAgent(s.form.Agent) == beforeAgent && s.form.Model == beforeModel {
 		return false
 	}
+	s.clearQueryForAgentChange(beforeAgent)
 	s.edited()
 	return true
 }
@@ -163,6 +186,41 @@ func (s *state) effortVisible() bool {
 		return false
 	}
 	return EffortSupported(s.form.Agent)
+}
+
+// sameSettings compares the effective settings: the empty agent and explicit Claude are the
+// same choice, even though the snapshot may keep either spelling.
+func sameSettings(a, b core.Settings) bool {
+	a.Agent = effectiveAgent(a.Agent)
+	b.Agent = effectiveAgent(b.Agent)
+	return a == b
+}
+
+// rebaseForm moves the draft onto fresh settings. If that changes the visible agent, the
+// model search starts over for it.
+func (s *state) rebaseForm(fresh core.Settings) {
+	before := s.agent()
+	s.form.rebase(fresh)
+	s.clearQueryForAgentChange(before)
+}
+
+// clearQueryForAgentChange clears the search when the draft agent after an operation differs
+// from before. The query is deliberately not per-agent: returning to an agent starts empty.
+func (s *state) clearQueryForAgentChange(before core.AgentKind) {
+	if s.agent() != before && s.cat.query != "" {
+		s.cat.setQuery("")
+	}
+}
+
+// healthAgent is the agent in the latest settings snapshot the form knows. Using its base
+// rather than live memory keeps a health reply that was queued before an external agent switch
+// with the agent it checked. Before the first open there is no such snapshot, so use the
+// controller's current one.
+func (s *state) healthAgent() core.AgentKind {
+	if s.form != nil {
+		return effectiveAgent(s.form.base.Agent)
+	}
+	return s.savedAgent()
 }
 
 // savedAgent is the agent in the controller's current settings — the one Health.Claude
