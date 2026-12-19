@@ -349,6 +349,11 @@ func setTextDef() *toolDef {
 			if !hasState(node.States, "editable") {
 				return Prepared{}, fmt.Errorf("tools: set_text: ref %d (%s) is not editable", node.Ref, nodeSummary(node))
 			}
+			// Some toolkits mark a locked field editable and read-only at once: refuse it before
+			// any pulse or approval, as the backend would only fail after both.
+			if hasState(node.States, "read-only") {
+				return Prepared{}, fmt.Errorf("tools: set_text: ref %d (%s) is read-only", node.Ref, nodeSummary(node))
+			}
 			text := argStr(args, "text")
 			target := r.resolveNodeTarget(ctx, node)
 			display := elementDisplay(node, argStr(args, "label"))

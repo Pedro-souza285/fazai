@@ -565,6 +565,38 @@ func TestA11yDisabledStateRejected(t *testing.T) {
 	}
 }
 
+func TestA11yReadOnlyEditableRejectedBeforeAnyEffect(t *testing.T) {
+	d := newA11yDeps(t)
+	var acted []string
+	d.wrap.inner = &customA11y{
+		onSet: func(id string, ref int, text string) error {
+			acted = append(acted, fmt.Sprintf("set:%d:%s", ref, text))
+			return nil
+		},
+	}
+	d.wrap.snapFn = func(_ context.Context, _ desktop.A11yQuery) (desktop.A11ySnapshot, error) {
+		return desktop.A11ySnapshot{
+			ID: "snap-ro", App: "app", Window: "win", PID: 42,
+			Nodes: []desktop.A11yNode{
+				{Ref: 1, Parent: -1, Role: "entry", Name: "Locked", States: []string{"editable", "read-only"}, Bounds: desktop.Rect{X: 10, Y: 10, W: 200, H: 30}},
+			},
+		}, nil
+	}
+	d.run(t, "elements", `{}`)
+	_, err := d.reg.Prepare(context.Background(), "set_text", json.RawMessage(`{"snapshot":"snap-ro","ref":1,"text":"x"}`))
+	if err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("got err %v, want a read-only error", err)
+	}
+	if len(acted) != 0 {
+		t.Fatalf("a read-only element must not be written: %v", acted)
+	}
+	for _, l := range d.r.lines() {
+		if strings.HasPrefix(l, "pulse") {
+			t.Fatalf("a read-only element must not pulse: %v", d.r.lines())
+		}
+	}
+}
+
 func TestA11yStaleSupersededAndResetRejected(t *testing.T) {
 	t.Run("stale snapshot id at Prepare", func(t *testing.T) {
 		d := newA11yDeps(t)
