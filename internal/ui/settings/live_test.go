@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
@@ -54,19 +55,13 @@ func claudeModels() []core.ModelInfo {
 }
 
 // TestLiveSettings drives the real page through its widgets in the private sway of
-// live-outputs.sh settings: two same-thread chapters, the page itself and the picker.
-func TestLiveSettings(t *testing.T) {
-	t.Run("page", testLiveSettings)
-	t.Run("picker", testLiveSettingsPicker)
-}
-
-// testLiveSettings: hydration without a write, select on press (gesture signal) and
+// live-outputs.sh settings: hydration without a write, select on press (gesture signal) and
 // by keyboard with exactly one segment pressed, a refused draft kept across a
 // reopen, a refused controller write, the retry applying once, overlay and HUD edge saved
 // with Enter, the Setup link, notices, a 540 wide page under a very long notice and the
 // close. Five frames are captured across both appearances, each with positive pixel
 // checks; every other state is asserted on widgets.
-func testLiveSettings(t *testing.T) {
+func TestLiveSettings(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 
 	base := core.DefaultSettings()
@@ -349,12 +344,12 @@ func testLiveSettings(t *testing.T) {
 	}
 }
 
-// testLiveSettingsPicker drives the agent picker itself: a held loading answer, a pure
-// repaint, a huge catalog in bounded pages, uninterrupted focus, search, cross-page keyboard
-// movement through the list's own key controller, retry, per-agent status, effort hiding,
-// discard and clean reopen, a provider/model ID save with health updates, a light 2x frame
-// and a narrow frame. No desktop input is injected.
-func testLiveSettingsPicker(t *testing.T) {
+// TestLiveSettingsPicker drives the agent picker itself in its own settings test process:
+// a held loading answer, a pure repaint, a huge catalog in bounded pages, uninterrupted
+// focus, search, cross-page keyboard movement through the list's own key controller, retry,
+// per-agent status, effort hiding, discard and clean reopen, a provider/model ID save with
+// health updates, a light 2x frame and a narrow frame. No desktop input is injected.
+func TestLiveSettingsPicker(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 
 	base := core.DefaultSettings()
@@ -966,11 +961,13 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
 }
 
-// modelListChildren lists the model list's direct children in widget-tree order.
-func modelListChildren(p *Page) []gtk.Widgetter {
-	var out []gtk.Widgetter
+// modelListChildren lists the native identities of the model list's direct children in
+// widget-tree order. gotk4 wraps a native widget again on each FirstChild/NextSibling call,
+// so wrapper addresses cannot compare tree identity.
+func modelListChildren(p *Page) []uintptr {
+	var out []uintptr
 	for c := p.picker.list.FirstChild(); c != nil; c = gtk.BaseWidget(c).NextSibling() {
-		out = append(out, c)
+		out = append(out, coreglib.BaseObject(c).Native())
 	}
 	return out
 }
