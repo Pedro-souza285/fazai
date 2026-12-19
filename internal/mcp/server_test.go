@@ -633,7 +633,9 @@ func TestModelSessionFieldIgnored(t *testing.T) {
 
 func TestOversizeMessage(t *testing.T) {
 	c, _, _ := newClient(t, &fakeProxy{})
-	big := `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("x", MaxMessageBytes) + `"}`
+	// Oversize beyond a full fragment so the read loop must drain past the
+	// limit before finding the terminating newline.
+	big := `{"jsonrpc":"2.0","id":1,"method":"ping","pad":"` + strings.Repeat("x", MaxMessageBytes+(128<<10)) + `"}`
 	c.sendRaw(t, big)
 	if r := c.recv(t); r.Error == nil || r.Error.Code != codeInvalidRequest || string(r.ID) != "null" {
 		t.Fatalf("oversize error = %+v id %s", r.Error, r.ID)
