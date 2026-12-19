@@ -394,3 +394,14 @@ func TestLinuxExecutorNoVirtualInput(t *testing.T) {
 func fmtSprintf(format string, args ...any) string { return fmt.Sprintf(format, args...) }
 
 func sscanf(s, format string, args ...any) (int, error) { return fmt.Sscanf(s, format, args...) }
+
+func TestScrollRejectsStepsThatWouldOverflow(t *testing.T) {
+	t.Setenv("WAYLAND_DISPLAY", filepath.Join(t.TempDir(), "missing")) // must fail before connecting
+	e := newTestExecutor()
+	for _, n := range []int{1 << 20, -(1 << 20)} {
+		err := e.Scroll(context.Background(), desktop.Point{X: 1, Y: 1}, 0, n)
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("steps %d: %v", n, err)
+		}
+	}
+}

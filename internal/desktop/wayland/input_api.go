@@ -152,6 +152,12 @@ func (e *Input) Drag(ctx context.Context, from, to desktop.Point) error {
 
 // Scroll moves to p and scrolls: positive dy down, positive dx right (Wayland's own convention).
 func (e *Input) Scroll(ctx context.Context, p desktop.Point, dx, dy int) error {
+	// axis values travel as signed 24.8 fixed point; reject what would saturate or wrap.
+	for _, steps := range []int{dx, dy} {
+		if delta := float64(steps) * scrollStepValue * 256; delta < math.MinInt32 || delta > math.MaxInt32 {
+			return fmt.Errorf("wayland: scroll steps %d out of range", steps)
+		}
+	}
 	return e.run(ctx, func() error {
 		ptr, err := e.moveTo(ctx, p)
 		if err != nil {
