@@ -1,4 +1,7 @@
 GO ?= go
+# One set of build flags for every target: -trimpath is part of Go's cache key, so vet, test and
+# build share the cached gotk4 objects instead of compiling them twice (issue #1).
+export GOFLAGS += -trimpath
 PKGS := ./...
 RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/... ./internal/desktop/atspi/... ./internal/health/... ./internal/desktop/wayland/...
 
@@ -22,7 +25,7 @@ race:
 	CGO_ENABLED=1 $(GO) test -race -count=1 $$pk
 
 build:
-	$(GO) build -trimpath -ldflags "-s -w -X main.version=$$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o bin/fazai ./cmd/fazai
+	$(GO) build -ldflags "-s -w -X main.version=$$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o bin/fazai ./cmd/fazai
 
 run-demo: build
 	./bin/fazai --demo
