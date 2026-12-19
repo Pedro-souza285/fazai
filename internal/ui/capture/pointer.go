@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"errors"
 )
 
 // PointerHandler is one surface's pass-through participant. The coordinator
@@ -22,6 +23,11 @@ type ptrBarrier struct {
 	pending  int
 	finished bool
 	err      error
+	// batch is true while the dispatched enrollment pass has not run yet.
+	// The pass holds one pending reservation until then, so no acknowledgment
+	// can finish the barrier before every registered participant is enrolled,
+	// and registrations in that window wait for the batch instead of pushing.
+	batch bool
 }
 
 func newPtrBarrier() *ptrBarrier {
@@ -56,7 +62,7 @@ type ptrSlot struct {
 // HideForCapture and needs no compositor roundtrip: every changed mapped
 // surface acknowledges individually. It must be called off the UI main
 // loop; fn should observe ctx when it may block.
-func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) error {
+func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -69,16 +75,31 @@ func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) error {
 	c.ptrActive++
 	if c.ptrActive == 1 {
 		c.ptrSession = newPtrBarrier()
+		c.ptrSession.batch = true
+		c.ptrSession.pending = 1 // the batch reservation, released at enrollment
 	}
 	session := c.ptrSession
 	start := c.ptrActive == 1
 	c.mu.Unlock()
 
+	// The release is deferred so even a panicking fn cannot wedge the
+	// coordinator. Its failure joins any earlier one instead of being
+	// swallowed, unless it is already represented.
+	defer func() {
+		relErr := c.releasePointer(ctx)
+		switch {
+		case relErr == nil:
+		case retErr == nil:
+			retErr = relErr
+		case !errors.Is(retErr, relErr):
+			retErr = errors.Join(retErr, relErr)
+		}
+	}()
+
 	if start {
 		c.dispatch(func() { c.suppressPass(session) })
 	}
 
-	var retErr error
 	select {
 	case <-session.ready:
 		if session.err != nil {
@@ -109,11 +130,6 @@ func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) error {
 			retErr = ErrShutdown
 		}
 	}
-
-	relErr := c.releasePointer(ctx)
-	if retErr == nil {
-		retErr = relErr
-	}
 	return retErr
 }
 
@@ -141,6 +157,8 @@ func (c *Coordinator) suppressPass(session *ptrBarrier) {
 		handler, done := c.pushLocked(state, session)
 		pushes = append(pushes, push{handler, done})
 	}
+	session.batch = false
+	session.pending-- // release the dispatch reservation
 	if session.pending == 0 {
 		session.finishLocked()
 	}
@@ -179,10 +197,22 @@ func (c *Coordinator) releasePointer(ctx context.Context) error {
 	case <-rs.ready:
 		return rs.err
 	case <-ctx.Done():
-		return nil
 	case <-c.done:
-		return nil
 	}
+	// The wait was cut short: a barrier that still settled in time reports
+	// its failure; otherwise the interruption itself is the result.
+	select {
+	case <-rs.ready:
+		return rs.err
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.isClosed() {
+		return ErrShutdown
+	}
+	return nil
 }
 
 // restorePass runs on the UI main loop. A pass that finds suppression active
@@ -267,8 +297,12 @@ func (c *Coordinator) consumeSlotLocked(state *surfaceState, slot *ptrSlot, err 
 
 // SetPointerHandler registers, replaces or removes (nil) the surface's
 // pass-through participant. It runs on the UI main thread; removal is
-// idempotent. When suppression is already in effect a fresh handler is
-// invoked with the current intent before SetPointerHandler returns, so a
+// idempotent. Replacing or removing the handler retires the surface's
+// outstanding applies: the new participant is authoritative, so stale dones
+// are inert and stale failures cannot poison a session. When suppression is
+// in effect a fresh handler receives the current intent before
+// SetPointerHandler returns — individually once the enrollment batch ran,
+// or through the batch itself while it is still outstanding — so a
 // participant joining mid-capture cannot stay clickable; while the session
 // barrier is still open the join extends it.
 func (s *Surface) SetPointerHandler(h PointerHandler) error {
@@ -286,13 +320,17 @@ func (s *Surface) SetPointerHandler(h PointerHandler) error {
 		c.mu.Unlock()
 		return nil // unregistered surfaces are inert, like SetVisible
 	}
+	retire := append([]*ptrSlot(nil), state.ptrSlots...)
 	state.pointer = h
 	var done func(error)
-	join := h != nil && c.ptrActive > 0
+	join := h != nil && c.ptrActive > 0 && !c.ptrSession.batch
 	if join {
 		state.ptrPushed = true
 		handler, d := c.pushLocked(state, c.ptrSession)
 		h, done = handler, d
+	}
+	for _, slot := range retire {
+		c.consumeSlotLocked(state, slot, nil)
 	}
 	c.mu.Unlock()
 
