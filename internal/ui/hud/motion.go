@@ -51,6 +51,11 @@ func (h *HUD) tick(_ gtk.Widgetter, clock gdk.FrameClocker) bool {
 		h.pose.Step(dt)
 		h.present()
 	}
+	// An overflowing panel earns its scrollbar once it stops moving, so the scrollbar's
+	// minimum height never bends a morph.
+	if h.overflow && h.pose.Settled() {
+		h.w.setOverflow(true)
+	}
 	// Draw every frame the mark moved, including the one it settled in.
 	if !h.field.Settled() || !h.tint.Done() {
 		h.field.Advance(dt)

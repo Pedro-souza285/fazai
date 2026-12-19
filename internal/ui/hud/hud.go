@@ -67,6 +67,9 @@ type HUD struct {
 	tint   layout.Tint
 	held   layout.Held
 	expand bool // the reply overflows its collapsed lines
+	// overflow is that the drawn panel is taller than its capped height; the scrollbar
+	// follows once the pose settles.
+	overflow bool
 
 	keyboard layout.Keyboard
 	tickID   uint
@@ -216,6 +219,8 @@ func (h *HUD) apply(s layout.Scene) {
 	if s.Shape == layout.Hidden {
 		// The widgets keep the last content while it fades out.
 		h.setKeyboard(layout.KeyboardNone)
+		h.overflow = false
+		h.w.setOverflow(false)
 		h.pose.Hide()
 		h.animate()
 		return
@@ -268,7 +273,13 @@ func (h *HUD) resize(prev layout.Scene, fresh bool) {
 	if s.Shape == layout.Panel {
 		_, measured, _, _ = h.w.content.Measure(gtk.OrientationVertical, inner)
 	}
-	h.pose.Show(width, layout.Height(s.Shape, measured, outH), fresh)
+	height := layout.Height(s.Shape, measured, outH)
+	h.overflow = overflows(s.Shape, measured, height)
+	if !h.overflow {
+		// Before the capsule moves: the scrollbar's minimum would hold it open.
+		h.w.setOverflow(false)
+	}
+	h.pose.Show(width, height, fresh)
 	h.present()
 }
 

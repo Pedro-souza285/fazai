@@ -1,9 +1,12 @@
 package style
 
 import (
+	"image/color"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
 
 func TestHUDCSSIsDeterministic(t *testing.T) {
@@ -152,3 +155,70 @@ func TestHUDCSSStaysDark(t *testing.T) {
 		}
 	}
 }
+
+// cssRule returns the declarations of the rule whose selector list contains selector
+// exactly, or false.
+func cssRule(css, selector string) (string, bool) {
+	for rest := css; ; {
+		open := strings.Index(rest, "{")
+		if open < 0 {
+			return "", false
+		}
+		end := strings.Index(rest[open:], "}")
+		if end < 0 {
+			return "", false
+		}
+		head := rest[:open]
+		if i := strings.LastIndex(head, "*/"); i >= 0 {
+			head = head[i+2:]
+		}
+		if i := strings.LastIndex(head, "}"); i >= 0 {
+			head = head[i+1:]
+		}
+		for _, s := range strings.Split(head, ",") {
+			if strings.TrimSpace(s) == selector {
+				return rest[open+1 : open+end], true
+			}
+		}
+		rest = rest[open+end+1:]
+	}
+}
+
+// A GTK4 entry is never :focus itself: focus sits on its inner text node, so the entry is
+// only :focus-within. A ring keyed on entry:focus never paints, and the theme's
+// translucent outline shows instead (#2e5686 on the B-M1 captures, 2.66:1 on the plate).
+// The ring must be the solid focus token on :focus-within, replacing the theme outline.
+func TestHUDCSSEntryFocusRing(t *testing.T) {
+	css := HUDCSS()
+	rule, ok := cssRule(css, ".fazai-hud entry.fazai-entry:focus-within")
+	if !ok {
+		t.Fatal("no .fazai-hud entry.fazai-entry:focus-within rule")
+	}
+	for _, want := range []string{
+		"outline: 2px solid @fazai_focus;",
+		"outline-offset: -2px;",
+		"border-color: @fazai_focus;",
+	} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("entry focus ring is missing %q in {%s}", want, rule)
+		}
+	}
+	if strings.Contains(rule, "alpha(") {
+		t.Errorf("entry focus ring must be the opaque token: {%s}", rule)
+	}
+	if regexp.MustCompile(`entry[.\w-]*:focus\b[^-]`).MatchString(css) {
+		t.Error("a rule keys on entry:focus, which a GTK4 entry never matches; use :focus-within")
+	}
+}
+
+// The ring is a component: 3:1 against both surfaces it touches, the plate outside and
+// the entry fill inside.
+func TestHUDFocusRingContrast(t *testing.T) {
+	for name, bg := range map[string]RGB{"plate": HUDPlate, "entry fill": HUDEntryFill} {
+		if r := uitest.ContrastRatio(nrgba(HUDFocus), nrgba(bg)); r < uitest.MinComponentContrast {
+			t.Errorf("focus %s vs %s %s: %.2f:1, want >= %.1f:1", HUDFocus.Hex(), name, bg.Hex(), r, uitest.MinComponentContrast)
+		}
+	}
+}
+
+func nrgba(c RGB) color.NRGBA { return color.NRGBA{R: c.R, G: c.G, B: c.B, A: 0xff} }

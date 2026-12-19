@@ -2,7 +2,7 @@
 # Live UI capture harness for Boat CI. Run it through the container so host
 # flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-capture.sh [all|smoke|tests|both]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-capture.sh [all|smoke|tests|widgets|both]
 #
 # It boots one private headless sway (software renderer, no input devices,
 # one scale-2 output), focuses that output, starts bin/fazai --demo, drives
@@ -10,8 +10,11 @@
 # runs only the sway + grim self-check: no fazai, zero injection. `tests`
 # compiles and invokes the instrumented internal/ui live test binary inside
 # the same private headless session, prints function coverage for host+HUD
-# and exports captured PNGs even on failure. `both` runs `tests` followed by
-# the `--demo` scenes and ctl flows under one private sway to save Boat starts.
+# and exports captured PNGs even on failure. `widgets` compiles the
+# instrumented internal/ui/hud test binary and runs TestLiveWidgets (the
+# real HUD's geometry) and TestOverflows in the same private session,
+# printing internal/ui/hud coverage. `both` runs `tests` and `widgets` followed by the `--demo` scenes
+# and ctl flows under one private sway to save Boat starts.
 #
 # Fixed scene order in `all`/`both` mode (each builds on the previous state):
 #   hud-idle       daemon up, HUD hidden
@@ -52,10 +55,10 @@ if [[ -z ${FAZAI_SCENE_BOUND:-} ]]; then
 fi
 mode=${1:-all}
 case "$mode" in
-	all|smoke|tests|both) ;;
-	*) die "usage: live-capture.sh [all|smoke|tests|both]" ;;
+	all|smoke|tests|widgets|both) ;;
+	*) die "usage: live-capture.sh [all|smoke|tests|widgets|both]" ;;
 esac
-(($# <= 1)) || die "usage: live-capture.sh [all|smoke|tests|both]"
+(($# <= 1)) || die "usage: live-capture.sh [all|smoke|tests|widgets|both]"
 
 cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 BIN=${FAZAI_BIN:-bin/fazai}
@@ -93,6 +96,10 @@ if [[ $mode == all || $mode == both ]]; then
 fi
 if [[ $mode == tests || $mode == both ]]; then
 	go test -c -cover -coverpkg=./internal/ui,./internal/ui/hud -o "$test_bin" ./internal/ui
+fi
+widgets_bin="$work/hud.test"
+if [[ $mode == widgets || $mode == both ]]; then
+	go test -c -cover -coverpkg=./internal/ui/hud -o "$widgets_bin" ./internal/ui/hud
 fi
 
 # The distro sway binary carries cap_sys_nice which containers refuse to exec;
@@ -235,6 +242,24 @@ if [[ $mode == tests || $mode == both ]]; then
 	fi
 	if [[ $mode == tests ]]; then
 		echo "live-capture: tests done" >&2
+		exit 0
+	fi
+	swaymsg "focus output $OUTPUT" >/dev/null
+fi
+
+if [[ $mode == widgets || $mode == both ]]; then
+	widgets_cover="$work/widgets.cover"
+	widgets_status=0
+	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 GSK_RENDERER=cairo \
+		"$widgets_bin" -test.v -test.count=1 -test.timeout=60s -test.run '^(TestLiveWidgets|TestOverflows)$' \
+		-test.coverprofile="$widgets_cover" || widgets_status=$?
+	if [[ -s $widgets_cover ]]; then
+		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows):" >&2
+		go tool cover -func="$widgets_cover" >&2 || true
+	fi
+	((widgets_status == 0)) || die "live widget tests failed (exit $widgets_status)"
+	if [[ $mode == widgets ]]; then
+		echo "live-capture: widgets done" >&2
 		exit 0
 	fi
 	swaymsg "focus output $OUTPUT" >/dev/null

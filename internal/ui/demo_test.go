@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -815,59 +814,9 @@ func TestAppOrderedBurstAndDemoReplay(t *testing.T) {
 
 // --- Live GTK lifecycle test (FAZAI_LIVE_UI=1 via live-capture.sh tests) -----
 
-func requirePrivateWayland(t *testing.T) {
-	t.Helper()
-	if os.Getenv("FAZAI_LIVE_PRIVATE") != "1" {
-		t.Fatal("refusing to run live GTK test without FAZAI_LIVE_PRIVATE=1 (use internal/ui/testdata/live-capture.sh tests)")
-	}
-	if os.Getenv("WAYLAND_SOCKET") != "" {
-		t.Fatal("refusing to run live GTK test with inherited WAYLAND_SOCKET")
-	}
-	wd := os.Getenv("WAYLAND_DISPLAY")
-	if wd == "" || filepath.IsAbs(wd) || strings.ContainsAny(wd, `/\`) || wd == "." || wd == ".." {
-		t.Fatalf("refusing to run live GTK test with unsafe WAYLAND_DISPLAY=%q", wd)
-	}
-	xdg := os.Getenv("XDG_RUNTIME_DIR")
-	cleanXDG := filepath.Clean(xdg)
-	parent := filepath.Dir(cleanXDG)
-	if xdg == "" || cleanXDG != xdg || !filepath.IsAbs(cleanXDG) ||
-		filepath.Base(cleanXDG) != "xdg" ||
-		filepath.Dir(parent) != "/tmp" ||
-		!strings.HasPrefix(filepath.Base(parent), "fazai-live.") ||
-		len(filepath.Base(parent)) <= len("fazai-live.") {
-		t.Fatalf("refusing to run live GTK test with non-private XDG_RUNTIME_DIR=%q", xdg)
-	}
-
-	uid := uint32(os.Getuid())
-	for _, dir := range []string{parent, cleanXDG} {
-		info, err := os.Lstat(dir)
-		if err != nil {
-			t.Fatalf("private runtime dir %q invalid: %v", dir, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			t.Fatalf("private runtime dir %q must be a real directory (mode %v)", dir, info.Mode())
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != uid {
-			t.Fatalf("private runtime dir %q is not owned by uid %d", dir, uid)
-		}
-	}
-
-	sockPath := filepath.Join(cleanXDG, wd)
-	sockInfo, err := os.Lstat(sockPath)
-	if err != nil {
-		t.Fatalf("private Wayland socket %q invalid: %v", sockPath, err)
-	}
-	if sockInfo.Mode()&os.ModeSymlink != 0 || sockInfo.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("private Wayland socket %q must be a real unix socket (mode %v)", sockPath, sockInfo.Mode())
-	}
-	if st, ok := sockInfo.Sys().(*syscall.Stat_t); !ok || st.Uid != uid {
-		t.Fatalf("private Wayland socket %q is not owned by uid %d", sockPath, uid)
-	}
-}
-
 func TestLiveGTKHostLifecycle(t *testing.T) {
 	uitest.Live(t)
-	requirePrivateWayland(t)
+	uitest.RequirePrivateWayland(t)
 
 	output := os.Getenv("FAZAI_LIVE_OUTPUT")
 	if output == "" {

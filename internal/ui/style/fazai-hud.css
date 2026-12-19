@@ -116,8 +116,7 @@
 }
 
 /* Focus ring on interactive children only. */
-.fazai-hud button:focus,
-.fazai-hud entry:focus {
+.fazai-hud button:focus {
   box-shadow: 0 0 0 2px @fazai_focus;
 }
 
@@ -133,8 +132,13 @@
   transition: none;
 }
 
-.fazai-hud entry.fazai-entry:focus {
+/* A GTK4 entry is never :focus itself: focus sits on its inner text node, so the entry is
+ * :focus-within. The ring is the opaque focus token drawn over the border, replacing the
+ * theme's translucent outline, which fails 3:1 on the plate. */
+.fazai-hud entry.fazai-entry:focus-within {
   border-color: @fazai_focus;
+  outline: 2px solid @fazai_focus;
+  outline-offset: -2px;
 }
 
 .fazai-hud selection {

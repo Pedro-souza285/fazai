@@ -34,6 +34,8 @@ type widgets struct {
 	capsule *gtk.Box
 	clip    *gtk.ScrolledWindow
 	content *gtk.Box
+	// overflow is whether the clip shows its scrollbar; see setOverflow.
+	overflow bool
 
 	header    *gtk.Box
 	field     *gtk.DrawingArea
@@ -144,9 +146,9 @@ func buildWidgets() *widgets {
 	// The clip lets the capsule be smaller than its content while it morphs: neither
 	// policy gives it a content minimum, and without natural-size propagation the
 	// capsule's size request alone decides its size. Vertically it scrolls, for a panel
-	// taller than the output allows.
+	// taller than the output allows; its scrollbar shows only then (setOverflow).
 	w.clip = gtk.NewScrolledWindow()
-	w.clip.SetPolicy(gtk.PolicyExternal, gtk.PolicyAutomatic)
+	w.clip.SetPolicy(gtk.PolicyExternal, gtk.PolicyExternal)
 	w.clip.SetHExpand(true)
 	w.clip.SetVExpand(true)
 	w.content = gtk.NewBox(gtk.OrientationVertical, 0)
@@ -201,7 +203,14 @@ func (w *widgets) buildHeader() {
 	w.close.SetTooltipText(copybook.Text(copybook.HUDClose))
 	accessibleLabel(&w.close.Widget.Accessible, copybook.Text(copybook.HUDClose))
 
-	for _, c := range []gtk.Widgetter{w.field, w.label, w.words, w.count, w.close} {
+	// The lead (mark, then label or words) takes the spare width, so the counter and the
+	// close button end the header on the right whether or not any text is shown.
+	lead := gtk.NewBox(gtk.OrientationHorizontal, rowGap)
+	lead.SetHExpand(true)
+	for _, c := range []gtk.Widgetter{w.field, w.label, w.words} {
+		lead.Append(c)
+	}
+	for _, c := range []gtk.Widgetter{lead, w.count, w.close} {
 		w.header.Append(c)
 	}
 	w.content.Append(w.header)
@@ -267,6 +276,29 @@ func (w *widgets) buildRows() {
 		w.rows.Append(c)
 	}
 	w.content.Append(w.rows)
+}
+
+// overflows reports that the content would make the capsule taller than height, the one
+// it was given on its output: the output capped a panel, and the rest scrolls. Island and
+// banner are fixed, so they never do.
+func overflows(shape layout.Shape, measured, height int) bool {
+	return layout.Height(shape, measured, 0) > height
+}
+
+// setOverflow shows the clip's vertical scrollbar only while on. An automatic policy makes
+// the clip at least as tall as its scrollbar (46 under Adwaita), more than an island or a
+// banner and more than a morphing capsule may be; the external policy has no such minimum
+// and still scrolls by wheel, touch and focus. It only touches GTK on a change.
+func (w *widgets) setOverflow(on bool) {
+	if on == w.overflow {
+		return
+	}
+	w.overflow = on
+	policy := gtk.PolicyExternal
+	if on {
+		policy = gtk.PolicyAutomatic
+	}
+	w.clip.SetPolicy(gtk.PolicyExternal, policy)
 }
 
 // replyHeights returns the reply box's min and max content height.
