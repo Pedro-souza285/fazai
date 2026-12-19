@@ -15,10 +15,10 @@ const (
 
 // Layout metrics in logical px.
 const (
-	Gutter        = Space32 // section headings, row marks and controls
-	RowInset      = Space16 // inside cards and the capsule text rail
-	SectionGap    = Space24
-	LabelGap      = Space8
+	Gutter     = Space32 // section headings, row marks and controls
+	RowInset   = Space16 // inside cards and the capsule text rail
+	SectionGap = Space24
+	LabelGap   = Space8
 	// SelectablePad pads a focusable selectable label: a 2px inset ring and a 2px gap to the text.
 	SelectablePad = Space4
 	HeaderH       = 56 // window pane header
