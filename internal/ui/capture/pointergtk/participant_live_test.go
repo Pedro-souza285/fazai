@@ -236,6 +236,7 @@ func (x *participantInput) checkLatestCustomRegion() {
 	if *presses != 1 {
 		x.t.Fatalf("the initial right baseline received a press (%d total), want still 1 outside the left region", *presses)
 	}
+	x.refocus("after initial right baseline miss")
 
 	release, pass := x.startBlockedPass()
 	regionX = 160 // motion while suppressed: restoration must use these newest bounds
@@ -248,6 +249,7 @@ func (x *participantInput) checkLatestCustomRegion() {
 	if got := waitParticipantPass(x.t, pass); got.err != nil {
 		x.t.Fatalf("custom region restore: %v", got.err)
 	}
+	x.refocus("after custom suppressed miss")
 
 	x.click("custom newest restored", right)
 	x.waitPresses(presses, 2, "the newest custom region restored press")
@@ -354,6 +356,9 @@ func (x *participantInput) suppressedClick(p desktop.Point, presses *int, before
 	if got := waitParticipantPass(x.t, pass); got.err != nil {
 		x.t.Fatalf("%s suppression/restoration: %v", what, got.err)
 	}
+	// The deliberate miss hit the desktop, which takes keyboard focus; reacquire it
+	// before the restored click, limited to our own process.
+	x.refocus(what + " after suppressed miss")
 }
 
 func (x *participantInput) waitPresses(presses *int, want int, what string) {
@@ -419,6 +424,50 @@ func (x *participantInput) armed(what string, p desktop.Point) {
 	}
 	x.t.Logf("%s: click logical %+v in receiver %.1f,%.1f %.1fx%.1f; sway %+v; GTK active %v",
 		what, p, rx, ry, rw, rh, n, x.win.IsActive())
+}
+
+// refocus gives keyboard focus back to the target after a deliberate miss hit the desktop.
+// It only ever addresses our own PID on the vetted private sway socket, then runs the same
+// armed guard before any further click.
+func (x *participantInput) refocus(what string) {
+	x.t.Helper()
+	if err := uitest.PrivateWayland(); err != nil {
+		x.t.Fatalf("%s: refusing to refocus: %v", what, err)
+	}
+	if x.win == nil || x.title == "" || x.env.SwaySock == "" {
+		x.t.Fatalf("%s: no target window or private sway socket", what)
+	}
+	n := x.swayWindow(x.title)
+	if !n.found || n.w <= 0 || n.h <= 0 {
+		x.t.Fatalf("%s: refusing to refocus %q: sway %+v", what, x.title, n)
+	}
+	if !x.win.Mapped() {
+		x.t.Fatalf("%s: refusing to refocus %q: GTK window is not mapped", what, x.title)
+	}
+	pid := os.Getpid()
+	x.off(what+" focus own pid", func(ctx context.Context) error {
+		if err := uitest.PrivateWayland(); err != nil {
+			return err
+		}
+		env, err := uitest.LiveOutputs()
+		if err != nil {
+			return err
+		}
+		if env.SwaySock != x.env.SwaySock {
+			return fmt.Errorf("sway socket changed from %q to %q", x.env.SwaySock, env.SwaySock)
+		}
+		sock := env.SwaySock
+		cmd := exec.CommandContext(ctx, "swaymsg", "-s", sock,
+			fmt.Sprintf("[pid=%d] focus", pid))
+		cmd.Env = append(os.Environ(), "SWAYSOCK="+sock)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("swaymsg [pid=%d] focus: %w: %s", pid, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+	x.waitArmed()
+	x.t.Logf("%s: refocused own pid %d window %q", what, pid, x.title)
 }
 
 func (x *participantInput) idle(d time.Duration) {
