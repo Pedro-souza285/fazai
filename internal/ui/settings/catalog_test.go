@@ -412,7 +412,7 @@ func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
 	ctl.health = core.Health{Claude: "claude isn't logged in"}
 	s := &state{ctl: ctl}
 	s.open()
-	if v := s.catalogView(core.AgentClaude); !v.Saved || v.Health != "claude isn't logged in" {
+	if v := s.catalogView(core.AgentClaude); !v.Saved || !v.HealthChecked || v.Health != "claude isn't logged in" {
 		t.Fatalf("initial Claude view = %+v", v)
 	}
 
@@ -422,7 +422,7 @@ func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.apply(core.Event{Kind: core.EvSettings})
-	if v := s.catalogView(core.AgentCodex); !v.Saved || v.Health != "" {
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.HealthChecked || v.Health != "" {
 		t.Errorf("Codex view after switch = %+v, want saved but unchecked", v)
 	}
 	if v := s.catalogView(core.AgentClaude); v.Saved || v.Health != "" {
@@ -433,8 +433,8 @@ func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
 	if !s.apply(core.Event{Kind: core.EvHealth, Health: &health}) {
 		t.Fatal("fresh agent health reported no change")
 	}
-	if v := s.catalogView(core.AgentCodex); v.Health != "codex isn't logged in" {
-		t.Errorf("Codex health = %q, want the fresh check", v.Health)
+	if v := s.catalogView(core.AgentCodex); !v.HealthChecked || v.Health != "codex isn't logged in" {
+		t.Errorf("Codex health = %q checked %v, want the fresh check", v.Health, v.HealthChecked)
 	}
 	if s.apply(core.Event{Kind: core.EvHealth, Health: &health}) {
 		t.Error("unchanged agent health reported a change")
@@ -614,7 +614,7 @@ func TestCatalogSavedHealthOnlyForSavedAgent(t *testing.T) {
 	if v := s.catalogView(core.AgentClaude); v.Saved || v.Health != "" {
 		t.Errorf("former saved agent still marked: %+v", v)
 	}
-	if v := s.catalogView(core.AgentCodex); !v.Saved || v.Health != "" {
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.HealthChecked || v.Health != "" {
 		t.Errorf("Codex view = %+v, want saved but unchecked", v)
 	}
 }
