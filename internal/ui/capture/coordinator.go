@@ -35,6 +35,12 @@ type Coordinator struct {
 	session  *hideSession
 	closed   bool
 	done     chan struct{}
+
+	// Pointer pass-through lifetime, independent of capture visibility:
+	// ptrActive counts PassThrough acquisitions and ptrSession is the
+	// current acquisition barrier. See pointer.go.
+	ptrActive  int
+	ptrSession *ptrBarrier
 }
 
 type hideSession struct {
