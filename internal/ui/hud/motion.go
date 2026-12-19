@@ -62,6 +62,12 @@ func (h *HUD) tick(_ gtk.Widgetter, clock gdk.FrameClocker) bool {
 		h.tint.Advance(dt)
 		h.w.field.QueueDraw()
 	}
+	// wlroots sends a fresh surface its enter-monitor with the commit that shows it, ahead of
+	// the frame callbacks that drive this clock. Once layoutLag frames passed without one, the
+	// surface is on the output it was on before.
+	if h.unplaced > 0 {
+		h.unplaced--
+	}
 	if h.syncs > 0 {
 		h.syncs--
 		h.syncRegion()
@@ -69,6 +75,7 @@ func (h *HUD) tick(_ gtk.Widgetter, clock gdk.FrameClocker) bool {
 
 	if h.pose.Gone() {
 		h.surface.SetVisible(false)
+		h.report(Placement{})
 		h.tickID = 0
 		return false
 	}
@@ -117,17 +124,19 @@ func (h *HUD) syncRegion() {
 	}
 	tx, ty := native.SurfaceTransform()
 	r := layout.RoundOut(float64(bounds.X())+tx, float64(bounds.Y())+ty, float64(bounds.Width()), float64(bounds.Height()))
-	if r == h.region {
-		return
+	if r != h.region {
+		// CreateRectangle ignores its receiver: it wraps cairo_region_create_rectangle.
+		region, err := (*cairo.Region)(nil).CreateRectangle(cairo.RectangleNew(r.X, r.Y, r.W, r.H))
+		if err != nil {
+			slog.Warn("hud: input region", "err", err)
+			return
+		}
+		gdk.BaseSurface(surface).SetInputRegion(region)
+		h.region = r
 	}
-	// CreateRectangle ignores its receiver: it wraps cairo_region_create_rectangle.
-	region, err := (*cairo.Region)(nil).CreateRectangle(cairo.RectangleNew(r.X, r.Y, r.W, r.H))
-	if err != nil {
-		slog.Warn("hud: input region", "err", err)
-		return
-	}
-	gdk.BaseSurface(surface).SetInputRegion(region)
-	h.region = r
+	// Every sync, not only a new region: the window can grow or move to another monitor
+	// with the capsule at the same place inside it.
+	h.locate(surface, r)
 }
 
 // draw paints the dot field from the read-only simulation output.

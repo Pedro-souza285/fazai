@@ -113,6 +113,23 @@ type Rect struct {
 // Empty reports a rectangle with no area.
 func (r Rect) Empty() bool { return r.W <= 0 || r.H <= 0 }
 
+// OnMonitor places r, a rectangle in the window's surface coordinates, on the monitor. The
+// surface is anchored only to edge with exclusive zone -1, so the compositor puts it flush
+// against that edge and centres it across; sway and niri round an odd centring gap
+// differently, by at most one pixel. A monitor or window without area, or an empty r,
+// places nothing.
+func OnMonitor(edge Edge, monW, monH, winW, winH int, r Rect) Rect {
+	if r.Empty() || monW <= 0 || monH <= 0 || winW <= 0 || winH <= 0 {
+		return Rect{}
+	}
+	x := (monW - winW) / 2
+	y := 0
+	if edge == EdgeBottom {
+		y = monH - winH
+	}
+	return Rect{X: x + r.X, Y: y + r.Y, W: r.W, H: r.H}
+}
+
 // RoundOut returns the smallest integer rectangle containing the float rectangle, so the
 // input region never cuts off the capsule's antialiased edge.
 func RoundOut(x, y, w, h float64) Rect {

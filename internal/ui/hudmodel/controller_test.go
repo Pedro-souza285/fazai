@@ -190,12 +190,12 @@ func TestControllerTypedTurnDeltasThenFinalMessage(t *testing.T) {
 		t.Fatalf("done view = %#v", view)
 	}
 
-	r.clock.Advance(7 * time.Second)
+	r.clock.Advance(4499 * time.Millisecond) // 4 s + 2 words * 250 ms
 	r.model.Tick()
 	if !r.model.View().Visible {
 		t.Fatal("done reply hid before its hold")
 	}
-	r.clock.Advance(time.Second)
+	r.clock.Advance(time.Millisecond)
 	r.model.Tick()
 	if r.model.View().Visible {
 		t.Fatal("done reply stayed past its hold")

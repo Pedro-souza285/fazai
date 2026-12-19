@@ -41,6 +41,7 @@ func (m *Model) OpenEntry() bool {
 	m.view.EntryOpen = true
 	m.view.Visible = true
 	m.clearHold()
+	m.view.Notice = ""
 	m.noticeAt = noTime
 	m.noticeRemaining = 0
 	return true
@@ -127,10 +128,11 @@ func (m *Model) Hover(hovered bool) {
 		}
 		return
 	}
-	if !m.view.Visible || m.view.EntryOpen {
+	if !m.view.Visible {
 		return
 	}
-	if (m.view.State == core.StateDone || m.view.State == core.StateError || m.view.State == core.StateIdle) && m.holdRemaining > 0 {
+	// A typed entry never expires, but a notice shown over it still does.
+	if !m.view.EntryOpen && (m.view.State == core.StateDone || m.view.State == core.StateError || m.view.State == core.StateIdle) && m.holdRemaining > 0 {
 		m.hideAt = now.Add(m.holdRemaining)
 	}
 	if m.view.Notice != "" && m.noticeRemaining > 0 {

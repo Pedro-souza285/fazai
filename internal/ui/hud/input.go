@@ -40,6 +40,10 @@ func (h *HUD) connect() {
 	// repeats activate, but the model closes the entry on the first submit.
 	w.entry.ConnectActivate(func() { h.act(func() { h.model.SubmitEntry(w.entry.Text()) }) })
 
+	// Every map stacks the window above the overlay layer's other surfaces. The overlay
+	// keeps count, see stack.go.
+	w.win.ConnectMap(h.mapped)
+
 	// The compositor picks the output only when the surface maps; bound the capsule to
 	// it then, and again whenever the surface moves to another output.
 	w.win.ConnectRealize(func() {
@@ -48,7 +52,9 @@ func (h *HUD) connect() {
 			return
 		}
 		if surface := native.Surface(); surface != nil {
-			gdk.BaseSurface(surface).ConnectEnterMonitor(func(*gdk.Monitor) { h.outputChanged() })
+			base := gdk.BaseSurface(surface)
+			base.ConnectEnterMonitor(h.entered)
+			base.ConnectLeaveMonitor(h.left)
 		}
 	})
 }

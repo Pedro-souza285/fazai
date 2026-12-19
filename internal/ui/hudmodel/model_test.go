@@ -285,7 +285,7 @@ func TestResultTimingAndStaleTimerNegativeControls(t *testing.T) {
 	t.Run("minimum hover hold", func(t *testing.T) {
 		m, _, clock := newModel()
 		m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateDone})
-		clock.Advance(7950 * time.Millisecond)
+		clock.Advance(3950 * time.Millisecond) // a reply-less Done holds 4 s
 		m.Hover(true)
 		m.Hover(false)
 		clock.Advance(99 * time.Millisecond)

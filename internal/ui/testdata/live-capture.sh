@@ -12,7 +12,7 @@
 # the same private headless session, prints function coverage for host+HUD
 # and exports captured PNGs even on failure. `widgets` compiles the
 # instrumented internal/ui/hud test binary and runs TestLiveWidgets (the
-# real HUD's geometry) and TestOverflows in the same private session,
+# real HUD's geometry), TestOverflows and TestReplyHeights in the same private session,
 # printing internal/ui/hud coverage. `both` runs `tests` and `widgets` followed by the `--demo` scenes
 # and ctl flows under one private sway to save Boat starts.
 #
@@ -219,27 +219,37 @@ if [[ $mode == smoke ]]; then exit 0; fi
 if [[ $mode == tests || $mode == both ]]; then
 	test_caps="$work/test-captures"
 	cover_prof="$work/live.cover"
+	test_log="$work/tests.log"
 	mkdir -p "$test_caps"
 	test_status=0
+	# TestLiveOverlay and TestLiveNiriOverlay belong to live-outputs.sh and
+	# live-niri.sh; an unanchored TestLive would run them here and fail.
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_OUTPUT="$OUTPUT" \
 		FAZAI_TEST_CAPTURE_DIR="$test_caps" GSK_RENDERER=cairo \
-		"$test_bin" -test.v -test.count=1 -test.timeout=60s -test.run TestLive \
-		-test.coverprofile="$cover_prof" || test_status=$?
+		"$test_bin" -test.v -test.count=1 -test.timeout=60s \
+		-test.run '^TestLiveGTKHostLifecycle$' \
+		-test.coverprofile="$cover_prof" >"$test_log" 2>&1 || test_status=$?
+	cat "$test_log"
 	if [[ -s $cover_prof ]]; then
-		echo "live-capture: coverage (internal/ui + internal/ui/hud):" >&2
-		go tool cover -func="$cover_prof" >&2 || true
+		# Boat merges stdout+stderr by read timing: keep this on stdout so it
+		# can't split a PNG base64 line still draining from the pipe.
+		echo "live-capture: coverage (internal/ui + internal/ui/hud):"
+		go tool cover -func="$cover_prof" 2>&1 || true
 	fi
-	# Export captured scenes even when the test binary fails so diagnostics survive.
+	# Export captured scenes even when the test binary fails so diagnostics
+	# survive; a failed export fails the run after the rest was emitted.
+	export_failed=0
 	shopt -s nullglob
 	for f in "$test_caps"/*."$OUTPUT".png; do
 		base=${f##*/}
 		scene=${base%."$OUTPUT".png}
-		emit_png "$scene" "$f" || echo "live-capture: warning: failed to emit $scene" >&2
+		emit_png "$scene" "$f" || export_failed=1
 	done
 	shopt -u nullglob
-	if ((test_status != 0)); then
-		die "live Go tests failed (exit $test_status)"
-	fi
+	((test_status == 0)) || die "live Go tests failed (exit $test_status)"
+	grep -q "^--- PASS: TestLiveGTKHostLifecycle " "$test_log" ||
+		die "TestLiveGTKHostLifecycle did not run and pass"
+	((export_failed == 0)) || die "exporting captured scenes failed"
 	if [[ $mode == tests ]]; then
 		echo "live-capture: tests done" >&2
 		exit 0
@@ -249,15 +259,25 @@ fi
 
 if [[ $mode == widgets || $mode == both ]]; then
 	widgets_cover="$work/widgets.cover"
+	widgets_log="$work/widgets.log"
 	widgets_status=0
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 GSK_RENDERER=cairo \
-		"$widgets_bin" -test.v -test.count=1 -test.timeout=60s -test.run '^(TestLiveWidgets|TestOverflows)$' \
-		-test.coverprofile="$widgets_cover" || widgets_status=$?
+		"$widgets_bin" -test.v -test.count=1 -test.timeout=60s \
+		-test.run '^(TestLiveWidgets|TestOverflows|TestReplyHeights)$' \
+		-test.coverprofile="$widgets_cover" >"$widgets_log" 2>&1 || widgets_status=$?
+	cat "$widgets_log"
 	if [[ -s $widgets_cover ]]; then
-		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows):" >&2
-		go tool cover -func="$widgets_cover" >&2 || true
+		# Same fd as the widget PNG blocks cat'ed above: a stderr line here
+		# landed inside base64 at byte 48173 on Boat and broke extraction.
+		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows + TestReplyHeights):"
+		go tool cover -func="$widgets_cover" 2>&1 || true
 	fi
 	((widgets_status == 0)) || die "live widget tests failed (exit $widgets_status)"
+	missing=""
+	for wt in TestLiveWidgets TestOverflows TestReplyHeights; do
+		grep -q "^--- PASS: $wt " "$widgets_log" || missing+="${missing:+ }$wt"
+	done
+	[[ -z $missing ]] || die "live widget tests did not run and pass: $missing"
 	if [[ $mode == widgets ]]; then
 		echo "live-capture: widgets done" >&2
 		exit 0

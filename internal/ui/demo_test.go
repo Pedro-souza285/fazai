@@ -19,6 +19,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/core/fake"
 	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/hud"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
@@ -196,6 +197,12 @@ func (h *spyHUD) Close() {
 		surf.Unregister()
 	}
 }
+
+// Track and Raise complete hudSurface. The spy maps no window, so it has nothing to place
+// and nothing to raise.
+func (h *spyHUD) Track(func(hud.Placement), func()) {}
+
+func (h *spyHUD) Raise() bool { return false }
 
 func (h *spyHUD) snapshot() (hudmodel.View, int, string, bool, bool) {
 	h.mu.Lock()
@@ -447,13 +454,16 @@ func TestOverlayStableBeforeRunAndDisplaySync(t *testing.T) {
 	if ov1 == nil || ov1 != ov2 {
 		t.Fatalf("Overlay() not stable before Run: %p vs %p", ov1, ov2)
 	}
-	if id := ov1.Annotate(core.Annotation{Kind: core.AnnRect}); id != "" {
-		t.Fatalf("reserved Annotate returned %q, want empty", id)
+	// Before Run, drawing calls are buffered for the overlay host and Annotate returns its id.
+	if id := ov1.Annotate(core.Annotation{Kind: core.AnnRect, Rect: desktop.Rect{X: 1, Y: 2, W: 30, H: 40}}); id == "" {
+		t.Fatal("early Annotate returned an empty id, want the buffered annotation's id")
 	}
 	ov1.ClearAnnotations("any")
 	ov1.Pulse(desktop.Point{X: 10, Y: 20}, core.PulseClick)
 
-	// Deterministic pre-Run cancelled HideForCapture: wait until queued, then cancel.
+	// Deterministic pre-Run cancelled HideForCapture: wait until queued, then cancel. The
+	// drawing calls above are queued too, so the wait is relative to them.
+	preQueued := pendingLen(app.dispatch)
 	preCtx, preCancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer preCancel()
 	preErr := make(chan error, 1)
@@ -463,7 +473,7 @@ func TestOverlayStableBeforeRunAndDisplaySync(t *testing.T) {
 			return nil
 		})
 	}()
-	waitCondition(t, 2*time.Second, func() bool { return pendingLen(app.dispatch) >= 1 })
+	waitCondition(t, 2*time.Second, func() bool { return pendingLen(app.dispatch) > preQueued })
 	preCancel()
 	select {
 	case err := <-preErr:

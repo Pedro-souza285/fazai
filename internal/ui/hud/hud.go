@@ -85,6 +85,19 @@ type HUD struct {
 	timeout  coreglib.SourceHandle
 	deadline time.Time
 	closed   bool
+
+	// The overlay's view of the capsule, see stack.go. mon is the monitor the surface last
+	// entered, nil before the first, after it left and once it is unplugged. unplaced counts
+	// the frames left before a fresh map, which the compositor puts on an output of its
+	// choosing, may take mon as the output it is on. watched is the monitor whose invalidate
+	// signal watch is connected to.
+	onPlaced func(Placement)
+	onMapped func()
+	placed   Placement
+	mon      *gdk.Monitor
+	unplaced int
+	watched  *gdk.Monitor
+	watch    coreglib.SignalHandle
 }
 
 // New builds the capsule, hidden, as a layer surface on the overlay layer at edge ("top"
@@ -109,11 +122,16 @@ func New(app *gtk.Application, coord *capture.Coordinator, model *hudmodel.Model
 		edge:    layout.ParseEdge(edge),
 		opacity: -1,
 	}
+	// Until the host tracks the capsule, nobody is told.
+	h.Track(func(Placement) {}, func() {})
 	win := h.w.win
 	win.SetApplication(app)
 	layershell.Init(win, namespace)
 	layershell.SetLayer(win, layershell.LayerOverlay)
 	layershell.SetKeyboard(win, layershell.KeyboardNone)
+	// Flush against the output edge like the overlay canvases, so the capsule is exactly
+	// where the canvases leave it clear. A bar on that edge lies under the capsule.
+	layershell.ExclusiveZone(win, -1)
 	layershell.SetMonitor(win, nil)
 	h.place()
 
@@ -178,6 +196,8 @@ func (h *HUD) Close() {
 }
 
 func (h *HUD) teardown() {
+	h.report(Placement{})
+	h.unwatch()
 	h.closed = true
 	h.cancelTimeout()
 	if h.tickID != 0 {
@@ -268,6 +288,8 @@ func (h *HUD) resize(prev layout.Scene, fresh bool) {
 		h.expand = false
 	}
 	h.w.expand.SetVisible(s.Reply != "" && (h.expand || s.Expanded))
+	// Before the panel is measured: a short reply sets the card's height, not its scrollbar.
+	h.w.setReplyScrolls(h.expand)
 
 	measured := 0
 	if s.Shape == layout.Panel {
@@ -330,6 +352,7 @@ func (h *HUD) setMapped(visible bool) {
 	}
 	if visible {
 		layershell.SetMonitor(h.w.win, nil)
+		h.unplaced = layoutLag
 	}
 	h.w.win.SetVisible(visible)
 	if visible {
