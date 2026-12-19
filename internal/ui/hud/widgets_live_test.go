@@ -75,7 +75,8 @@ func TestLiveWidgets(t *testing.T) {
 	l.checkCloseRail()
 	l.checkReplyCard()
 	l.checkOutputResize() // puts the output back as it was
-	l.checkRaise()        // last: it ends with the capsule faded out
+	l.checkReducedSwitch()
+	l.checkRaise() // last: it ends with the capsule faded out
 }
 
 type liveHUD struct {

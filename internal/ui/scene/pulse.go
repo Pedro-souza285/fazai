@@ -28,14 +28,18 @@ type pulse struct {
 	at    desktop.Point
 	kind  core.PulseKind
 	start time.Time
+	// still holds the radius at PulseRadius; hold keeps alpha up until a plain closing fade.
+	// See SetReduced.
+	still, hold bool
 }
 
 // ringSrc is a pulse already clipped to one output and translated to its coordinates, so a frame
 // only has to evaluate the time envelope.
 type ringSrc struct {
-	kind  core.PulseKind
-	x, y  float64
-	start time.Time
+	kind        core.PulseKind
+	x, y        float64
+	start       time.Time
+	still, hold bool
 }
 
 // addRings files p under every output its full ring (plus StrokePad) reaches.
@@ -43,7 +47,7 @@ func (m *Model) addRings(p pulse) {
 	for _, o := range m.outputs {
 		if circleTouches(o.Logical, p.at, PulseRadius+StrokePad) {
 			l := shiftPoint(p.at, o.Logical)
-			m.rings[o.Name] = append(m.rings[o.Name], ringSrc{kind: p.kind, x: l.X, y: l.Y, start: p.start})
+			m.rings[o.Name] = append(m.rings[o.Name], ringSrc{kind: p.kind, x: l.X, y: l.Y, start: p.start, still: p.still, hold: p.hold})
 		}
 	}
 }
@@ -63,7 +67,7 @@ func (m *Model) Pulse(p desktop.Point, kind core.PulseKind, start time.Time) boo
 	if !p.Finite() || !validPulseKind(kind) {
 		return false
 	}
-	pl := pulse{at: p, kind: kind, start: start}
+	pl := pulse{at: p, kind: kind, start: start, still: m.reduced, hold: m.reduced}
 	m.pulses = append(m.pulses, pl)
 	m.addRings(pl)
 	return true
@@ -84,14 +88,8 @@ func (m *Model) Rings(output string, now time.Time, dst []Ring) []Ring {
 		if el < 0 || el >= PulseDuration {
 			continue
 		}
-		inv := 1 - float64(el)/float64(PulseDuration)
-		dst = append(dst, Ring{
-			Kind:   r.kind,
-			X:      r.x,
-			Y:      r.y,
-			Radius: PulseRadius * (1 - inv*inv*inv), // ease-out cubic
-			Alpha:  inv,
-		})
+		radius, alpha := envelope(el, r.still, r.hold)
+		dst = append(dst, Ring{Kind: r.kind, X: r.x, Y: r.y, Radius: radius, Alpha: alpha})
 	}
 	return dst
 }
