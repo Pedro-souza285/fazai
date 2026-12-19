@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 var _ desktop.Input = (*Input)(nil)
 
 // NewInput returns an Input that connects lazily on first use.
-func NewInput() *Input { return &Input{start: time.Now()} }
+func NewInput() *Input {
+	return &Input{start: time.Now(), GlobalPointer: os.Getenv("NIRI_SOCKET") != ""}
+}
 
 func isFinite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
