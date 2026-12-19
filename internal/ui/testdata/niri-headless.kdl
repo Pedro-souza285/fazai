@@ -1,0 +1,20 @@
+// Minimal niri config for the nested focus proof (live-focus.sh niri): niri runs as a
+// winit window under a private Xvfb. No bindings, no startup commands, no animations,
+// so the only things that move keyboard focus are the clients and the compositor's
+// own layer-shell rules. focus-follows-mouse is off by default in niri.
+prefer-no-csd
+hotkey-overlay {
+    skip-at-startup
+}
+animations {
+    off
+}
+layout {
+    gaps 0
+    border {
+        off
+    }
+    focus-ring {
+        off
+    }
+}
