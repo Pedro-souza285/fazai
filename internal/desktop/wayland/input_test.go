@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ type fakeCompositor struct {
 	events  []string
 	keymaps []string
 	vpVer   uint32
+	stall   atomic.Bool // stop answering wl_display.sync (a wedged compositor)
 }
 
 type fakeOutput struct {
@@ -126,7 +128,9 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 					send(reg, 0, (&wire.Args{}).U32(uint32(i+1)).Str(g.iface).U32(g.ver))
 				}
 			case m.Obj == wire.DisplayID && m.Opcode == 0: // sync
-				send(r.U32(), 0, (&wire.Args{}).U32(0))
+				if !fc.stall.Load() {
+					send(r.U32(), 0, (&wire.Args{}).U32(0))
+				}
 			case iface == "wl_registry" && m.Opcode == 0: // bind
 				name, ifc, _, id := r.U32(), r.Str(), r.U32(), r.U32()
 				fc.mu.Lock()
@@ -403,5 +407,39 @@ func TestScrollRejectsStepsThatWouldOverflow(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "out of range") {
 			t.Fatalf("steps %d: %v", n, err)
 		}
+	}
+}
+
+// A takeover cancels the action's context; a compositor that stopped answering must not keep the
+// action (and the input lock) alive for the 2-minute I/O deadline.
+func TestCancelWakesBlockedCompositorIO(t *testing.T) {
+	fc := startFakeCompositor(t, 2)
+	e := newTestExecutor()
+	if err := e.Move(context.Background(), desktop.Point{X: 10, Y: 10}); err != nil {
+		t.Fatal(err)
+	}
+	fc.stall.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	err := e.Click(ctx, desktop.Point{X: 20, Y: 20}, desktop.ButtonLeft, 1)
+	if err == nil {
+		t.Fatal("click on a wedged compositor must fail once cancelled")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("cancelled click took %v", d)
+	}
+	// The lock is free again and a fresh session works once the compositor answers.
+	fc.stall.Store(false)
+	if err := e.Move(context.Background(), desktop.Point{X: 30, Y: 30}); err != nil {
+		t.Fatalf("input unusable after a cancelled action: %v", err)
+	}
+	// An already-cancelled context never sends anything.
+	before := len(fc.Events())
+	if err := e.Keys(ctx, []string{"ctrl", "a"}); err == nil {
+		t.Fatal("keys with a cancelled context must fail")
+	}
+	if got := filterEvents(fc.Events()[before:], "key "); len(got) != 0 {
+		t.Fatalf("keys sent after cancel: %v", got)
 	}
 }
