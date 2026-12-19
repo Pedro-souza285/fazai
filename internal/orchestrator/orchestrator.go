@@ -139,9 +139,10 @@ type Dependencies struct {
 	// Store persists settings and history; nil keeps both in memory only. New reads the saved
 	// history from it synchronously, so build the controller off the UI thread.
 	Store Store
-	// CheckHealth runs the setup probes (health.Checker.Run); nil leaves Health to the live
-	// takeover and release state. It must return promptly once ctx ends.
-	CheckHealth func(ctx context.Context) health.Report
+	// CheckHealth runs the setup probes (health.Checker.Run) for the selected agent kind it is
+	// given; nil leaves Health to the live takeover and release state. It must return promptly
+	// once ctx ends.
+	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
 	// ListModels reads the vision-capable models of one agent. It must return promptly once
 	// ctx ends; nil reports model listing unavailable. The controller owns caching and
 	// single-flight, so implementations only query the CLI.

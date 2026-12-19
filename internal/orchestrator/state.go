@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 )
@@ -153,9 +154,20 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 		return ErrClosed
 	}
 	old := c.settings
+	oldAgent := agent.NormalizeKind(old.Agent)
+	newAgent := agent.NormalizeKind(s.Agent)
 	c.settings = s
 	c.queueLocked(&persistOp{kind: opSettings, settings: s})
 	c.emitLocked(core.Event{Kind: core.EvSettings})
+	if newAgent != oldAgent {
+		c.hp.generation++
+		if c.deps.CheckHealth != nil {
+			c.health.Claude = checkingAgentHealth(newAgent)
+			h := c.health
+			c.emitLocked(core.Event{Kind: core.EvHealth, Health: &h})
+			c.probeLocked()
+		}
+	}
 	if s.NeedTakeover && !old.NeedTakeover && !c.takeoverOKLocked() {
 		// Requiring takeover now while the watcher is down stops what is acting.
 		c.stopForWatcherLocked(c.takeoverTextLocked())
