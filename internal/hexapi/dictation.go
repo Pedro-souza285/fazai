@@ -366,8 +366,10 @@ func (d *Dictation) Finish(ctx context.Context) (Result, error) {
 		Transcript *string `json:"transcript"`
 		DurationMS *int64  `json:"durationMs"`
 	}
-	err := d.client.doJSON(
+	err := d.client.doJSONWith(
 		reqCtx,
+		d.client.finishTimeout,
+		d.client.finishHTTPClient,
 		"finish dictation",
 		http.MethodPost,
 		dictationURL(d.ep, d.id, "finish"),
@@ -390,8 +392,9 @@ func (d *Dictation) Finish(ctx context.Context) (Result, error) {
 	}
 
 	var cleanupErr error
-	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNotRunning) {
+	if err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrNotRunning) && !errors.Is(err, ErrCanceled) {
 		// Release the dictation lease on Hex if finish failed (e.g. cancelled/timed out/5xx).
+		// A lease Hex already reports gone or cancelled has nothing left to release.
 		cleanupErr = d.client.sendBestEffortCancel(d.ep, d.id, d.ownerToken)
 	}
 
@@ -499,8 +502,9 @@ func (d *Dictation) Cancel(ctx context.Context) error {
 		nil,
 		nil,
 	)
-	if errors.Is(err, ErrNotFound) {
-		// Already finished, canceled, or expired on Hex.
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCanceled) {
+		// Already finished, canceled, or expired on Hex (dictation-not-active). A cancel Hex
+		// refuses because it is still finishing (dictation-finishing) is surfaced, not forced.
 		err = nil
 	}
 

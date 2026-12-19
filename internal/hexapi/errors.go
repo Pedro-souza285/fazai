@@ -81,16 +81,25 @@ func classifyHTTPError(op string, statusCode int, body []byte, secrets ...string
 	code, msg := parseErrorBody(body)
 	rawLower := strings.ToLower(string(body))
 
+	// Hex's actual 409 codes (dictation/service.rs): dictation-busy on start,
+	// dictation-not-active for a dead or foreign lease, cancelled for a finish that lost to a
+	// cancel, dictation-finishing for a cancel while finishing. Only the first is "busy";
+	// dictation-finishing keeps its code and gets no sentinel so nothing treats it as a stale
+	// lease or a second recording.
+	codeLower := strings.ToLower(strings.TrimSpace(code))
 	var sentinel error
 	switch {
-	case statusCode == http.StatusConflict ||
-		containsBusyMarker(code) ||
-		containsBusyMarker(msg) ||
-		containsBusyMarker(rawLower):
-		sentinel = ErrBusy
 	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
 		sentinel = ErrUnauthorized
-	case statusCode == http.StatusNotFound:
+	case codeLower == "dictation-not-active" || codeLower == "dictation-not-found":
+		sentinel = ErrNotFound
+	case codeLower == "cancelled":
+		sentinel = ErrCanceled
+	case codeLower == "dictation-finishing":
+		sentinel = nil
+	case containsBusyMarker(code) || containsBusyMarker(msg) || containsBusyMarker(rawLower):
+		sentinel = ErrBusy
+	case statusCode == http.StatusNotFound && codeLower != "service-capture-unavailable":
 		sentinel = ErrNotFound
 	}
 

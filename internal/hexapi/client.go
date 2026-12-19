@@ -21,7 +21,11 @@ const (
 	defaultStartTimeout      = 5 * time.Second
 	defaultStartPollInterval = 150 * time.Millisecond
 	defaultCleanupTimeout    = 2 * time.Second
-	maxResponseBytes         = 1 << 20 // 1 MiB
+	// Hex waits up to 120s for the recognizer to finalize a dictation before it answers
+	// POST /dictations/{id}/finish with 504 dictation-timeout; allow a little longer so the
+	// client sees Hex's own answer instead of timing out first.
+	defaultFinishTimeout = 125 * time.Second
+	maxResponseBytes     = 1 << 20 // 1 MiB
 )
 
 // Options configures a Hex local API client.
@@ -41,6 +45,11 @@ type Options struct {
 	StartPollInterval time.Duration
 	// CleanupTimeout bounds best-effort cancel calls after a caller context ends. Defaults to 2s.
 	CleanupTimeout time.Duration
+	// FinishTimeout bounds POST /dictations/{id}/finish, both the request and the wait for
+	// response headers. Hex itself waits up to 120s for the final transcript, so the default
+	// is 125s. When unset and RequestTimeout is set explicitly, Finish follows RequestTimeout
+	// so a caller that tuned the RPC timeout keeps one consistent bound.
+	FinishTimeout time.Duration
 	// DisableAutoStart prevents launching `hex start` when Hex isn't running.
 	DisableAutoStart bool
 	// StartHex overrides the production `hex start` command launcher (for tests).
@@ -56,6 +65,8 @@ type Client struct {
 	startTimeout      time.Duration
 	startPollInterval time.Duration
 	cleanupTimeout    time.Duration
+	finishTimeout     time.Duration
+	finishHTTPClient  *http.Client
 	disableAutoStart  bool
 	startHex          func(ctx context.Context) error
 }
@@ -67,8 +78,25 @@ func New(opts Options) *Client {
 		reqTimeout = defaultRequestTimeout
 	}
 	hc := opts.HTTPClient
+	userClient := hc != nil
 	if hc == nil {
 		hc = newDefaultHTTPClient(reqTimeout)
+	}
+	finishTimeout := opts.FinishTimeout
+	if finishTimeout <= 0 {
+		finishTimeout = defaultFinishTimeout
+		if opts.RequestTimeout > 0 {
+			finishTimeout = opts.RequestTimeout
+		}
+	}
+	// Finish gets its own client: Hex may take ~120s to answer, but the caller's client (or our
+	// default) keeps the short header timeout for everything else. A caller-supplied client is
+	// cloned, never mutated.
+	var finishHC *http.Client
+	if userClient {
+		finishHC = cloneForFinish(hc, finishTimeout)
+	} else {
+		finishHC = newDefaultHTTPClient(finishTimeout)
 	}
 	hbInterval := opts.HeartbeatInterval
 	if hbInterval <= 0 {
@@ -99,6 +127,8 @@ func New(opts Options) *Client {
 		startTimeout:      startTimeout,
 		startPollInterval: pollInterval,
 		cleanupTimeout:    cleanupTimeout,
+		finishTimeout:     finishTimeout,
+		finishHTTPClient:  finishHC,
 		disableAutoStart:  opts.DisableAutoStart,
 		startHex:          starter,
 	}
@@ -126,6 +156,21 @@ func newDefaultHTTPClient(headerTimeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+// cloneForFinish returns a client whose response-header wait fits the long Finish call
+// without touching the caller's client: its transport is cloned only when it is a non-nil
+// *http.Transport with a shorter non-zero header timeout; anything else is used as is.
+func cloneForFinish(base *http.Client, timeout time.Duration) *http.Client {
+	tr, ok := base.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.ResponseHeaderTimeout == 0 || tr.ResponseHeaderTimeout >= timeout {
+		return base
+	}
+	cloned := *base
+	t := tr.Clone()
+	t.ResponseHeaderTimeout = timeout
+	cloned.Transport = t
+	return &cloned
 }
 
 // Discover reads and validates Hex's local-api.json metadata without exposing the bearer token.
@@ -321,14 +366,20 @@ func (c *Client) sendBestEffortCancel(ep endpoint, id, ownerToken string) error 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), c.cleanupTimeout)
 	defer cancel()
 	err := c.doJSON(cleanupCtx, "cancel dictation", http.MethodPost, dictationURL(ep, id, "cancel"), ep.token, ownerToken, nil, nil)
-	if errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrCanceled) {
 		return nil
 	}
 	return err
 }
 
 func (c *Client) doJSON(ctx context.Context, op, method, rawURL, apiToken, ownerToken string, reqBody []byte, dst any) error {
-	respBody, err := c.doRequest(ctx, op, method, rawURL, apiToken, ownerToken, reqBody)
+	return c.doJSONWith(ctx, c.requestTimeout, c.httpClient, op, method, rawURL, apiToken, ownerToken, reqBody, dst)
+}
+
+// doJSONWith is doJSON with an explicit request timeout and HTTP client, for the one RPC
+// (finish) that legitimately outlasts the ordinary 5s bound.
+func (c *Client) doJSONWith(ctx context.Context, timeout time.Duration, hc *http.Client, op, method, rawURL, apiToken, ownerToken string, reqBody []byte, dst any) error {
+	respBody, err := c.doRequestWith(ctx, timeout, hc, op, method, rawURL, apiToken, ownerToken, reqBody)
 	if err != nil {
 		return err
 	}
@@ -349,7 +400,11 @@ func (c *Client) doJSON(ctx context.Context, op, method, rawURL, apiToken, owner
 // read, so start can still release a lease named in it. A non-2xx response never returns a
 // body.
 func (c *Client) doRequest(ctx context.Context, op, method, rawURL, apiToken, ownerToken string, reqBody []byte) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	return c.doRequestWith(ctx, c.requestTimeout, c.httpClient, op, method, rawURL, apiToken, ownerToken, reqBody)
+}
+
+func (c *Client) doRequestWith(ctx context.Context, timeout time.Duration, hc *http.Client, op, method, rawURL, apiToken, ownerToken string, reqBody []byte) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var body io.Reader = http.NoBody
@@ -371,7 +426,7 @@ func (c *Client) doRequest(ctx context.Context, op, method, rawURL, apiToken, ow
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -381,6 +436,10 @@ func (c *Client) doRequest(ctx context.Context, op, method, rawURL, apiToken, ow
 		}
 		if isDialError(err) {
 			return nil, fmt.Errorf("%s: %w", op, ErrNotRunning)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, fmt.Errorf("%s: %w", op, context.DeadlineExceeded)
 		}
 		return nil, fmt.Errorf("%s: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
 	}
@@ -401,6 +460,10 @@ func (c *Client) doRequest(ctx context.Context, op, method, rawURL, apiToken, ow
 		}
 		if reqCtx.Err() != nil {
 			return prefix, fmt.Errorf("%s: %w", op, reqCtx.Err())
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return prefix, fmt.Errorf("%s: read response: %w", op, context.DeadlineExceeded)
 		}
 		return prefix, fmt.Errorf("%s: read response: %s", op, sanitizeDetail(err.Error(), apiToken, ownerToken))
 	}
