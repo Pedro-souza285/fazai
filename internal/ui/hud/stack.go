@@ -96,7 +96,8 @@ func (h *HUD) left(m *gdk.Monitor) {
 }
 
 // watchMonitor forgets m once it is unplugged, which a hidden window learns from no other
-// signal. Raise never pins a monitor that is gone.
+// signal. Raise never pins a monitor that is gone. A resize of m sends the surface no enter,
+// so its geometry is watched too: a shown capsule is bounded again for the new size.
 func (h *HUD) watchMonitor(m *gdk.Monitor) {
 	if monitorID(m) == monitorID(h.watched) {
 		return
@@ -109,12 +110,18 @@ func (h *HUD) watchMonitor(m *gdk.Monitor) {
 		}
 		h.unwatch()
 	})
+	h.resized = m.NotifyProperty("geometry", func() {
+		if monitorID(h.mon) == monitorID(m) {
+			h.outputChanged()
+		}
+	})
 }
 
 func (h *HUD) unwatch() {
 	if h.watched != nil {
 		h.watched.HandlerDisconnect(h.watch)
-		h.watched, h.watch = nil, 0
+		h.watched.HandlerDisconnect(h.resized)
+		h.watched, h.watch, h.resized = nil, 0, 0
 	}
 }
 
