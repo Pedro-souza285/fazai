@@ -39,7 +39,7 @@ func TestSNIStatusMapping(t *testing.T) {
 	}
 }
 
-func sniTestPixmapsEqual(t *testing.T, got []sniIconPixmap, want []Pixmap) {
+func sniTestPixmapsEqual(t *testing.T, got []Pixmap, want []Pixmap) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("pixmap count = %d, want %d", len(got), len(want))
@@ -57,8 +57,8 @@ func sniTestPixmapsEqual(t *testing.T, got []sniIconPixmap, want []Pixmap) {
 func TestSNIViewOf(t *testing.T) {
 	idle := Snapshot{State: core.StateIdle}
 	view := sniViewOf(idle)
-	if view.title != "fazai" || view.toolTip.Title != "fazai" || view.toolTip.Description != "fazai" {
-		t.Errorf("title/tooltip = %q / %+v", view.title, view.toolTip)
+	if view.title != idle.Title() || view.toolTip.Title != idle.Title() || view.toolTip.Description != "" {
+		t.Errorf("title/tooltip = %q / %+v, want title %q and empty description", view.title, view.toolTip, idle.Title())
 	}
 	if view.status != sniStatusActive {
 		t.Errorf("idle status = %q, want Active", view.status)
@@ -94,16 +94,15 @@ func TestSNIViewDiff(t *testing.T) {
 	base := sniView{
 		title:     "fazai",
 		status:    sniStatusActive,
-		icon:      []sniIconPixmap{{Width: 16, Height: 16, Data: []byte{1, 2, 3, 4}}},
-		attention: []sniIconPixmap{},
+		icon:      []Pixmap{{Width: 16, Height: 16, Data: []byte{1, 2, 3, 4}}},
+		attention: []Pixmap{},
 		toolTip: sniToolTip{
-			IconPixmap:  []sniIconPixmap{},
-			Title:       "fazai",
-			Description: "fazai",
+			IconPixmap: []Pixmap{},
+			Title:      "fazai",
 		},
 	}
-	pix := func(b byte) []sniIconPixmap {
-		return []sniIconPixmap{{Width: 16, Height: 16, Data: []byte{b}}}
+	pix := func(b byte) []Pixmap {
+		return []Pixmap{{Width: 16, Height: 16, Data: []byte{b}}}
 	}
 
 	if changed, emissions := sniViewDiff(base, base); len(changed) != 0 || len(emissions) != 0 {
@@ -169,8 +168,8 @@ func TestSNIViewDiff(t *testing.T) {
 
 func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	snap := Snapshot{State: core.StateWaiting}
-	it := &sniItem{snap: snap}
-	props := it.propertiesLocked()
+	it := &sniItem{view: sniViewOf(snap)}
+	props := sniPropertiesMap(it.currentView())
 
 	wantSig := map[string]string{
 		"Category":            "s",
@@ -206,7 +205,7 @@ func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	if props["Category"].Value() != sniItemCategory || props["Id"].Value() != sniItemID {
 		t.Errorf("Category/Id = %v/%v", props["Category"].Value(), props["Id"].Value())
 	}
-	if props["Title"].Value() != "fazai" || props["Status"].Value() != sniStatusNeedsAttention {
+	if props["Title"].Value() != snap.Title() || props["Status"].Value() != sniStatusNeedsAttention {
 		t.Errorf("Title/Status = %v/%v", props["Title"].Value(), props["Status"].Value())
 	}
 	if props["WindowId"].Value() != int32(0) || props["ItemIsMenu"].Value() != false {
@@ -215,12 +214,12 @@ func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	if props["Menu"].Value() != menuPath || props["Menu"].Value() != dbus.ObjectPath("/Menu") {
 		t.Errorf("Menu = %v, want %v", props["Menu"].Value(), menuPath)
 	}
-	var att []sniIconPixmap
+	var att []Pixmap
 	if err := props["AttentionIconPixmap"].Store(&att); err != nil {
 		t.Fatalf("storing AttentionIconPixmap: %v", err)
 	}
 	sniTestPixmapsEqual(t, att, snap.Pixmaps())
-	var icon []sniIconPixmap
+	var icon []Pixmap
 	if err := props["IconPixmap"].Store(&icon); err != nil {
 		t.Fatalf("storing IconPixmap: %v", err)
 	}
@@ -229,23 +228,29 @@ func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	if err := props["ToolTip"].Store(&tip); err != nil {
 		t.Fatalf("storing ToolTip: %v", err)
 	}
-	if tip.Title != "fazai" || tip.Description != "fazai" || tip.IconName != "" {
-		t.Errorf("ToolTip = %+v", tip)
+	if tip.Title != snap.Title() || tip.Description != "" || tip.IconName != "" {
+		t.Errorf("ToolTip = %+v, want title %q and empty description", tip, snap.Title())
 	}
-	var overlay []sniIconPixmap
+	var overlay []Pixmap
 	if err := props["OverlayIconPixmap"].Store(&overlay); err != nil || len(overlay) != 0 {
 		t.Errorf("OverlayIconPixmap = %v, %v; want empty", overlay, err)
 	}
 
-	idleProps := (&sniItem{snap: Snapshot{State: core.StateIdle}}).propertiesLocked()
-	var idleAtt []sniIconPixmap
+	idleProps := sniPropertiesMap(sniViewOf(Snapshot{State: core.StateIdle}))
+	var idleAtt []Pixmap
 	if err := idleProps["AttentionIconPixmap"].Store(&idleAtt); err != nil || len(idleAtt) != 0 {
 		t.Errorf("idle AttentionIconPixmap = %v, %v; want empty", idleAtt, err)
 	}
 }
 
+func TestSNINewItemRejectsNilAction(t *testing.T) {
+	if _, err := newSNIItem(nil, Snapshot{State: core.StateIdle}, nil); err == nil {
+		t.Fatal("newSNIItem accepted a nil action callback")
+	}
+}
+
 func TestSNIPropertiesErrors(t *testing.T) {
-	p := &sniProperties{item: &sniItem{snap: Snapshot{State: core.StateIdle}}}
+	p := &sniProperties{item: &sniItem{view: sniViewOf(Snapshot{State: core.StateIdle})}}
 	if _, err := p.Get("org.example.Other", "Title"); err != prop.ErrIfaceNotFound {
 		t.Errorf("Get other iface error = %v", err)
 	}

@@ -118,7 +118,7 @@ func TestRunAbsentBusSilent(t *testing.T) {
 	changes := make(chan Snapshot)
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(context.Background(), Snapshot{State: core.StateIdle}, changes, nil)
+		done <- Run(context.Background(), Snapshot{State: core.StateIdle}, changes, func(Action) {})
 	}()
 	select {
 	case err := <-done:
@@ -133,6 +133,14 @@ func TestRunAbsentBusSilent(t *testing.T) {
 	cancel()
 	if err := Run(ctx, Snapshot{State: core.StateIdle}, make(chan Snapshot), func(Action) {}); err != nil {
 		t.Errorf("Run with canceled context = %v, want nil", err)
+	}
+}
+
+func TestRunRejectsNilAction(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "absent"))
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if err := Run(context.Background(), Snapshot{State: core.StateIdle}, make(chan Snapshot), nil); err == nil {
+		t.Fatal("Run accepted a nil action callback")
 	}
 }
 
@@ -185,6 +193,30 @@ func TestBusWatcherOwner(t *testing.T) {
 		{
 			name:     "short body",
 			sig:      &dbus.Signal{Name: "org.freedesktop.DBus.NameOwnerChanged", Body: []any{busWatcherName}},
+			relevant: false,
+		},
+		{
+			name: "non-string name",
+			sig: &dbus.Signal{Name: "org.freedesktop.DBus.NameOwnerChanged",
+				Body: []any{7, ":1.2", ":1.3"}},
+			relevant: false,
+		},
+		{
+			name: "non-string old owner",
+			sig: &dbus.Signal{Name: "org.freedesktop.DBus.NameOwnerChanged",
+				Body: []any{busWatcherName, 7, ":1.3"}},
+			relevant: false,
+		},
+		{
+			name: "non-string new owner",
+			sig: &dbus.Signal{Name: "org.freedesktop.DBus.NameOwnerChanged",
+				Body: []any{busWatcherName, ":1.2", 7}},
+			relevant: false,
+		},
+		{
+			name: "long body",
+			sig: &dbus.Signal{Name: "org.freedesktop.DBus.NameOwnerChanged",
+				Body: []any{busWatcherName, ":1.2", ":1.3", ":1.4"}},
 			relevant: false,
 		},
 		{name: "nil", sig: nil, relevant: false},

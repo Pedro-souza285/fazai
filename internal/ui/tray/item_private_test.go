@@ -3,6 +3,7 @@ package tray
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -23,11 +24,11 @@ func sniTestDialBus(t *testing.T) *dbus.Conn {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := busDialSession(ctx)
+	bc, err := busDialSession(ctx)
 	if err != nil {
 		t.Fatalf("dialing private test bus: %v", err)
 	}
-	return conn
+	return bc.conn
 }
 
 func sniTestRequestName(conn *dbus.Conn, name string) (dbus.RequestNameReply, error) {
@@ -40,9 +41,11 @@ func sniTestRequestName(conn *dbus.Conn, name string) (dbus.RequestNameReply, er
 }
 
 // sniTestWatcher is a minimal org.kde.StatusNotifierWatcher fake. It records the item service
-// name from RegisterStatusNotifierItem; when blocking is set the method stalls until stopped.
+// name from RegisterStatusNotifierItem; when blocking is set the method notifies started and
+// then stalls until stopped.
 type sniTestWatcher struct {
 	conn       *dbus.Conn
+	started    chan string
 	regs       chan string
 	block      chan struct{}
 	unblockOne sync.Once
@@ -52,7 +55,7 @@ type sniTestWatcher struct {
 func sniTestNewWatcher(t *testing.T, blocking bool) *sniTestWatcher {
 	t.Helper()
 	conn := sniTestDialBus(t)
-	w := &sniTestWatcher{conn: conn, regs: make(chan string, 32)}
+	w := &sniTestWatcher{conn: conn, started: make(chan string, 32), regs: make(chan string, 32)}
 	if blocking {
 		w.block = make(chan struct{})
 	}
@@ -72,6 +75,10 @@ func sniTestNewWatcher(t *testing.T, blocking bool) *sniTestWatcher {
 }
 
 func (w *sniTestWatcher) RegisterStatusNotifierItem(service string) *dbus.Error {
+	select {
+	case w.started <- service:
+	default:
+	}
 	if w.block != nil {
 		select {
 		case <-w.block:
@@ -83,6 +90,17 @@ func (w *sniTestWatcher) RegisterStatusNotifierItem(service string) *dbus.Error 
 	default:
 	}
 	return nil
+}
+
+func sniTestCheckItemName(t *testing.T, service string) {
+	t.Helper()
+	if service == "" {
+		t.Fatal("watcher received an empty item service name")
+	}
+	prefix := fmt.Sprintf("%s-%d-", busItemPrefix, os.Getpid())
+	if !strings.HasPrefix(service, prefix) {
+		t.Errorf("registered service = %q, want prefix %q", service, prefix)
+	}
 }
 
 func (w *sniTestWatcher) unblockHandler() {
@@ -104,17 +122,23 @@ func (w *sniTestWatcher) stop() {
 	})
 }
 
+func (w *sniTestWatcher) waitStarted(t *testing.T) string {
+	t.Helper()
+	select {
+	case service := <-w.started:
+		sniTestCheckItemName(t, service)
+		return service
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for watcher registration to start")
+		return ""
+	}
+}
+
 func (w *sniTestWatcher) waitRegistration(t *testing.T) string {
 	t.Helper()
 	select {
 	case service := <-w.regs:
-		if service == "" {
-			t.Fatal("fake watcher received an empty item service name")
-		}
-		prefix := fmt.Sprintf("%s-%d-", busItemPrefix, os.Getpid())
-		if !strings.HasPrefix(service, prefix) {
-			t.Errorf("registered service = %q, want prefix %q", service, prefix)
-		}
+		sniTestCheckItemName(t, service)
 		return service
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for StatusNotifierWatcher registration")
@@ -297,13 +321,13 @@ func sniTestCheckSNIProps(t *testing.T, client *dbus.Conn, service string, snap 
 		t.Errorf("Menu = %q, %v; want %q", menu, err, menuPath)
 	}
 
-	var icon []sniIconPixmap
+	var icon []Pixmap
 	if err := all["IconPixmap"].Store(&icon); err != nil {
 		t.Fatalf("storing IconPixmap: %v", err)
 	}
 	sniTestPixmapsEqual(t, icon, snap.Pixmaps())
 
-	var attention []sniIconPixmap
+	var attention []Pixmap
 	if err := all["AttentionIconPixmap"].Store(&attention); err != nil {
 		t.Fatalf("storing AttentionIconPixmap: %v", err)
 	}
@@ -313,7 +337,7 @@ func sniTestCheckSNIProps(t *testing.T, client *dbus.Conn, service string, snap 
 		t.Errorf("AttentionIconPixmap has %d entries while Status is Active", len(attention))
 	}
 
-	var overlay []sniIconPixmap
+	var overlay []Pixmap
 	if err := all["OverlayIconPixmap"].Store(&overlay); err != nil || len(overlay) != 0 {
 		t.Errorf("OverlayIconPixmap = %d entries, %v; want empty", len(overlay), err)
 	}
@@ -322,8 +346,8 @@ func sniTestCheckSNIProps(t *testing.T, client *dbus.Conn, service string, snap 
 	if err := all["ToolTip"].Store(&tip); err != nil {
 		t.Fatalf("storing ToolTip: %v", err)
 	}
-	if tip.Title != snap.Title() || tip.Description != sniItemDescription || tip.IconName != "" || len(tip.IconPixmap) != 0 {
-		t.Errorf("ToolTip = %+v, want title %q and description %q with empty icon", tip, snap.Title(), sniItemDescription)
+	if tip.Title != snap.Title() || tip.Description != "" || tip.IconName != "" || len(tip.IconPixmap) != 0 {
+		t.Errorf("ToolTip = %+v, want title %q and empty description/icon", tip, snap.Title())
 	}
 
 	// Get must agree with GetAll for a representative property.
@@ -363,7 +387,10 @@ func sniTestWaitSignal(t *testing.T, ch chan *dbus.Signal, what string, want fun
 	defer timer.Stop()
 	for {
 		select {
-		case sig := <-ch:
+		case sig, ok := <-ch:
+			if !ok {
+				t.Fatalf("signal channel closed while waiting for %s", what)
+			}
 			if sig != nil && want(sig) {
 				return sig
 			}
@@ -382,25 +409,23 @@ func sniTestIsItemPropertiesChanged(sig *dbus.Signal) bool {
 	return iface == sniItemInterface
 }
 
-// sniTestExpectUpdate checks the wire signals for the prev -> next view transition computed by
-// sniViewDiff: each item signal in order with its payload, then PropertiesChanged.
-func sniTestExpectUpdate(t *testing.T, sigs chan *dbus.Signal, prev, next Snapshot) {
+// sniTestExpectSNISignals checks the exact org.kde.StatusNotifierItem signal members from the
+// spec in emission order, followed by PropertiesChanged listing exactly changed with the given
+// D-Bus signatures. status is the NewStatus argument when NewStatus is expected.
+func sniTestExpectSNISignals(t *testing.T, sigs chan *dbus.Signal, signals []string, status string, changed map[string]string) {
 	t.Helper()
-	changed, emissions := sniViewDiff(sniViewOf(prev), sniViewOf(next))
-	for _, em := range emissions {
-		em := em
-		what := "signal " + em.member
+	for _, member := range signals {
+		member := member
+		what := "signal " + member
 		sig := sniTestWaitSignal(t, sigs, what, func(s *dbus.Signal) bool {
-			if s.Name != sniItemInterface+"."+em.member {
-				return false
-			}
-			if em.member == "NewStatus" {
-				return len(s.Body) == 1 && s.Body[0] == em.status
-			}
-			return len(s.Body) == 0
+			return s.Name == sniItemInterface+"."+member
 		})
-		if sig.Name != sniItemInterface+"."+em.member {
-			t.Errorf("got signal %s, want %s.%s", sig.Name, sniItemInterface, em.member)
+		if member == "NewStatus" {
+			if len(sig.Body) != 1 || sig.Body[0] != status {
+				t.Errorf("NewStatus body = %v, want [%q]", sig.Body, status)
+			}
+		} else if len(sig.Body) != 0 {
+			t.Errorf("%s body = %v, want empty", member, sig.Body)
 		}
 	}
 	if len(changed) == 0 {
@@ -414,21 +439,17 @@ func sniTestExpectUpdate(t *testing.T, sigs chan *dbus.Signal, prev, next Snapsh
 	if len(props) != len(changed) {
 		t.Errorf("PropertiesChanged changed %d properties, want %d (%v)", len(props), len(changed), props)
 	}
-	for name := range changed {
-		if _, ok := props[name]; !ok {
-			t.Errorf("PropertiesChanged missing changed property %s", name)
-		}
-	}
-	for name, v := range props {
-		want, ok := changed[name]
+	for name, signature := range changed {
+		v, ok := props[name]
 		if !ok {
+			t.Errorf("PropertiesChanged missing changed property %s", name)
 			continue
 		}
-		if v.Signature() != want.Signature() {
-			t.Errorf("PropertiesChanged %s signature = %q, want %q", name, v.Signature(), want.Signature())
+		if got := v.Signature().String(); got != signature {
+			t.Errorf("PropertiesChanged %s signature = %q, want %q", name, got, signature)
 		}
-		if name == "Status" && v.Value() != want.Value() {
-			t.Errorf("PropertiesChanged Status = %v, want %v", v.Value(), want.Value())
+		if name == "Status" && status != "" && v.Value() != status {
+			t.Errorf("PropertiesChanged Status = %v, want %q", v.Value(), status)
 		}
 	}
 	inval, ok := sig.Body[2].([]string)
@@ -443,7 +464,10 @@ func sniTestExpectNoItemSignals(t *testing.T, sigs chan *dbus.Signal, wait time.
 	defer timer.Stop()
 	for {
 		select {
-		case sig := <-sigs:
+		case sig, ok := <-sigs:
+			if !ok {
+				t.Fatal("signal channel closed while checking for unexpected item signals")
+			}
 			if sig == nil {
 				continue
 			}
@@ -456,25 +480,28 @@ func sniTestExpectNoItemSignals(t *testing.T, sigs chan *dbus.Signal, wait time.
 	}
 }
 
-func sniTestNameOwner(client *dbus.Conn, name string) (string, error) {
+func sniTestNameHasOwner(t *testing.T, client *dbus.Conn, name string) bool {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	var owner string
-	err := client.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner",
-		dbus.FlagNoAutoStart, name).Store(&owner)
-	return owner, err
+	var owned bool
+	err := client.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.NameHasOwner",
+		dbus.FlagNoAutoStart, name).Store(&owned)
+	if err != nil {
+		t.Fatalf("NameHasOwner(%q): %v", name, err)
+	}
+	return owned
 }
 
 func sniTestWaitNameReleased(t *testing.T, client *dbus.Conn, name string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		owner, err := sniTestNameOwner(client, name)
-		if err != nil {
+		if !sniTestNameHasOwner(t, client, name) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("bus name %q is still owned by %q after Run returned", name, owner)
+			t.Fatalf("bus name %q is still owned after Run returned", name)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -585,7 +612,10 @@ func TestLiveTraySNISignalsAndChanges(t *testing.T) {
 
 	waiting := Snapshot{State: core.StateWaiting}
 	h.send(t, waiting)
-	sniTestExpectUpdate(t, sigs, initial, waiting)
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon", "NewStatus"},
+		sniStatusNeedsAttention,
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)", "Status": "s"})
 	sniTestCheckSNIProps(t, client, service, waiting)
 	if got := sniTestGetString(t, client, service, "Status"); got != sniStatusNeedsAttention {
 		t.Errorf("Status after waiting = %q, want %q", got, sniStatusNeedsAttention)
@@ -598,13 +628,19 @@ func TestLiveTraySNISignalsAndChanges(t *testing.T) {
 	// Yolo changes the icon set.
 	yolo := Snapshot{State: core.StateWaiting, Yolo: true}
 	h.send(t, yolo)
-	sniTestExpectUpdate(t, sigs, waiting, yolo)
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon"},
+		"",
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)"})
 	sniTestCheckSNIProps(t, client, service, yolo)
 
 	// Returning to an active state clears the attention icon and status.
 	idle := Snapshot{State: core.StateIdle}
 	h.send(t, idle)
-	sniTestExpectUpdate(t, sigs, yolo, idle)
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon", "NewStatus"},
+		sniStatusActive,
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)", "Status": "s"})
 	sniTestCheckSNIProps(t, client, service, idle)
 	if got := sniTestGetString(t, client, service, "Status"); got != sniStatusActive {
 		t.Errorf("Status after idle = %q, want %q", got, sniStatusActive)
@@ -625,9 +661,14 @@ func TestLiveTraySNILateWatcher(t *testing.T) {
 	_ = actions
 
 	// No watcher yet: Run stays alive silently, and still applies changes.
+	itemName := sniTestWaitItemName(t, client)
+	sigs := sniTestWatchSignals(t, client)
 	waiting := Snapshot{State: core.StateWaiting}
 	h.send(t, waiting)
-	time.Sleep(200 * time.Millisecond)
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon", "NewStatus"},
+		sniStatusNeedsAttention,
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)", "Status": "s"})
 	select {
 	case <-h.stopped:
 		t.Fatal("Run exited with no watcher while changes were open")
@@ -636,6 +677,9 @@ func TestLiveTraySNILateWatcher(t *testing.T) {
 
 	w := sniTestNewWatcher(t, false)
 	service := w.waitRegistration(t)
+	if service != itemName {
+		t.Errorf("late registration = %q, want %q", service, itemName)
+	}
 	sniTestCheckSNIProps(t, client, service, waiting)
 
 	if err := h.cancelAndWait(t); err != nil {
@@ -650,19 +694,29 @@ func TestLiveTraySNIWatcherReplacement(t *testing.T) {
 	actions := make(chan Action, 16)
 	initial := Snapshot{State: core.StateIdle}
 	h := sniTestStartRun(t, initial, func(a Action) { actions <- a })
-	service := w1.waitRegistration(t)
+	service := w1.waitStarted(t)
+	if registered := w1.waitRegistration(t); registered != service {
+		t.Errorf("first registration = %q, want %q", registered, service)
+	}
 	sniTestCheckSNIProps(t, client, service, initial)
+	sigs := sniTestWatchSignals(t, client)
 
 	// Replace the watcher while a state change is in flight.
 	w1.stop()
-	thinking := Snapshot{State: core.StateThinking}
-	h.send(t, thinking)
+	waiting := Snapshot{State: core.StateWaiting}
+	h.send(t, waiting)
 	w2 := sniTestNewWatcher(t, false)
-	service2 := w2.waitRegistration(t)
-	if service2 != service {
-		t.Errorf("replacement registered %q, want %q", service2, service)
+	if started := w2.waitStarted(t); started != service {
+		t.Errorf("replacement registration started for %q, want %q", started, service)
 	}
-	sniTestCheckSNIProps(t, client, service, thinking)
+	if registered := w2.waitRegistration(t); registered != service {
+		t.Errorf("replacement registered %q, want %q", registered, service)
+	}
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon", "NewStatus"},
+		sniStatusNeedsAttention,
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)", "Status": "s"})
+	sniTestCheckSNIProps(t, client, service, waiting)
 
 	obj := client.Object(service, sniItemPath)
 	sniTestCall(t, obj, sniItemInterface+".Activate", int32(0), int32(0))
@@ -683,16 +737,20 @@ func TestLiveTraySNIWatcherReplacement(t *testing.T) {
 
 func TestLiveTraySNIUnresponsiveWatcher(t *testing.T) {
 	client := privateTrayBus(t)
-	sniTestNewWatcher(t, true) // RegisterStatusNotifierItem stalls until cleanup
+	w := sniTestNewWatcher(t, true) // RegisterStatusNotifierItem notifies started then stalls
 	actions := make(chan Action, 16)
 	initial := Snapshot{State: core.StateIdle}
 	h := sniTestStartRun(t, initial, func(a Action) { actions <- a })
-	time.Sleep(100 * time.Millisecond)
+	service := w.waitStarted(t)
+	sigs := sniTestWatchSignals(t, client)
 
 	// Snapshot changes and activation must not wait on the stalled registration.
 	waiting := Snapshot{State: core.StateWaiting}
 	h.send(t, waiting)
-	service := sniTestWaitItemName(t, client)
+	sniTestExpectSNISignals(t, sigs,
+		[]string{"NewIcon", "NewAttentionIcon", "NewStatus"},
+		sniStatusNeedsAttention,
+		map[string]string{"IconPixmap": "a(iiay)", "AttentionIconPixmap": "a(iiay)", "Status": "s"})
 	sniTestCheckSNIProps(t, client, service, waiting)
 	obj := client.Object(service, sniItemPath)
 	start := time.Now()
@@ -763,8 +821,8 @@ func TestLiveTraySNIUniqueNamesAndClosedChanges(t *testing.T) {
 		t.Errorf("first Run returned %v on closed changes, want nil", err)
 	}
 	sniTestWaitNameReleased(t, client, name1)
-	if _, err := sniTestNameOwner(client, name2); err != nil {
-		t.Errorf("second item's bus name disappeared with the first: %v", err)
+	if !sniTestNameHasOwner(t, client, name2) {
+		t.Error("second item's bus name disappeared with the first")
 	}
 
 	if err := h2.cancelAndWait(t); err != nil {
@@ -775,19 +833,156 @@ func TestLiveTraySNIUniqueNamesAndClosedChanges(t *testing.T) {
 
 func TestLiveTraySNINoHostCancelAndClose(t *testing.T) {
 	client := privateTrayBus(t)
+	act := func(Action) {}
 	// No watcher at all: Run stays alive and exits cleanly on cancel or closed changes.
-	h1 := sniTestStartRun(t, Snapshot{State: core.StateIdle}, nil)
-	time.Sleep(150 * time.Millisecond)
+	h1 := sniTestStartRun(t, Snapshot{State: core.StateIdle}, act)
 	name := sniTestWaitItemName(t, client)
 	if err := h1.cancelAndWait(t); err != nil {
 		t.Fatalf("Run returned %v on cancel with no watcher, want nil", err)
 	}
 	sniTestWaitNameReleased(t, client, name)
 
-	h2 := sniTestStartRun(t, Snapshot{State: core.StateIdle}, nil)
-	time.Sleep(150 * time.Millisecond)
+	h2 := sniTestStartRun(t, Snapshot{State: core.StateIdle}, act)
+	name2 := sniTestWaitItemName(t, client)
 	close(h2.changes)
 	if err := h2.wait(t); err != nil {
 		t.Fatalf("Run returned %v on closed changes with no watcher, want nil", err)
 	}
+	sniTestWaitNameReleased(t, client, name2)
+}
+
+// TestLiveTraySNIDisconnectWhileIdle drops the bus socket under an idle runner and expects it
+// to return promptly with its item name released.
+func TestLiveTraySNIDisconnectWhileIdle(t *testing.T) {
+	client := privateTrayBus(t)
+	w := sniTestNewWatcher(t, false)
+	actions := make(chan Action, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	bc, err := busDialSession(ctx)
+	if err != nil {
+		cancel()
+		t.Fatalf("dialing private test bus: %v", err)
+	}
+	changes := make(chan Snapshot)
+	done := make(chan error, 1)
+	stopped := make(chan struct{})
+	go func() {
+		done <- run(ctx, bc, Snapshot{State: core.StateIdle}, changes, func(a Action) { actions <- a })
+		close(stopped)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-stopped:
+		case <-time.After(4 * time.Second):
+			t.Errorf("run did not stop after cleanup")
+		}
+	})
+	service := w.waitRegistration(t)
+	sniTestCheckSNIProps(t, client, service, Snapshot{State: core.StateIdle})
+
+	// Drop the connection like a vanished session bus while changes stays idle.
+	start := time.Now()
+	if err := bc.raw.Close(); err != nil {
+		t.Fatalf("closing raw bus socket: %v", err)
+	}
+	select {
+	case <-stopped:
+		if err := <-done; err != nil {
+			t.Fatalf("run returned %v after bus disconnect, want nil", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not return after the bus disconnected while idle")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("disconnect shutdown took %s", d)
+	}
+	sniTestWaitNameReleased(t, client, service)
+}
+
+// TestLiveTraySNIBlockedWriteCancelAndCleanup uses an in-memory D-Bus connection with no reader
+// so a signal write blocks, then verifies context cancellation and connection cleanup both
+// interrupt it promptly. It is gated by the private tray bus like the other live tray tests.
+func TestLiveTraySNIBlockedWriteCancelAndCleanup(t *testing.T) {
+	_ = privateTrayBus(t)
+	t.Run("context cancel interrupts blocked write", func(t *testing.T) {
+		bc, conn := sniTestPipeConn(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop := bc.abortOnCancel(ctx)
+		defer stop()
+		writeDone := make(chan error, 1)
+		go func() {
+			writeDone <- conn.Emit(sniItemPath, sniItemInterface+".NewIcon")
+		}()
+		time.Sleep(50 * time.Millisecond)
+		start := time.Now()
+		cancel()
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				t.Error("blocked write reported success after cancellation")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("context cancellation did not interrupt the blocked write")
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("cancelling the blocked write took %s", d)
+		}
+		wait := make(chan struct{})
+		go func() {
+			bc.close()
+			close(wait)
+		}()
+		select {
+		case <-wait:
+		case <-time.After(2 * time.Second):
+			t.Fatal("connection cleanup blocked after cancellation")
+		}
+	})
+
+	t.Run("cleanup interrupts blocked write", func(t *testing.T) {
+		bc, conn := sniTestPipeConn(t)
+		writeDone := make(chan error, 1)
+		go func() {
+			writeDone <- conn.Emit(sniItemPath, sniItemInterface+".NewIcon")
+		}()
+		time.Sleep(50 * time.Millisecond)
+		start := time.Now()
+		wait := make(chan struct{})
+		go func() {
+			bc.close()
+			close(wait)
+		}()
+		select {
+		case <-wait:
+		case <-time.After(2 * time.Second):
+			t.Fatal("connection cleanup blocked behind a stalled write")
+		}
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				t.Error("blocked write reported success after cleanup")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("cleanup did not unblock the stalled write")
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Errorf("cleanup of the blocked write took %s", d)
+		}
+	})
+}
+
+func sniTestPipeConn(t *testing.T) (*busConn, *dbus.Conn) {
+	t.Helper()
+	local, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		_ = local.Close()
+	})
+	conn, err := dbus.NewConn(local)
+	if err != nil {
+		t.Fatalf("dbus.NewConn on in-memory pipe: %v", err)
+	}
+	return &busConn{conn: conn, raw: local}, conn
 }
