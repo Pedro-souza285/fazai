@@ -35,7 +35,7 @@ How often it asks is up to you, under **Ask before** in Settings:
 | **Every change** | every step that changes something |
 | **Commands only** | only shell commands |
 
-Shell commands always ask, whatever the setting.
+Shell commands always ask, whatever the setting — unless you turn on [yolo](./cli.md#yolo) with `fazai ctl yolo on`, which asks for nothing at all.
 
 ## Taking over
 

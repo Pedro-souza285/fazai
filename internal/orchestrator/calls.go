@@ -392,6 +392,9 @@ func (c *Controller) checkLocked(cl *call, acts bool) (mcp.CallResult, bool) {
 }
 
 func (c *Controller) needsApprovalLocked(p tools.Prepared) bool {
+	if c.settings.Approvals == core.ApproveYolo {
+		return false // yolo asks for nothing, not even a mandatory run_command approval
+	}
 	if p.MandatoryApproval {
 		return true
 	}
