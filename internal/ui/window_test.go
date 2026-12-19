@@ -427,8 +427,8 @@ func TestAppSavedSettingsMoveHUDAndOverlayOnly(t *testing.T) {
 	unset := same
 	unset.HUDEdge = ""
 	r.onMain(t, func() { w.hooks.applied(unset) })
-	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"top", "bottom", "top"}) {
-		t.Fatalf("SetEdge calls = %v, want [top bottom top]", got)
+	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom", "top"}) {
+		t.Fatalf("SetEdge calls = %v, want only the effective changes [bottom top]", got)
 	}
 	if got := r.ov.Annotate(rectAnn(10, 10, 20, 20, 0)); got == "" {
 		t.Fatal("Annotate after turning the overlay back on returned empty")

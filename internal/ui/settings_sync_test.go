@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 )
@@ -76,6 +77,21 @@ func publishActiveTurn(r *windowRig) {
 	r.ctl.Publish(core.Event{Kind: core.EvStepStarted, Conversation: "c1", Turn: 1, Step: step})
 }
 
+// waitSettingsFlush waits for count EvSettings reads since beforeReads, then for the fake
+// main loop to pass the end of their dispatcher batches. The final refresh count proves the
+// HUD paint came from the real coalesced flush rather than from a test-side barrier event.
+func waitSettingsFlush(t *testing.T, r *windowRig, ctl *settingsTestCtl, beforeReads int64, count int64, beforeRefreshes int) {
+	t.Helper()
+	waitCondition(t, 2*time.Second, func() bool {
+		return ctl.settingsReads()-beforeReads >= count
+	})
+	r.loop.flush(t)
+	_, refreshes, _, _, _ := r.loop.currentHUD().snapshot()
+	if refreshes <= beforeRefreshes {
+		t.Fatalf("EvSettings refreshes = %d, want more than %d", refreshes, beforeRefreshes)
+	}
+}
+
 func anySettingsChange(c settingsChange) bool {
 	return c.edgeChanged || c.overlayChanged || c.yoloChanged
 }
@@ -136,7 +152,10 @@ func TestAppSeedsYoloFromStatus(t *testing.T) {
 			st.Settings.Approvals = core.ApproveYolo
 			r, _, stop := startSettingsRig(t, st)
 
-			v, _, _, _, _ := r.loop.currentHUD().snapshot()
+			v, refreshes, _, _, _ := r.loop.currentHUD().snapshot()
+			if refreshes == 0 {
+				t.Fatal("seeded HUD view was never flushed")
+			}
 			if !v.Yolo {
 				t.Fatal("seeded HUD view has Yolo off, want on")
 			}
@@ -169,13 +188,13 @@ func TestAppEvSettingsUpdatesYoloIdleAndActive(t *testing.T) {
 				publishActiveTurn(r)
 				r.sync(t, "active-before-settings")
 			}
-			before, _, _, _, _ := h.snapshot()
+			before, refreshes, _, _, _ := h.snapshot()
 
 			on := core.DefaultSettings()
 			on.Approvals = core.ApproveYolo
 			reads := ctl.settingsReads()
 			publishStoredSettings(t, ctl, on)
-			r.sync(t, "yolo-on")
+			waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
 			after, _, _, _, _ := h.snapshot()
 			if !after.Yolo {
@@ -189,8 +208,10 @@ func TestAppEvSettingsUpdatesYoloIdleAndActive(t *testing.T) {
 			}
 
 			off := core.DefaultSettings()
+			reads = ctl.settingsReads()
+			_, refreshes, _, _, _ = h.snapshot()
 			publishStoredSettings(t, ctl, off)
-			r.sync(t, "yolo-off")
+			waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 			after, _, _, _, _ = h.snapshot()
 			if after.Yolo {
 				t.Fatal("HUD view after external Yolo off has Yolo on")
@@ -213,9 +234,11 @@ func TestAppEvSettingsAppliesEdgeAndOverlayOnce(t *testing.T) {
 	changed.HUDEdge = "bottom"
 	changed.ShowOverlay = false
 	ctl.store(t, changed)
+	reads := ctl.settingsReads()
+	_, refreshes, _, _, _ := h.snapshot()
 	ctl.Publish(core.Event{Kind: core.EvSettings})
 	ctl.Publish(core.Event{Kind: core.EvSettings})
-	r.sync(t, "edge-overlay-off")
+	waitSettingsFlush(t, r, ctl, reads, 2, refreshes)
 
 	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom"}) {
 		t.Fatalf("SetEdge calls after duplicate settings events = %v, want [bottom]", got)
@@ -225,8 +248,10 @@ func TestAppEvSettingsAppliesEdgeAndOverlayOnce(t *testing.T) {
 	}
 
 	restore := core.DefaultSettings()
+	reads = ctl.settingsReads()
+	_, refreshes, _, _, _ = h.snapshot()
 	publishStoredSettings(t, ctl, restore)
-	r.sync(t, "edge-overlay-on")
+	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom", "top"}) {
 		t.Fatalf("SetEdge calls after restore = %v, want [bottom top]", got)
 	}
@@ -249,10 +274,12 @@ func TestAppSuccessfulSaveAndLocalEchoApplyOnce(t *testing.T) {
 	saved.ShowOverlay = false
 	saved.Approvals = core.ApproveYolo
 	ctl.store(t, saved)
+	reads := ctl.settingsReads()
+	_, refreshes, _, _, _ := h.snapshot()
 	ctl.Publish(core.Event{Kind: core.EvSettings})
 	r.onMain(t, func() { w.hooks.applied(saved) })
 	ctl.Publish(core.Event{Kind: core.EvSettings})
-	r.sync(t, "save-echo")
+	waitSettingsFlush(t, r, ctl, reads, 2, refreshes)
 
 	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom"}) {
 		t.Fatalf("SetEdge calls after a save and its echoes = %v, want [bottom]", got)
@@ -270,9 +297,11 @@ func TestAppSuccessfulSaveAndLocalEchoApplyOnce(t *testing.T) {
 	unrelated.Effort = "high"
 	unrelated.Language = "en-US"
 	ctl.store(t, unrelated)
+	reads = ctl.settingsReads()
+	_, refreshes, _, _, _ = h.snapshot()
 	ctl.Publish(core.Event{Kind: core.EvSettings})
 	r.onMain(t, func() { w.hooks.applied(unrelated) })
-	r.sync(t, "unrelated-save")
+	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
 	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom"}) {
 		t.Fatalf("SetEdge calls after unrelated settings = %v, want still [bottom]", got)
@@ -296,16 +325,14 @@ func TestAppWindowStillGetsModelsAndSettingsEvents(t *testing.T) {
 
 	list := core.ModelList{Agent: core.AgentClaude, Models: []core.ModelInfo{{ID: "opus", Name: "Opus", Default: true}}}
 	reads := ctl.settingsReads()
+	_, refreshes, _, _, _ := r.loop.currentHUD().snapshot()
 	ctl.Publish(core.Event{Kind: core.EvModels, Models: &list})
 	ctl.Publish(core.Event{Kind: core.EvSettings})
-	r.sync(t, "settings-routed")
+	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
 	kinds := recordedKinds(w)
-	modelsAt := slices.Index(kinds, core.EvModels)
-	settingsAt := slices.Index(kinds, core.EvSettings)
-	healthAt := slices.Index(kinds, core.EvHealth)
-	if modelsAt < 0 || settingsAt != modelsAt+1 || healthAt <= settingsAt {
-		t.Fatalf("window event kinds = %v, want models, settings, then health", kinds)
+	if !slices.Equal(kinds, []core.EventKind{core.EvModels, core.EvSettings}) {
+		t.Fatalf("window event kinds = %v, want [models settings]", kinds)
 	}
 	if got := ctl.settingsReads(); got != reads+1 {
 		t.Fatalf("Settings reads for one routed EvSettings = %d, want %d", got, reads+1)
@@ -330,8 +357,9 @@ func TestAppFailedSettingsUpdateLeavesHostUnchanged(t *testing.T) {
 
 	// Even a stray change signal carries no payload: the host rereads the unchanged memory image.
 	reads := ctl.settingsReads()
+	_, refreshes, _, _, _ := h.snapshot()
 	ctl.Publish(core.Event{Kind: core.EvSettings})
-	r.sync(t, "failed-update")
+	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
 	if got := h.setEdgeCalls(); len(got) != 0 {
 		t.Fatalf("SetEdge calls after a failed update = %v, want none", got)

@@ -74,10 +74,11 @@ type App struct {
 
 	// Main-thread state owned between activate and shutdown. ctl is set at activation and
 	// cleared at shutdown, so main-loop work queued around those edges finds it nil.
-	ctl   core.Controller
-	model *hudmodel.Model
-	hud   hudSurface
-	win   mainWindow
+	ctl      core.Controller
+	model    *hudmodel.Model
+	settings settingsSync
+	hud      hudSurface
+	win      mainWindow
 
 	// reduced is the desktop's reduced-motion setting, seeded by the GTK loop before
 	// activation and kept by its one watch, which unwatchAnimations disconnects. Main thread.
@@ -190,6 +191,7 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 				a.hud = nil
 			}
 			a.model = nil
+			a.settings = settingsSync{}
 			a.ctl = nil
 		})
 	}
@@ -218,6 +220,7 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 
 		a.ctl = ctl
 		a.model = model
+		a.settings = seedSettingsSync(status.Settings)
 		a.hud = h
 		unsub = stopSub
 		pumpStop = make(chan struct{})
@@ -234,6 +237,9 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		// Drain buffered early Show and HideForCapture requests in arrival order.
 		a.dispatch.Start(
 			func(ev core.Event) {
+				if ev.Kind == core.EvSettings && a.ctl != nil {
+					a.applySettings(a.ctl.Settings())
+				}
 				if a.model != nil {
 					a.model.Apply(ev)
 					if endsTurn(ev) {
