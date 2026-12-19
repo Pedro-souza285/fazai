@@ -64,6 +64,7 @@ type Participant struct {
 	beforeHandle coreglib.SignalHandle
 	updateHandle coreglib.SignalHandle
 	updating     bool
+	suppressing  bool
 	pending      *pendingApply
 	timer        coreglib.SourceHandle
 	registered   bool
@@ -139,7 +140,9 @@ func (p *Participant) apply(ignore bool, done func(error)) {
 		done(errClosed)
 		return
 	}
+	p.suppressing = ignore
 	p.attachSurface()
+	p.syncLayoutHook()
 	p.finishPending(nil)
 
 	p.pending = &pendingApply{ignore: ignore, done: done}
@@ -164,13 +167,6 @@ func (p *Participant) apply(ignore bool, done func(error)) {
 	p.commitPending()
 }
 
-// suppressed is the coordinator's per-surface state. It becomes true when the suppression
-// batch is pushed and false when restoration is pushed, so a pass canceled before that first
-// batch cannot leave stale empty input behind.
-func (p *Participant) suppressed() bool {
-	return p.reg.PointerSuppressed()
-}
-
 // prepareNative runs before the first frame of a realize or remap. A suppressed region is
 // double-buffered wl_surface state, so writing it here makes the first visible commit carry
 // it atomically; if the surface is already mapped, commitPending forces a later commit.
@@ -180,6 +176,7 @@ func (p *Participant) prepareNative() {
 		return
 	}
 	p.attachSurface()
+	p.syncLayoutHook()
 	// A mapped native surface forces its input region through commitPending so the
 	// double-buffered write is committed and confirmed by the compositor. Writing here
 	// first would only make commitPending repeat the same region write.
@@ -190,7 +187,7 @@ func (p *Participant) prepareNative() {
 	// Before the first visible commit, writing the double-buffered region is enough:
 	// that commit carries it atomically. An unmapped pending apply still gets its
 	// region written so the first frame after it maps starts with the right shape.
-	ignore := p.suppressed()
+	ignore := p.suppressing
 	if p.pending != nil {
 		ignore = p.pending.ignore
 	}
@@ -238,11 +235,35 @@ func (p *Participant) attachSurface() {
 
 	p.surface = surface
 	p.wayland = castWayland(surface)
-	// ConnectAfter is required, not just stylistic: GtkNative's own layout handler can
-	// rewrite a decorated toplevel's hit bounds, and suppression must win that same frame.
-	p.layoutHandle = surface.ConnectAfter("layout", func(_, _ int) { p.layoutChanged() })
 	p.mappedHandle = surface.NotifyProperty("mapped", p.mappedChanged)
 	p.clock = frameClock(surface)
+	p.syncLayoutHook()
+}
+
+// syncLayoutHook connects the native layout hook only while this participant's suppression
+// has actually been pushed. Idle native layouts then never call into the participant or
+// take the coordinator lock; restoration, teardown and surface replacement remove it. It
+// must run on the GTK main thread.
+func (p *Participant) syncLayoutHook() {
+	if p.closed || p.surface == nil || !p.suppressing {
+		p.removeLayoutHook()
+		return
+	}
+	if p.layoutHandle == 0 {
+		// ConnectAfter is required, not just stylistic: GtkNative's own layout handler can
+		// rewrite a decorated toplevel's hit bounds, and suppression must win that same frame.
+		p.layoutHandle = p.surface.ConnectAfter("layout", func(_, _ int) { p.layoutChanged() })
+	}
+}
+
+func (p *Participant) removeLayoutHook() {
+	if p.layoutHandle == 0 {
+		return
+	}
+	if p.surface != nil {
+		p.surface.HandlerDisconnect(p.layoutHandle)
+	}
+	p.layoutHandle = 0
 }
 
 // frameClock guards the binding as well as the nil case: gotk4 panics if the native getter
@@ -263,15 +284,10 @@ func frameClock(surface *gdk.Surface) (clock *gdk.FrameClock) {
 
 func (p *Participant) detachSurface() {
 	p.finishPending(nil)
-	if p.surface != nil {
-		if p.layoutHandle != 0 {
-			p.surface.HandlerDisconnect(p.layoutHandle)
-			p.layoutHandle = 0
-		}
-		if p.mappedHandle != 0 {
-			p.surface.HandlerDisconnect(p.mappedHandle)
-			p.mappedHandle = 0
-		}
+	p.removeLayoutHook()
+	if p.surface != nil && p.mappedHandle != 0 {
+		p.surface.HandlerDisconnect(p.mappedHandle)
+		p.mappedHandle = 0
 	}
 	p.surface = nil
 	p.wayland = nil
@@ -289,10 +305,10 @@ func castWayland(surface *gdk.Surface) *gdkwayland.WaylandSurface {
 	return casted
 }
 
-// layoutChanged runs after GTK's native layout handler. While suppression is current it
+// layoutChanged runs after GTK's native layout handler while suppression is installed. It
 // makes the last pre-paint input-region write empty again and forces that frame to commit.
 func (p *Participant) layoutChanged() {
-	if p.closed || p.surface == nil || !p.suppressed() {
+	if p.closed || p.surface == nil {
 		return
 	}
 	p.surface.SetInputRegion(p.empty)
