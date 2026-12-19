@@ -7,8 +7,17 @@ import "fmt"
 // backend with its fix already written and is shown literally; only the page's own framing
 // has keys here.
 const (
+	// SetupHeadline is the page's header.
+	SetupHeadline Key = "Setup"
+
 	// SetupIntro leads the page above the checks.
 	SetupIntro Key = "What fazai needs to work"
+
+	// SetupOptional tags the one check fazai works without.
+	SetupOptional Key = "Optional"
+	// Accessible names of a check row's mark; the shape alone carries the state on screen.
+	SetupMarkOK     Key = "Working"
+	SetupMarkFailed Key = "Not working"
 
 	// Check row titles, the names `fazai doctor` prints.
 	SetupCheckClaude   Key = "Claude Code"
