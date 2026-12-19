@@ -330,7 +330,8 @@ func TestWindowClassNamesMatchStylesheet(t *testing.T) {
 	consts := []string{
 		ClassSidebar, ClassNav, ClassPanel, ClassHeader, ClassHeadline, ClassDisplay, ClassBody,
 		ClassTitle, ClassStrong, ClassRowTitle, ClassDescription, ClassMeta, ClassMono, ClassMuted,
-		ClassTabular, ClassCard, ClassRow, ClassSelected, ClassPrimary, ClassFocus, ClassHairline,
+		ClassTabular, ClassCard, ClassRow, ClassSelected, ClassPrimary, ClassSegment, ClassFocus,
+		ClassHairline,
 	}
 	classRe := regexp.MustCompile(`\.(fz-[a-z-]+)`)
 	used := map[string]bool{}
@@ -809,6 +810,164 @@ func TestWindowMixIsBounded(t *testing.T) {
 	}{{0, a}, {1, b}, {0.5, RGB{128, 128, 128}}} {
 		if got := mix(a, b, c.t); got != c.want {
 			t.Errorf("mix(%v) = %v, want %v", c.t, got, c.want)
+		}
+	}
+}
+
+// The window controls live in the sidebar's brand row, not a titlebar: three of them, their
+// gaps and the row's insets must leave the name room within SidebarW, and each stays a
+// usable square with the icon at its own size and without the theme's backing circle.
+func TestWindowControlsFitTheSidebar(t *testing.T) {
+	const (
+		sel = ".fazai-window windowcontrols button"
+		// The brand row (internal/ui/window): inset to the nav icons' column at the start,
+		// Space8 at the end and Space8 between the name and each group of controls.
+		rowInsets = Space8 + Space12 + Space8 + 2*Space8
+		// Room for the five-letter name at the title size without ellipsizing.
+		nameRoom = Space48
+	)
+	for _, th := range themes {
+		_, rules := themeCSS(th.light)
+		w, h := inclusive(t, rules, sel, false), inclusive(t, rules, sel, true)
+		if w != TitleButton || h != TitleButton {
+			t.Errorf("%s: a window control is %dx%d, want %dx%d", th.name, w, h, TitleButton, TitleButton)
+		}
+		if got := parsePx(t, mustDecl(t, rules, sel+" image", "-gtk-icon-size")); got != IconSize {
+			t.Errorf("%s: window control icon is %d, want %d", th.name, got, IconSize)
+		}
+		if got := parsePx(t, mustDecl(t, rules, sel, "min-width")); got < IconSize {
+			t.Errorf("%s: window control content %d is narrower than its %d icon", th.name, got, IconSize)
+		}
+		gap := parsePx(t, mustDecl(t, rules, ".fazai-window windowcontrols", "border-spacing"))
+		if room := SidebarW - rowInsets - (3*w + 2*gap); room < nameRoom {
+			t.Errorf("%s: three controls (%d each, %d apart) leave the name %d px of the %d sidebar, want >= %d",
+				th.name, w, gap, room, SidebarW, nameRoom)
+		}
+
+		// Transparent at rest, the button hover fill on hover and press, nothing behind the icon.
+		if got := mustDecl(t, rules, sel, "background-color"); got != "transparent" {
+			t.Errorf("%s: window control rest fill %q, want transparent", th.name, got)
+		}
+		for _, state := range []string{":hover", ":active"} {
+			if got, want := declColor(t, th.light, rules, sel+state, "background-color"), def(t, th.light, "button_hover"); got != want {
+				t.Errorf("%s: window control %s fill %s, want %s", th.name, state, got.Hex(), want.Hex())
+			}
+		}
+		for prop, want := range map[string]string{
+			"padding": "0", "background-image": "none", "background-color": "transparent",
+			"box-shadow": "none", "transition": "none",
+		} {
+			if got := mustDecl(t, rules, sel+" image", prop); got != want {
+				t.Errorf("%s: window control icon %s %q, want %q", th.name, prop, got, want)
+			}
+		}
+
+		// A control the compositor does not offer is disabled: muted, not faded, on both the
+		// button and its icon, so the glyph keeps component contrast on the sidebar and still
+		// looks unlike an enabled one.
+		for _, s := range []string{sel + ":disabled", sel + ":disabled image"} {
+			for prop, want := range map[string]string{"opacity": "1", "filter": "none"} {
+				if got := mustDecl(t, rules, s, prop); got != want {
+					t.Errorf("%s: %s %s %q, want %q", th.name, s, prop, got, want)
+				}
+			}
+			if got, want := declColor(t, th.light, rules, s, "color"), def(t, th.light, "muted"); got != want {
+				t.Errorf("%s: %s color %s, want muted %s", th.name, s, got.Hex(), want.Hex())
+			}
+		}
+		if got := mustDecl(t, rules, sel+":disabled image", "-gtk-icon-filter"); got != "none" {
+			t.Errorf("%s: disabled window control icon filter %q, want none", th.name, got)
+		}
+		muted, base := def(t, th.light, "muted"), def(t, th.light, "base")
+		requireRatio(t, th.name+" disabled window control on the sidebar", muted, base, uitest.MinComponentContrast)
+		if muted == def(t, th.light, "text") {
+			t.Errorf("%s: disabled and enabled window controls look the same", th.name)
+		}
+	}
+
+	// They must outrank the generic button rules they also match.
+	for _, c := range []struct{ specific, generic string }{
+		{sel, ".fazai-window button"},
+		{sel + ":hover", ".fazai-window button:hover"},
+		{sel + ":active", ".fazai-window button:active"},
+		{sel + ":disabled", ".fazai-window button:disabled"},
+	} {
+		sc, se := specificity(c.specific)
+		gc, ge := specificity(c.generic)
+		if sc < gc || sc == gc && se <= ge {
+			t.Errorf("%s (%d,%d) does not outrank %s (%d,%d)", c.specific, sc, se, c.generic, gc, ge)
+		}
+	}
+}
+
+// A segment is a button with a tighter side padding and nothing else of its own: height,
+// fills, type and focus stay the button's.
+func TestWindowSegmentPadding(t *testing.T) {
+	const sel = ".fazai-window button." + ClassSegment
+	for _, th := range themes {
+		_, rules := themeCSS(th.light)
+		var own map[string]string
+		for _, r := range rules {
+			if slices.Contains(r.sels, sel) {
+				if own != nil {
+					t.Fatalf("%s: more than one rule styles %s", th.name, sel)
+				}
+				own = r.decls
+			}
+		}
+		if own == nil {
+			t.Fatalf("%s: no rule for %s", th.name, sel)
+		}
+		for _, side := range []string{"padding-left", "padding-right"} {
+			if got := parsePx(t, own[side]); got != Space8 {
+				t.Errorf("%s: segment %s %d, want %d", th.name, side, got, Space8)
+			}
+		}
+		if len(own) != 2 {
+			t.Errorf("%s: segment rule sets %v; want only the side padding", th.name, own)
+		}
+		// The vertical padding and height it keeps are the button's: 28 high.
+		if p := boxPadding(t, mustDecl(t, rules, ".fazai-window button", "padding")); p[0] != 0 || p[2] != 0 {
+			t.Errorf("%s: button vertical padding %v, a segment would not be 28 high", th.name, p)
+		}
+		if h := inclusive(t, rules, ".fazai-window button", true); h != 28 {
+			t.Errorf("%s: button (and segment) height %d, want 28", th.name, h)
+		}
+		sc, se := specificity(sel)
+		gc, ge := specificity(".fazai-window button")
+		if sc < gc || sc == gc && se <= ge {
+			t.Errorf("%s (%d,%d) does not outrank .fazai-window button (%d,%d)", sel, sc, se, gc, ge)
+		}
+	}
+}
+
+// A disabled button is faded as a whole, clearly, yet its label stays readable: composited
+// over every surface a button sits on, label on fill keeps 4.5:1 in both appearances, for
+// the secondary and the primary button. Window controls keep their own unfaded rule.
+func TestWindowDisabledButtonsStayReadable(t *testing.T) {
+	const sel = ".fazai-window button:disabled"
+	if !(DisabledOpacity > 0 && DisabledOpacity <= 0.7) {
+		t.Errorf("DisabledOpacity %v does not fade clearly (want > 0 and <= 0.7)", DisabledOpacity)
+	}
+	want := strconv.FormatFloat(DisabledOpacity, 'f', -1, 64)
+	for _, th := range themes {
+		_, rules := themeCSS(th.light)
+		if got := mustDecl(t, rules, sel, "opacity"); got != want {
+			t.Errorf("%s: disabled button opacity %q, want %q", th.name, got, want)
+		}
+		if got := mustDecl(t, rules, sel, "filter"); got != "none" {
+			t.Errorf("%s: disabled button filter %q, want none", th.name, got)
+		}
+		for _, surface := range []string{"panel", "base", "card"} {
+			under := def(t, th.light, surface)
+			for _, b := range []struct{ name, fill, text string }{
+				{"secondary", "button", "text"},
+				{"primary", "primary_fill", "primary_text"},
+			} {
+				fill := mix(under, def(t, th.light, b.fill), DisabledOpacity)
+				text := mix(under, def(t, th.light, b.text), DisabledOpacity)
+				requireRatio(t, th.name+" disabled "+b.name+" button on "+surface, text, fill, uitest.MinTextContrast)
+			}
 		}
 	}
 }

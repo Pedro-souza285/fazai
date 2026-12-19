@@ -17,6 +17,8 @@
  *                and press as button.fz-row or .fz-row.fz-focus; a plain row is static.
  *   .fz-card     owns fill, border and radius only: no padding.
  *   buttons      28 high, entries 28 high (26 + 1px border each side), radius md.
+ *   button.fz-segment  a button with Space8 side padding instead of Space12.
+ *   windowcontrols button  24 square (16 icon + 4 padding each side), 4 apart.
  * Selected and current: .fz-nav.fz-selected is the current page; .fz-row.fz-selected is the
  * selected list row. Both also paint on :active so selection lands on press, not release.
  * Hover is instant: transition is none everywhere. Keyboard focus is a 2px ring on
@@ -266,8 +268,12 @@
   background-color: @fazai_window_button_hover;
 }
 
+/* Disabled: faded as a whole by the one opacity that still keeps the label at 4.5:1 on its
+ * fill, on every window surface in both appearances (see DisabledOpacity). The theme's own
+ * disabled filter is reset so the two never stack. */
 .fazai-window button:disabled {
-  opacity: 0.5;
+  opacity: @fz_win_disabled_opacity;
+  filter: none;
 }
 
 /* The one primary action per page. */
@@ -279,6 +285,65 @@
 .fazai-window button.fz-primary:hover,
 .fazai-window button.fz-primary:active {
   background-color: @fazai_window_primary_hover;
+}
+
+/* A segment of a segmented control: a button with a tighter side padding, so a row of
+ * them fits; height, fills and type stay the button's. */
+.fazai-window button.fz-segment {
+  padding-left: @fz_win_segment_pad_x;
+  padding-right: @fz_win_segment_pad_x;
+}
+
+/* ---- Window controls ---- */
+
+/* The window has no titlebar: its controls sit in the sidebar's brand row beside the name
+ * and must fit the 200 sidebar with all three shown. Each is a square target (icon plus its
+ * padding), transparent at rest with the button hover fill; one more element than the
+ * generic button rules above, so these win. The icon keeps its own size and loses the
+ * theme's backing circle. */
+.fazai-window windowcontrols {
+  border-spacing: @fz_win_titlebutton_gap;
+}
+
+.fazai-window windowcontrols button {
+  min-width: @fz_win_titlebutton_content;
+  min-height: @fz_win_titlebutton_content;
+  padding: @fz_win_titlebutton_pad;
+  border-radius: @fz_win_radius_md;
+  background-color: transparent;
+}
+
+.fazai-window windowcontrols button:hover,
+.fazai-window windowcontrols button:active {
+  background-color: @fazai_window_button_hover;
+}
+
+.fazai-window windowcontrols button image {
+  -gtk-icon-size: @fz_win_titlebutton_icon;
+  min-width: @fz_win_titlebutton_icon;
+  min-height: @fz_win_titlebutton_icon;
+  padding: 0;
+  border-radius: 0;
+  background-image: none;
+  background-color: transparent;
+  box-shadow: none;
+  transition: none;
+}
+
+/* A control the compositor does not offer (sway has no minimize) is shown disabled: muted
+ * instead of half transparent, so its glyph keeps 3:1 against the sidebar. The theme's own
+ * disabled opacity and filters would stack on ours, so both levels are reset. */
+.fazai-window windowcontrols button:disabled {
+  opacity: 1;
+  filter: none;
+  color: @fazai_window_muted;
+}
+
+.fazai-window windowcontrols button:disabled image {
+  opacity: 1;
+  filter: none;
+  -gtk-icon-filter: none;
+  color: @fazai_window_muted;
 }
 
 /* ---- Entries ---- */
