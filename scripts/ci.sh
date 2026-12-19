@@ -15,8 +15,8 @@ if ! docker info >/dev/null 2>&1; then docker=(sudo docker); fi
 if ! "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
   "${docker[@]}" build -q -t "$image" - <<'DOCKERFILE' >/dev/null
 FROM archlinux:latest
-RUN pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell at-spi2-core sway niri wev grim \
-      base-devel git python pkgconf ttf-inter noto-fonts mesa xorg-server-xvfb && pacman -Scc --noconfirm
+RUN pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell at-spi2-core gobject-introspection sway niri wev grim \
+      base-devel git python pkgconf inter-font noto-fonts mesa xorg-server-xvfb && pacman -Scc --noconfirm
 ENV GOPATH=/fz-go GOCACHE=/fz-go/cache GOFLAGS=-buildvcs=false
 DOCKERFILE
 fi
