@@ -1,7 +1,11 @@
 package orchestrator
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,6 +13,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/mcp"
 	"github.com/nathabonfim59/fazai/internal/takeover"
+	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
 // noRun fails if any tool effect started (Prepare may run; Run must not).
@@ -551,6 +556,9 @@ func TestAllowThenCancel(t *testing.T) {
 func TestLateAnnotationClearedBeforeNextStep(t *testing.T) {
 	h := newHarness(t)
 	block := make(chan struct{})
+	var unblock sync.Once
+	free := func() { unblock.Do(func() { close(block) }) }
+	t.Cleanup(free) // before the harness's Close, even if the test fails first
 	h.tools.setBlock("click", block, true)
 	h.tools.setDraw("click", func() { h.overlay.Annotate(core.Annotation{Kind: core.AnnCircle}) })
 	a, _ := h.startTurn("do it")
@@ -567,7 +575,7 @@ func TestLateAnnotationClearedBeforeNextStep(t *testing.T) {
 	h.c.Resume()
 	h.untilState(core.StateThinking)
 
-	close(block) // the old effect draws now, after the first clear
+	free() // the old effect draws now, after the first clear
 	ft2 := h.nextTurn(a)
 	if !strings.HasPrefix(ft2.text, followUpPrefix) {
 		t.Fatalf("follow-up %q", ft2.text)
@@ -615,4 +623,87 @@ func TestTakeoverAfterApprovalBeforeActing(t *testing.T) {
 	if q := h.quiet(30 * time.Millisecond); strings.Contains(seq(q), "step") {
 		t.Fatalf("events %s", seq(q))
 	}
+}
+
+// groupKillErr is what the command tool returns when its ctx ended but killing the process
+// group failed: the cancel joined with the typed kill error, wrapped with the tool name.
+func groupKillErr() error {
+	ke := &tools.GroupKillError{Err: errors.New("signal process group 42: operation not permitted")}
+	return fmt.Errorf("tools: run_command: %w", errors.Join(context.Canceled, ke))
+}
+
+// A command that may outlive its stop is reported to the user once, in plain words, while
+// Claude still gets the exact stop text; an ended turn gets the notice but no late step or
+// terminal event.
+func TestCommandGroupKillFailure(t *testing.T) {
+	wantNotice := func(t *testing.T, evs []core.Event) {
+		t.Helper()
+		n := 0
+		for _, e := range evs {
+			if e.Kind == core.EvNotice && e.Text == strayCmdNotice {
+				n++
+			}
+			if e.Kind == core.EvNotice && (strings.Contains(e.Text, "42") || strings.Contains(e.Text, "permitted")) {
+				t.Fatalf("diagnostics in notice %q", e.Text)
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%d command notices in %s", n, seq(evs))
+		}
+	}
+	t.Run("paused", func(t *testing.T) {
+		h := newHarness(t)
+		block := make(chan struct{})
+		defer close(block)
+		h.tools.setBlock("click", block, false)
+		h.tools.setStopErr("click", groupKillErr())
+		a, _ := h.startTurn("run it")
+		out := h.call(a, "r1", "click")
+		<-h.tools.runs
+		h.untilKind(core.EvStepStarted)
+		h.c.HandleTakeover(takeover.Event{Kind: takeover.Key})
+		if r := h.result(out); text(r.res) != PausedText {
+			t.Fatalf("call %+v", r)
+		}
+		evs := h.until(func(e core.Event) bool { return e.Kind == core.EvStepFinished })
+		if fin := evs[len(evs)-1]; fin.Step.Error != "Stopped: you took over" {
+			t.Fatalf("step %+v", fin.Step)
+		}
+		evs = append(evs, h.quiet(30*time.Millisecond)...)
+		wantNotice(t, evs)
+	})
+	t.Run("turn cancelled", func(t *testing.T) {
+		h := newHarness(t)
+		block := make(chan struct{})
+		defer close(block)
+		h.tools.setBlock("click", block, false)
+		h.tools.setStopErr("click", groupKillErr())
+		a, _ := h.startTurn("run it")
+		out := h.call(a, "r1", "click")
+		<-h.tools.runs
+		h.untilKind(core.EvStepStarted)
+		h.c.Cancel()
+		h.untilState(core.StateIdle)
+		if r := h.result(out); text(r.res) != cancelledText {
+			t.Fatalf("call %+v", r)
+		}
+		evs := h.quiet(50 * time.Millisecond)
+		if seq(evs) != "notice" {
+			t.Fatalf("events after the turn ended %s", seq(evs))
+		}
+		wantNotice(t, evs)
+	})
+	t.Run("not stopped", func(t *testing.T) {
+		h := newHarness(t)
+		h.tools.setErr("click", groupKillErr())
+		a, _ := h.startTurn("run it")
+		if r := h.result(h.call(a, "r1", "click")); !r.res.IsError || !strings.Contains(text(r.res), "process group") {
+			t.Fatalf("call %+v", r)
+		}
+		evs := h.untilState(core.StateThinking)
+		evs = append(evs, h.quiet(30*time.Millisecond)...)
+		if strings.Contains(seq(evs), "notice") {
+			t.Fatalf("extra notice for a failure its step shows: %s", seq(evs))
+		}
+	})
 }

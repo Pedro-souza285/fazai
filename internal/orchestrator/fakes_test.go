@@ -108,6 +108,7 @@ type toolSpec struct {
 	err                               error
 	res                               *mcp.CallResult // returned instead of "<name> ok" (an IsError result, say)
 	draw                              func()          // called once Run got past block, cancelled or not (a late annotation)
+	stopErr                           error           // returned instead of ctx.Err() when cancelled while blocked
 }
 
 type fakeTools struct {
@@ -157,6 +158,12 @@ func (f *fakeTools) setResult(name string, r *mcp.CallResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.specs[name].res = r
+}
+
+func (f *fakeTools) setStopErr(name string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs[name].stopErr = err
 }
 
 func (f *fakeTools) setDraw(name string, fn func()) {
@@ -209,7 +216,7 @@ func (f *fakeTools) Prepare(ctx context.Context, name string, _ json.RawMessage)
 		}
 	}
 	f.mu.Lock()
-	block, runErr, ignore, runRes, draw := sp.block, sp.err, sp.ignoreCtx, sp.res, sp.draw
+	block, runErr, ignore, runRes, draw, stopErr := sp.block, sp.err, sp.ignoreCtx, sp.res, sp.draw, sp.stopErr
 	f.mu.Unlock()
 	step := core.Step{Tool: name, Title: "Doing " + name, Detail: "exact " + name + " detail", Target: &desktop.Point{X: 10, Y: 20}}
 	return tools.Prepared{
@@ -226,6 +233,9 @@ func (f *fakeTools) Prepare(ctx context.Context, name string, _ json.RawMessage)
 				select {
 				case <-block:
 				case <-ctx.Done():
+					if stopErr != nil {
+						return mcp.CallResult{}, stopErr
+					}
 					return mcp.CallResult{}, ctx.Err()
 				}
 			}
