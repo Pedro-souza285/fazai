@@ -60,6 +60,9 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.session(ctx); err != nil {
 		return err
 	}
@@ -67,7 +70,26 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
-	_ = e.conn.SetDeadline(deadline)
+	conn := e.conn
+	if err := conn.SetDeadline(deadline); err != nil {
+		e.reset()
+		return err
+	}
+	// Wake blocked compositor I/O when a physical takeover cancels this action.
+	// Wait for the callback before another operation can reuse the connection.
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelled)
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-cancelled
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if e.OnActive != nil {
 		e.OnActive(true)
 		defer e.OnActive(false)
@@ -168,6 +190,9 @@ func (e *Input) Scroll(ctx context.Context, p desktop.Point, dx, dy int) error {
 			axis uint32
 			n    int
 		}{{axisVertical, dy}, {axisHorizontal, dx}} {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if s.n == 0 {
 				continue
 			}
@@ -207,6 +232,9 @@ func (e *Input) Keys(ctx context.Context, keys []string) error {
 		pressed := 0
 		var err error
 		for _, k := range codes {
+			if err = ctx.Err(); err != nil {
+				break
+			}
 			if err = e.baseKey(k.kc, k.mod, true); err != nil {
 				break
 			}

@@ -107,8 +107,10 @@ func (e *Input) now() uint32 { return uint32(time.Since(e.start).Milliseconds())
 // session returns a live connection with the virtual devices ready, reconnecting after errors.
 func (e *Input) session(ctx context.Context) error {
 	if e.conn != nil {
-		_ = e.conn.SetDeadline(time.Now().Add(3 * time.Second))
-		if err := e.conn.Roundtrip(e.handleEvent); err == nil {
+		release := guardConn(ctx, e.conn, 3*time.Second)
+		err := e.conn.Roundtrip(e.handleEvent)
+		release()
+		if err == nil {
 			return nil
 		}
 		e.reset()
@@ -117,6 +119,8 @@ func (e *Input) session(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	release := guardConn(ctx, c, 5*time.Second)
+	defer release()
 	e.conn = c
 	e.outputs = map[uint32]*wlOutput{}
 	e.registry = c.NewID()
@@ -407,5 +411,26 @@ func buttonCode(name string) uint32 {
 		return btnMiddle
 	default:
 		return btnLeft
+	}
+}
+
+// guardConn bounds blocking I/O on c by d (or ctx's deadline) and wakes it as soon as ctx is
+// cancelled. The returned function must be called before c is used under another context; it
+// waits for a cancellation callback that is already running.
+func guardConn(ctx context.Context, c *wire.Conn, d time.Duration) func() {
+	dl := time.Now().Add(d)
+	if cd, ok := ctx.Deadline(); ok && cd.Before(dl) {
+		dl = cd
+	}
+	_ = c.SetDeadline(dl)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = c.SetDeadline(time.Now())
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
 	}
 }
