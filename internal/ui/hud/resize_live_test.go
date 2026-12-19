@@ -12,8 +12,12 @@ import (
 	"strings"
 
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
+	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
+	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
+	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
@@ -104,8 +108,132 @@ func (l *liveHUD) checkOutputResize() {
 			l.t.Errorf("resize: %s back on %v at %v, first shown at %v", c.name, orig, still, base)
 		}
 	}
+	l.resizeOutput(mon, name, scale, shrink)
+	l.checkYoloNarrow()
 	h.apply(layout.Scene{Shape: layout.Hidden})
 	l.iterate("resize: final fade out", func() bool { return !h.w.win.Visible() })
+}
+
+// checkYoloNarrow checks the Yolo marker on the narrowed output, where the panel and banner
+// are bounded by the output: the marker stays inside the capsule and does not overlap the
+// lead, counter, close control, or an approval's controls.
+func (l *liveHUD) checkYoloNarrow() {
+	l.t.Helper()
+	w := l.h.w
+	step := hudmodel.View{Visible: true, State: core.StateActing, Turn: 7, Yolo: true,
+		HasStep: true, Step: hudmodel.Step{ID: "s7", Title: "Clicking the button in a very long window title that will not fit"},
+		StepCount: 12}
+	question := hudmodel.View{Visible: true, State: core.StateWaiting, Turn: 8, Yolo: true,
+		HasApproval: true, Approval: hudmodel.Approval{
+			ID: "a-narrow", Title: "Run a command?", Risk: "Changes files",
+			Detail: "rm -rf ./build && make all",
+		}}
+	reply := hudmodel.View{Visible: true, State: core.StateDone, Turn: 9, Yolo: true,
+		AssistantMessage:  "Done. The page lists every open issue with its labels and the last comment.",
+		AssistantComplete: true, HasUsage: true, Usage: core.Usage{Steps: 5}}
+
+	l.show(layout.Present(hudmodel.View{Visible: false, State: core.StateIdle, Yolo: true}), nil)
+	l.checkHeaderFits("empty idle")
+	l.widgetInCapsule("empty idle", "yolo marker", w.yolo)
+	for _, c := range []struct {
+		name string
+		wd   gtk.Widgetter
+	}{
+		{"status label", w.label}, {"live words", w.words}, {"counter", w.count}, {"close", w.close},
+	} {
+		if gtk.BaseWidget(c.wd).Visible() {
+			l.t.Errorf("empty idle: %s is shown", c.name)
+		}
+	}
+
+	l.show(layout.Present(step), nil)
+	l.checkHeaderFits("long step")
+	l.widgetInCapsule("long step", "yolo marker", w.yolo)
+	l.widgetInCapsule("long step", "step title", w.label)
+	l.widgetInCapsule("long step", "step count", w.count)
+	if got := w.label.Text(); got != step.Step.Title {
+		l.t.Errorf("long step: title shows %q, want %q", got, step.Step.Title)
+	}
+	if got := w.count.Text(); got != copybook.StepN(12) {
+		l.t.Errorf("long step: count shows %q, want %q", got, copybook.StepN(12))
+	}
+
+	l.show(layout.Present(question), nil)
+	l.checkHeaderFits("approval question")
+	l.widgetInCapsule("approval question", "yolo marker", w.yolo)
+	l.widgetInCapsule("approval question", "approval title", w.approvalTitle)
+	l.widgetInCapsule("approval question", "approval detail", w.detailScroll)
+	l.widgetInCapsule("approval question", "answer row", w.answer)
+	if got := w.label.Text(); got != copybook.Text(copybook.HUDWaiting) {
+		l.t.Errorf("approval question: label shows %q, want %q", got, copybook.Text(copybook.HUDWaiting))
+	}
+	if w.deny == nil || w.allow == nil {
+		l.t.Error("approval question: Deny and Allow are not built")
+	} else {
+		l.widgetInCapsule("approval question", "deny button", w.deny)
+		l.widgetInCapsule("approval question", "allow button", w.allow)
+	}
+
+	l.show(layout.Present(reply), nil)
+	l.checkHeaderFits("reply")
+	l.widgetInCapsule("reply", "yolo marker", w.yolo)
+	l.widgetInCapsule("reply", "reply text", w.replyScroll)
+	l.widgetInCapsule("reply", "counter", w.count)
+	l.widgetInCapsule("reply", "close", w.close)
+}
+
+// checkHeaderFits checks the visible header children lie inside the capsule in order with
+// no overlap.
+func (l *liveHUD) checkHeaderFits(scene string) {
+	l.t.Helper()
+	w := l.h.w
+	cw := float32(gtk.BaseWidget(w.capsule).Width())
+	prevRight, prevName := float32(0), ""
+	for _, c := range []struct {
+		name string
+		wd   gtk.Widgetter
+	}{
+		{"lead mark", w.field}, {"status label", w.label}, {"live words", w.words},
+		{"yolo marker", w.yolo}, {"counter", w.count}, {"close", w.close},
+	} {
+		wd := gtk.BaseWidget(c.wd)
+		if !wd.Visible() {
+			continue
+		}
+		r, ok := wd.ComputeBounds(w.capsule)
+		if !ok || r.Width() <= 0 || r.Height() <= 0 {
+			l.t.Errorf("%s: %s has no bounds in the capsule", scene, c.name)
+			continue
+		}
+		if r.X() < -0.5 || r.X()+r.Width() > cw+0.5 {
+			l.t.Errorf("%s: %s at x %.1f..%.1f is outside the %.1f capsule", scene, c.name,
+				r.X(), r.X()+r.Width(), cw)
+		}
+		if prevName != "" && r.X() < prevRight-0.5 {
+			l.t.Errorf("%s: %s at x %.1f overlaps %s ending at %.1f", scene, c.name, r.X(), prevName, prevRight)
+		}
+		prevRight, prevName = r.X()+r.Width(), c.name
+	}
+}
+
+// widgetInCapsule checks wd is visible and lies inside the capsule's width.
+func (l *liveHUD) widgetInCapsule(scene, name string, wd gtk.Widgetter) {
+	l.t.Helper()
+	w := gtk.BaseWidget(wd)
+	if !w.Visible() {
+		l.t.Errorf("%s: %s is hidden", scene, name)
+		return
+	}
+	r, ok := w.ComputeBounds(l.h.w.capsule)
+	if !ok || r.Width() <= 0 || r.Height() <= 0 {
+		l.t.Errorf("%s: %s has no bounds in the capsule", scene, name)
+		return
+	}
+	cw := float32(gtk.BaseWidget(l.h.w.capsule).Width())
+	if r.X() < -0.5 || r.Y() < -0.5 || r.X()+r.Width() > cw+0.5 {
+		l.t.Errorf("%s: %s at %.1f,%.1f %.1fx%.1f is outside the %.1f-wide capsule",
+			scene, name, r.X(), r.Y(), r.Width(), r.Height(), cw)
+	}
 }
 
 // wantFresh hides the capsule, shows s again from scratch on the resized output and checks

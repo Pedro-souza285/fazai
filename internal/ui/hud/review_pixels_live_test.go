@@ -222,13 +222,15 @@ func inkNRGBA(c [3]uint8) color.NRGBA {
 	return color.NRGBA{R: c[0], G: c[1], B: c[2], A: 0xff}
 }
 
+// yoloMarker checks the marker is visible and drawn as normal text against the capsule
+// fill at no less than the 4.5:1 minimum.
 func (p *problems) yoloMarker(l *liveHUD, s reviewShot) {
 	k := p.text(l, s, "yolo marker", l.h.w.yolo, copybook.Text(copybook.HUDYolo))
 	if k.count == 0 {
 		return
 	}
 	if r := uitest.ContrastRatio(inkNRGBA(k.fg), inkNRGBA(k.fill)); r < uitest.MinTextContrast {
-		p.addf("yolo marker contrast %.2f:1, want >= %.1f:1 (%v)", r, uitest.MinTextContrast, k)
+		p.addf("yolo marker normal-text contrast %.2f:1, want >= %.1f:1 (%v)", r, uitest.MinTextContrast, k)
 	}
 }
 
@@ -314,6 +316,21 @@ func checkYoloBusy(l *liveHUD, s reviewShot, v hudmodel.View) []string {
 	p.text(l, s, "status label", l.h.w.label, copybook.Text(copybook.HUDThinking))
 	p.yoloMarker(l, s)
 	p.fixed(s, layout.Island)
+	return p
+}
+
+func checkYoloApproval(l *liveHUD, s reviewShot, v hudmodel.View) []string {
+	var p problems
+	w := l.h.w
+	p.text(l, s, "status label", w.label, copybook.Text(copybook.HUDWaiting))
+	p.yoloMarker(l, s)
+	p.text(l, s, "approval title", w.approvalTitle, v.Approval.Title)
+	if w.deny == nil || w.allow == nil {
+		p.addf("approval buttons are not built")
+		return p
+	}
+	p.inked(l, s, "deny button", w.deny)
+	p.inked(l, s, "allow button", w.allow)
 	return p
 }
 

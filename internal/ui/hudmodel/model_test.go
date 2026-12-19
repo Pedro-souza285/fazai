@@ -74,24 +74,57 @@ func TestYoloSeedsOnlyFromYoloApproval(t *testing.T) {
 
 func TestSetYoloReportsVisibleModelChange(t *testing.T) {
 	m, _, _ := newModel()
-	if m.SetYolo(false) {
-		t.Fatal("duplicate yolo off reported a change")
+	off := m.View()
+	if m.SetYolo(false) || m.View() != off {
+		t.Fatal("duplicate yolo off reported or made a change")
 	}
-	if !m.SetYolo(true) || !m.View().Yolo {
-		t.Fatal("turning yolo on did not report and expose the change")
+	if !m.SetYolo(true) {
+		t.Fatal("turning yolo on did not report a change")
 	}
-	if m.SetYolo(true) {
-		t.Fatal("duplicate yolo on reported a change")
+	on := m.View()
+	if !on.Yolo || on == off {
+		t.Fatal("turning yolo on did not expose the change")
 	}
-	if !m.SetYolo(false) || m.View().Yolo {
+	if m.SetYolo(true) || m.View() != on {
+		t.Fatal("duplicate yolo on reported or made a change")
+	}
+	if !m.SetYolo(false) || m.View().Yolo || m.View() != off {
 		t.Fatal("turning yolo off did not report and clear the change")
+	}
+}
+
+func TestYoloChangesMidTurnAndPreservesNextTurn(t *testing.T) {
+	m := yoloTestModel(newClock())
+	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateThinking})
+	if view := m.View(); !view.Visible || !view.Yolo || view.HasDeadline {
+		t.Fatalf("thinking view = %#v, want visible yolo without a deadline", view)
+	}
+	if !m.SetYolo(false) {
+		t.Fatal("turning yolo off mid-turn did not report a change")
+	}
+	if view := m.View(); !view.Visible || view.Yolo || view.State != core.StateThinking || view.HasDeadline {
+		t.Fatalf("turned-off view = %#v, want the same turn without yolo", view)
+	}
+	if !m.SetYolo(true) {
+		t.Fatal("turning yolo on mid-turn did not report a change")
+	}
+	if view := m.View(); !view.Visible || !view.Yolo || view.State != core.StateThinking || view.HasDeadline {
+		t.Fatalf("turned-on view = %#v, want the same turn with yolo", view)
+	}
+	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 2, State: core.StateActing})
+	if view := m.View(); !view.Visible || !view.Yolo || view.Turn != 2 || view.State != core.StateActing {
+		t.Fatalf("next turn view = %#v, want yolo carried into turn 2", view)
+	}
+	m.Apply(core.Event{Kind: core.EvConversationReset, Conversation: "new"})
+	if view := m.View(); view.Visible || !view.Yolo || view.Conversation != "new" || view.HasDeadline {
+		t.Fatalf("reset view = %#v, want yolo kept across reset", view)
 	}
 }
 
 func TestYoloHiddenIdleDoesNotBlockEntryOrNextTurn(t *testing.T) {
 	m := yoloTestModel(newClock())
-	if view := m.View(); view.Visible || !view.Yolo {
-		t.Fatalf("seeded idle view = %#v, want hidden with yolo on", view)
+	if view := m.View(); view.Visible || !view.Yolo || view.HasDeadline {
+		t.Fatalf("seeded idle view = %#v, want hidden yolo idle without a deadline", view)
 	}
 	if !m.OpenEntry() {
 		t.Fatal("hidden idle yolo marker blocked OpenEntry")
@@ -100,8 +133,8 @@ func TestYoloHiddenIdleDoesNotBlockEntryOrNextTurn(t *testing.T) {
 		t.Fatalf("entry view = %#v, want visible entry with yolo on", view)
 	}
 	m.CloseEntry()
-	if view := m.View(); view.Visible || view.EntryOpen || !view.Yolo {
-		t.Fatalf("closed entry view = %#v, want hidden idle with yolo on", view)
+	if view := m.View(); view.Visible || view.EntryOpen || !view.Yolo || view.HasDeadline {
+		t.Fatalf("closed entry view = %#v, want hidden yolo idle without a deadline", view)
 	}
 	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateThinking})
 	if view := m.View(); !view.Visible || view.State != core.StateThinking || view.EntryOpen || !view.Yolo {
