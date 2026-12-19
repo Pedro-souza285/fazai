@@ -114,6 +114,11 @@ func (e *Input) session(ctx context.Context) error {
 	if e.conn != nil {
 		release := guardConn(ctx, e.conn, 3*time.Second)
 		err := e.conn.Roundtrip(e.handleEvent)
+		// An output plugged in since the last action was bound by that roundtrip; its xdg_output
+		// geometry arrives only on the next one.
+		if err == nil && e.pendingGeometry() {
+			err = e.conn.Roundtrip(e.handleEvent)
+		}
 		release()
 		if err == nil {
 			return nil
@@ -441,4 +446,14 @@ func guardConn(ctx context.Context, c *wire.Conn, d time.Duration) func() {
 			<-done
 		}
 	}
+}
+
+// pendingGeometry reports whether a bound output has not received its logical geometry yet.
+func (e *Input) pendingGeometry() bool {
+	for _, o := range e.outputs {
+		if !o.logical {
+			return true
+		}
+	}
+	return false
 }

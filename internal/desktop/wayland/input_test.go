@@ -31,7 +31,11 @@ type fakeCompositor struct {
 	keymaps []string
 	vpVer   uint32
 	stall   atomic.Bool // stop answering wl_display.sync (a wedged compositor)
+	hotplug atomic.Bool // announce hotplugOutput (global 9) before answering the next sync
 }
+
+// hotplugOutput is plugged in at runtime by setting fakeCompositor.hotplug.
+var hotplugOutput = fakeOutput{"HDMI-A-1", -1920, 0, 1920, 1080}
 
 type fakeOutput struct {
 	name       string
@@ -82,6 +86,8 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 	defer c.Close()
 	var buf []byte
 	var fds []int
+	var registry uint32
+	plugged := false
 	send := func(obj uint32, op uint16, a *wire.Args) {
 		var p []byte
 		if a != nil {
@@ -117,6 +123,7 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 			switch {
 			case m.Obj == wire.DisplayID && m.Opcode == 1: // get_registry
 				reg := r.U32()
+				registry = reg
 				fc.mu.Lock()
 				fc.ifaces[reg] = "wl_registry"
 				fc.mu.Unlock()
@@ -128,6 +135,10 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 					send(reg, 0, (&wire.Args{}).U32(uint32(i+1)).Str(g.iface).U32(g.ver))
 				}
 			case m.Obj == wire.DisplayID && m.Opcode == 0: // sync
+				if fc.hotplug.Load() && !plugged && registry != 0 {
+					plugged = true
+					send(registry, 0, (&wire.Args{}).U32(9).Str("wl_output").U32(4))
+				}
 				if !fc.stall.Load() {
 					send(r.U32(), 0, (&wire.Args{}).U32(0))
 				}
@@ -136,14 +147,18 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 				fc.mu.Lock()
 				fc.ifaces[id] = ifc
 				if ifc == "wl_output" {
-					fc.outputs[id] = int(name) - 4 // globals 4 and 5
+					fc.outputs[id] = int(name) - 4 // globals 4 and 5; 9 is the hotplugged one
 				}
 				fc.mu.Unlock()
 			case iface == "zxdg_output_manager_v1" && m.Opcode == 1: // get_xdg_output
 				id, out := r.U32(), r.U32()
 				fc.mu.Lock()
-				o := fakeOutputs[fc.outputs[out]]
+				idx := fc.outputs[out]
 				fc.mu.Unlock()
+				o := hotplugOutput
+				if idx < len(fakeOutputs) {
+					o = fakeOutputs[idx]
+				}
 				send(id, 0, (&wire.Args{}).I32(o.x).I32(o.y))
 				send(id, 1, (&wire.Args{}).I32(o.w).I32(o.h))
 				send(id, 3, (&wire.Args{}).Str(o.name))
@@ -462,5 +477,19 @@ func TestGlobalPointerUsesBoundingBox(t *testing.T) {
 		if !strings.HasPrefix(ev, "abs out=-1 ") {
 			t.Fatalf("motion through an output-bound pointer under GlobalPointer: %v", abs)
 		}
+	}
+}
+
+// An output plugged in between two actions is usable by the very next action: its geometry is
+// collected on the reused connection, not only on a fresh session.
+func TestHotpluggedOutputUsableOnNextAction(t *testing.T) {
+	fc := startFakeCompositor(t, 2)
+	e := newTestExecutor()
+	if err := e.Move(context.Background(), desktop.Point{X: 10, Y: 10}); err != nil {
+		t.Fatal(err)
+	}
+	fc.hotplug.Store(true)
+	if err := e.Click(context.Background(), desktop.Point{X: -100, Y: 50}, desktop.ButtonLeft, 1); err != nil {
+		t.Fatalf("click on the hotplugged output: %v", err)
 	}
 }
