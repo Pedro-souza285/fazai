@@ -112,4 +112,4 @@ Debug logs: the UI logs through GLib, so its DEBUG lines appear only with
 
 ## License
 
-Apache-2.0
+MIT

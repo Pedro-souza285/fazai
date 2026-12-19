@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Voice computer-use assistant for Wayland (niri first): dictate with Hex, Claude Code acts on your screen"
 arch=('x86_64' 'aarch64')
 url="https://github.com/nathabonfim59/fazai"
-license=('Apache-2.0')
+license=('MIT')
 depends=('gtk4' 'gtk4-layer-shell')
 makedepends=('go' 'git' 'pkgconf')
 # Hex (dictation) and the claude CLI (your Claude Code subscription) are not
