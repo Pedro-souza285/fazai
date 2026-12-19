@@ -11,12 +11,13 @@ system and goldens (MIT); part B owns this file and may refine it.
   capsule. Always dark, whatever the theme. Never takes keyboard focus unless the user opens the
   text field or an approval is pending (then on-demand). The capsule maps again whenever a canvas
   maps after it, so it stays above the overlay canvas, and every canvas keeps the capsule and an
-  8 px margin around it free of dim, shapes and pulses.
+  8 px margin around it free of dim, shapes and pulses. The capsule adjusts its width and height
+  limits when the output resizes.
 - **Overlay canvas** (layer-shell, overlay layer, one per output, anchored to all edges,
   exclusive zone -1, empty input region = click-through, no keyboard). Draws click pulses and
   annotations. Hidden completely during screenshots.
-- **Main window** (normal toplevel; floats on tiling compositors by mapping with min = max size,
-  then dropping the max): sidebar 200 + content panel. Panes: Conversations, Settings, Setup.
+- **Main window**. The main window is a normal toplevel with a 200 px sidebar and a content
+  panel. See Main window below.
 
 ## Color
 
@@ -77,10 +78,58 @@ in place (timers, counts).
 - Capsule grammar: island 40 high, banner 44, expanded panel ~360–420 wide, header 36, rows 44,
   close box 28, status dot 8.
 
+## Main window
+
+Open it with `fazai ctl show window`.
+
+- **Appearance.** The window follows the desktop and the HUD never does. An explicit dark or
+  light color scheme wins. Without one, a dark preference or a theme name ending in "-dark"
+  or ":dark" means dark, and anything else means light. Each setting is read and watched only
+  where this GTK provides it. Both stylesheets are parsed when the window is built, so a change
+  while it is open swaps them without an unstyled frame.
+- **Showing.** The window is built on the first show and reused. A page is built the first time
+  it is shown. Conversations comes first, and later shows return to the page last shown. Opening
+  from hidden puts keyboard focus on the current page's sidebar button.
+- **Size.** It maps at 960 × 650 px, or at the size it last had, capped per axis by the smallest
+  monitor less 48 px. The size is fixed for the first two frames so tiling compositors float it,
+  then released so the user can resize.
+- **Closing.** Closing hides the window and keeps it built. The daemon keeps running.
+- **Capture.** The window takes part in capture hiding like the HUD. It unmaps for a capture and
+  is mapped again after it, without a raise. Which window has focus then is up to the
+  compositor. A window closed during a capture stays closed, and a show during a capture waits
+  for it to end.
+- **Layout.** The sidebar holds the brand row, which is also the drag handle, and the page
+  buttons (32 px, selected on press). The panel stays 8 px clear of the window edge on its free
+  sides and clips its pages to its corners. Each page has its own 56 px header, 32 px gutters
+  and scrolling, and navigation is instant. Conversations shows the list beside the transcript
+  from a page width of about 600 px and one pane at a time below that. Delete asks for one
+  confirmation.
+- **Settings.** Controls edit a draft. Nothing is sent until Save or Enter in a field, and
+  Save and Discard are enabled only while the draft differs from the saved settings. A save is
+  validated first. On success the header says "Applied" until the next edit or reopen, and the
+  HUD edge and overlay follow at once. Applied means in effect, since the disk write comes later
+  and a failed one arrives as a notice. A refused save keeps every draft and shows its error.
+  Reopening the page keeps edited fields and takes the rest from the current settings. Fields
+  the page does not edit are saved unchanged.
+- **Setup.** Six checks in the order `fazai doctor` prints them, and only accessibility is
+  optional. The page shows the backend's text as written, and Check again asks the controller
+  to run them again. It never probes or runs anything itself. The niri shortcuts have a Copy
+  button and mirror `packaging/niri-binds.kdl`, which is where the bindings are defined. The
+  start-at-login command is selectable text and is never run.
+
 ## Motion
 
 - Morphs (size, scale): spring, 0.30 s, bounce 0.15. Opacity: same duration, no bounce.
-- Reduced motion: plain 0.16 s fades.
+- With reduced motion, fades take 0.16 s. It follows the desktop's animation setting live, for
+  the HUD and the overlay together, and applies from the first frame.
+  - The HUD jumps to its target size without a spring. The dot field’s braid stops and the
+    working glint holds still. The exit fade and the state tint take 0.16 s.
+  - A click pulse started in reduced mode stays at full radius, holds full opacity and fades
+    over its last 0.16 s. The lead before the click is unchanged.
+  - Switching on while visible ends a morph at its target. A running fade finishes from where
+    it is within 0.16 s and is never lengthened. A tint already in flight keeps its duration.
+    Rings on screen stop growing and keep their own fade.
+  - Switching off moves nothing. The next morph springs and new pulses grow again.
 - Exit fade 120 ms. "Done" confirmation 100 ms minimum; failure shown ≥ 600 ms.
 - Hover is instant (no fade). Selection on press.
 - Click pulse: ring expands 0 → 28 px radius and fades over ~450 ms, starting ~300 ms before the
