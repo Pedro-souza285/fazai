@@ -3,6 +3,7 @@ package canvas
 import (
 	"math"
 
+	"github.com/diamondburned/gotk4/pkg/cairo"
 	"github.com/diamondburned/gotk4/pkg/pango"
 	"github.com/diamondburned/gotk4/pkg/pangocairo"
 
@@ -39,11 +40,14 @@ type label struct {
 }
 
 // fontContext returns the painter's Pango context and font, making them on first use. The
-// context comes from the default PangoCairo font map, so layouts measured here render the same
-// way into the layer.
+// context is made on the seed, the same kind of image surface as the layers, so layouts
+// measured here render the same way into them. Making it this way also avoids gotk4 v0.4.1's
+// checkptr failure on the default font map's dynamic cast.
 func (p *Painter) fontContext() (*pango.Context, *pango.FontDescription) {
 	if p.fonts == nil {
-		p.fonts = pango.BaseFontMap(pangocairo.FontMapGetDefault()).CreateContext()
+		cr := cairo.Create(p.seed)
+		p.fonts = pangocairo.CreateContext(cr)
+		cr.Close()
 		fd := pango.NewFontDescription()
 		fd.SetFamily(labelFamily)
 		fd.SetWeight(pango.Weight(labelType.Weight))
