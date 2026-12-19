@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Install dependencies
         run: |
-          pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell base-devel git pkgconf
+          pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell gobject-introspection base-devel git pkgconf
           useradd -m builder
       - uses: actions/checkout@v7
         with:
