@@ -44,11 +44,14 @@ type Page struct {
 	noticeMsg *gtk.Label
 	dismiss   *gtk.Button
 
-	model, language, followUp *gtk.Entry
-	effort, approvals, edge   *choice
-	takeover, overlay         *gtk.Switch
-	setup                     *gtk.Button
-	setupHint                 *gtk.Label
+	language, followUp             *gtk.Entry
+	agent, effort, approvals, edge *choice
+	takeover, overlay              *gtk.Switch
+	picker                         *modelPicker
+	effortRow                      *gtk.Box
+	effortSep                      *gtk.Box
+	setup                          *gtk.Button
+	setupHint                      *gtk.Label
 }
 
 // New builds the page on the GTK thread without reading or writing anything; Open hydrates
@@ -75,13 +78,20 @@ func (p *Page) Open() {
 	}
 	p.content.SetSensitive(true)
 	p.load()
+	p.requestModelsForDraft()
 	p.render()
 }
 
-// Apply shows the events the page cares about: every EvNotice in the notice strip and the
-// Hex status from EvHealth. Anything else is ignored without work.
+// Apply shows the events the page cares about: every EvNotice in the notice strip, health
+// for the setup line, model-list answers and external settings rebases. Anything else is
+// ignored without work. Only an external settings change can switch the draft agent, so
+// only it asks for a missing catalog here.
 func (p *Page) Apply(ev core.Event) {
 	if p.st.apply(ev) {
+		if ev.Kind == core.EvSettings {
+			p.load()
+			p.requestModelsForDraft()
+		}
 		p.render()
 	}
 }
@@ -107,7 +117,7 @@ func (p *Page) build() {
 	p.content.SetMarginEnd(style.Gutter)
 	p.content.SetMarginBottom(style.Gutter)
 	p.content.SetSensitive(false) // until Open hydrates the form
-	p.content.Append(p.buildClaude())
+	p.content.Append(p.buildAgent())
 	p.content.Append(p.buildApprovals())
 	p.content.Append(p.buildDictation())
 	p.content.Append(p.buildScreen())
@@ -182,9 +192,22 @@ func (p *Page) buildStrips() *gtk.ScrolledWindow {
 	return p.strips
 }
 
-func (p *Page) buildClaude() *gtk.Box {
-	p.model = p.newEntry(copybook.SettingsModel, copybook.SettingsModelHint, copybook.SettingsModelPlaceholder, 20,
-		func(f *Form, v string) { f.Model = v })
+// buildAgent groups the agent choice, its inline model picker and the effort choice. The
+// picker is one card row: setup status stays separate from catalog status, and the bounded
+// list scrolls inside it. Effort is the last row so OpenCode can hide the row and its own
+// hairline without disturbing the picker.
+func (p *Page) buildAgent() *gtk.Box {
+	p.agent = p.newChoice(copybook.SettingsAgent, copybook.SettingsAgentHint, []option{
+		{string(core.AgentClaude), copybook.AgentName(core.AgentClaude)},
+		{string(core.AgentCodex), copybook.AgentName(core.AgentCodex)},
+		{string(core.AgentOpenCode), copybook.AgentName(core.AgentOpenCode)},
+	}, func(f *Form, v string) {
+		if p.st.setAgent(core.AgentKind(v)) {
+			p.syncAgentSearch()
+			p.requestModelsForDraft()
+		}
+	})
+	p.picker = newModelPicker(p)
 	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, []option{
 		{"", copybook.SettingsEffortDefault},
 		{"low", copybook.SettingsEffortLow},
@@ -193,9 +216,20 @@ func (p *Page) buildClaude() *gtk.Box {
 		{"xhigh", copybook.SettingsEffortXHigh},
 		{"max", copybook.SettingsEffortMax},
 	}, func(f *Form, v string) { f.Effort = v })
-	return group(copybook.SettingsGroupClaude,
-		inlineRow(copybook.SettingsModel, copybook.SettingsModelHint, p.model),
-		stackedRow(copybook.SettingsEffort, copybook.SettingsEffortHint, p.effort.box))
+
+	g := gtk.NewBox(gtk.OrientationVertical, style.LabelGap)
+	g.Append(newLabel(copybook.Text(copybook.SettingsGroupAgent), style.ClassTitle))
+	card := gtk.NewBox(gtk.OrientationVertical, 0)
+	card.AddCSSClass(style.ClassCard)
+	card.Append(stackedRow(copybook.SettingsAgent, copybook.SettingsAgentHint, p.agent.box))
+	card.Append(hairline())
+	card.Append(p.picker.box)
+	p.effortSep = hairline()
+	card.Append(p.effortSep)
+	p.effortRow = stackedRow(copybook.SettingsEffort, copybook.SettingsEffortHint, p.effort.box)
+	card.Append(p.effortRow)
+	g.Append(card)
+	return g
 }
 
 func (p *Page) buildApprovals() *gtk.Box {
@@ -388,12 +422,14 @@ func (c *choice) render() {
 
 func (p *Page) onSave() {
 	p.st.save()
+	p.requestModelsForDraft()
 	p.render()
 }
 
 func (p *Page) onDiscard() {
 	p.st.discard()
 	p.load()
+	p.requestModelsForDraft()
 	p.render()
 }
 
@@ -420,9 +456,12 @@ func (p *Page) load() {
 	}
 	p.syncing = true
 	defer func() { p.syncing = false }()
-	setText(p.model, f.Model)
 	setText(p.language, f.Language)
 	setText(p.followUp, f.ContinueWithin)
+	if agent := p.st.agent(); agent != "" {
+		p.agent.set(string(agent))
+		setText(p.picker.search, p.st.catalogView(agent).Query)
+	}
 	p.effort.set(f.Effort)
 	p.approvals.set(string(f.Approvals))
 	p.edge.set(f.HUDEdge)
@@ -464,6 +503,66 @@ func (p *Page) render() {
 		p.setupHint.SetText(hint)
 		describe(p.setup, copybook.Text(copybook.SettingsSetupLink), hint)
 	}
+	p.renderAgent()
+}
+
+// requestModelsForDraft asks for the draft agent's catalog when nothing is in flight and
+// nothing is cached. Only actions that can open or switch the draft agent call it; rendering
+// never does I/O.
+func (p *Page) requestModelsForDraft() {
+	agent := p.st.agent()
+	if agent == "" {
+		return
+	}
+	view := p.st.catalogView(agent)
+	if !view.Loading && !view.Loaded {
+		p.st.requestModels(agent)
+	}
+}
+
+// syncAgentSearch updates the search field after a real agent switch cleared the stored
+// query, without counting as a user edit.
+func (p *Page) syncAgentSearch() {
+	if p.picker == nil {
+		return
+	}
+	agent := p.st.agent()
+	if agent == "" {
+		return
+	}
+	was := p.syncing
+	p.syncing = true
+	defer func() { p.syncing = was }()
+	setText(p.picker.search, p.st.catalogView(agent).Query)
+}
+
+// renderAgent draws the draft agent and its catalog from cached state only. It never asks
+// the controller for a list: Open, agent edits, external settings, discard and save do.
+// The effort row is hidden for agents without effort, but its value stays in the form and
+// returns when the agent does.
+func (p *Page) renderAgent() {
+	if p.picker == nil {
+		return
+	}
+	agent := p.st.agent()
+	if agent == "" {
+		p.picker.render(CatalogView{})
+		setShown(p.effortRow, false)
+		setShown(p.effortSep, false)
+		return
+	}
+	p.picker.render(p.st.catalogView(agent))
+	effort := p.st.effortVisible()
+	if !effort {
+		for _, b := range p.effort.buttons {
+			if b.IsFocus() && len(p.agent.buttons) > 0 {
+				p.agent.buttons[0].GrabFocus()
+				break
+			}
+		}
+	}
+	setShown(p.effortRow, effort)
+	setShown(p.effortSep, effort)
 }
 
 // ---- small widgets ----
@@ -501,16 +600,20 @@ func group(title copybook.Key, rows ...gtk.Widgetter) *gtk.Box {
 	card.AddCSSClass(style.ClassCard)
 	for i, r := range rows {
 		if i > 0 {
-			line := gtk.NewBox(gtk.OrientationHorizontal, 0)
-			line.AddCSSClass(style.ClassHairline)
-			line.SetMarginStart(style.RowInset)
-			line.SetMarginEnd(style.RowInset)
-			card.Append(line)
+			card.Append(hairline())
 		}
 		card.Append(r)
 	}
 	g.Append(card)
 	return g
+}
+
+func hairline() *gtk.Box {
+	line := gtk.NewBox(gtk.OrientationHorizontal, 0)
+	line.AddCSSClass(style.ClassHairline)
+	line.SetMarginStart(style.RowInset)
+	line.SetMarginEnd(style.RowInset)
+	return line
 }
 
 func rowText(title, hint copybook.Key) *gtk.Box {
