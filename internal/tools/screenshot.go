@@ -32,13 +32,16 @@ func screenshotDef() *toolDef {
 
 func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
 	want := argStr(args, "output")
+	gen := r.generation()
 	return Prepared{
 		Step: core.Step{Tool: "screenshot", Title: "Looking at the screen"},
 		Run: func(ctx context.Context) (mcp.CallResult, error) {
 			if r.deps.Screen == nil {
 				return mcp.CallResult{}, errors.New("tools: screen is unavailable")
 			}
-			gen := r.generation()
+			if r.generation() != gen {
+				return mcp.CallResult{}, errors.New("tools: conversation reset since this call was prepared; prepare again")
+			}
 			var outs []desktop.Output
 			var cap desktop.Capture
 			err := r.deps.Overlay.HideForCapture(ctx, func() error {
@@ -67,7 +70,7 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 			if err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
-			if err := checkCapture(outs, cap); err != nil {
+			if err := checkCapture(outs, cap, want); err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
 			img, err := scaleDown(ctx, cap.Image, maxImageEdge)
@@ -78,13 +81,12 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: encode screenshot: %w", err)
 			}
-			if err := ctx.Err(); err != nil {
-				return mcp.CallResult{}, err
-			}
 			ib := img.Bounds()
-			r.recordShot(gen, cap.Output.Name, shot{
+			if err := r.recordShot(ctx, gen, cap.Output.Name, shot{
 				rect: cap.Output.Logical, scale: cap.Output.Scale, w: ib.Dx(), h: ib.Dy(),
-			})
+			}); err != nil {
+				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
+			}
 			return mcp.CallResult{Content: []mcp.Content{
 				{Type: "text", Text: inventory(outs, cap.Output, ib)},
 				{Type: "image", Data: base64.StdEncoding.EncodeToString(buf.Bytes()), MimeType: "image/jpeg"},
@@ -93,11 +95,14 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 	}, nil
 }
 
-// checkCapture rejects a capture whose output is missing from the inventory or whose geometry is
-// not usable for coordinate mapping, plus empty or missing pixels.
-func checkCapture(outs []desktop.Output, cap desktop.Capture) error {
+// checkCapture rejects a capture that is not exactly the requested output, is missing from the
+// inventory, has unusable geometry, or carries empty or missing pixels.
+func checkCapture(outs []desktop.Output, cap desktop.Capture, want string) error {
 	if cap.Image == nil || cap.Image.Bounds().Empty() {
 		return errors.New("empty capture")
+	}
+	if want != "" && cap.Output.Name != want {
+		return fmt.Errorf("asked for output %q but captured %q", want, cap.Output.Name)
 	}
 	o := findOutput(outs, cap.Output.Name)
 	if o == nil {

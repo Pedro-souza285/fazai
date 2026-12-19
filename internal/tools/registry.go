@@ -96,9 +96,9 @@ type Registry struct {
 }
 
 // New builds the registry. The screenshot map starts empty: input tools require a screenshot of
-// the target output first. Tool schemas are precomputed here; a tool whose schema fails to build
-// is skipped by List and errors in Prepare.
-func New(deps Dependencies) *Registry {
+// the target output first. Tool schemas are built eagerly; a failure is fatal since a listed
+// tool must always be callable.
+func New(deps Dependencies) (*Registry, error) {
 	if deps.Overlay == nil {
 		deps.Overlay = core.NopOverlay{}
 	}
@@ -111,14 +111,13 @@ func New(deps Dependencies) *Registry {
 	for _, d := range toolDefs() {
 		raw, err := buildSchema(d)
 		if err != nil {
-			d.schemaErr = err
-		} else {
-			d.schemaJSON = raw
+			return nil, err
 		}
+		d.schemaJSON = raw
 		r.defs = append(r.defs, d)
 		r.byName[d.name] = d
 	}
-	return r
+	return r, nil
 }
 
 // Reset drops the screenshot map and bumps the generation, so calls prepared before a
@@ -135,9 +134,6 @@ func (r *Registry) Reset() {
 func (r *Registry) List() []mcp.Tool {
 	out := make([]mcp.Tool, 0, len(r.defs))
 	for _, d := range r.defs {
-		if d.schemaErr != nil {
-			continue
-		}
 		out = append(out, mcp.Tool{
 			Name:        d.name,
 			Description: d.desc,
@@ -153,9 +149,6 @@ func (r *Registry) Prepare(ctx context.Context, name string, raw json.RawMessage
 	d, ok := r.byName[name]
 	if !ok {
 		return Prepared{}, fmt.Errorf("tools: unknown tool %q", name)
-	}
-	if d.schemaErr != nil {
-		return Prepared{}, fmt.Errorf("tools: %s: %w", name, d.schemaErr)
 	}
 	args, err := d.decode(raw)
 	if err != nil {
@@ -206,19 +199,23 @@ func (r *Registry) generation() uint64 {
 	return r.gen
 }
 
-// recordShot stores the capture metadata of a screenshot run. If the registry was reset while
-// the capture was in flight the map is not repopulated: the new conversation must screenshot
-// again.
-func (r *Registry) recordShot(gen uint64, name string, s shot) {
+// recordShot stores the capture metadata of a screenshot run after the image is fully encoded.
+// Under the lock it rejects a canceled context or a generation that was reset mid-capture, so a
+// stale or interrupted capture can never populate the map.
+func (r *Registry) recordShot(ctx context.Context, gen uint64, name string, s shot) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if gen != r.gen {
-		return
+		return errors.New("tools: conversation reset during capture")
 	}
 	r.rev++
 	s.rev = r.rev
 	r.shots[name] = s
 	r.last = name
+	return nil
 }
 
 // groundPixel maps image pixel (x,y) of the stored screenshot of output name to logical
@@ -230,12 +227,18 @@ func groundPixel(s shot, name string, x, y float64) (desktop.Point, error) {
 	if x < 0 || x >= float64(s.w) || y < 0 || y >= float64(s.h) {
 		return desktop.Point{}, fmt.Errorf("tools: point (%v, %v) is outside the %s screenshot (%dx%d)", x, y, name, s.w, s.h)
 	}
-	return s.toLogical(x, y), nil
+	p := s.toLogical(x, y)
+	if !p.Finite() || !s.rect.Contains(p) {
+		return desktop.Point{}, fmt.Errorf("tools: point (%v, %v) overflows output %q", x, y, name)
+	}
+	return p, nil
 }
 
 // verifyTarget confirms a prepared call's grounding is still valid at effect time: the
 // conversation was not reset, no newer screenshot superseded the shot, and the output's logical
-// rectangle and scale still match what the image showed.
+// rectangle and scale still match what the image showed. Generation and revision are checked
+// again after the Outputs read — a Reset or a new screenshot can land during it. An empty
+// g.out means an ungrounded call (keyboard input): only the generation is verified.
 func (r *Registry) verifyTarget(ctx context.Context, g ground) error {
 	r.mu.Lock()
 	reset := g.gen != r.gen
@@ -244,15 +247,28 @@ func (r *Registry) verifyTarget(ctx context.Context, g ground) error {
 	if reset {
 		return errors.New("tools: conversation reset since this call was prepared; prepare again")
 	}
-	if !ok || cur.rev != g.s.rev {
-		return fmt.Errorf("tools: screenshot of %q changed since this call was prepared; call screenshot again", g.out)
+	if g.out == "" {
+		return nil
 	}
 	if r.deps.Screen == nil {
 		return errors.New("tools: screen is unavailable")
 	}
+	if !ok || cur.rev != g.s.rev {
+		return fmt.Errorf("tools: screenshot of %q changed since this call was prepared; call screenshot again", g.out)
+	}
 	outs, err := r.deps.Screen.Outputs(ctx)
 	if err != nil {
 		return fmt.Errorf("tools: list outputs: %w", err)
+	}
+	// The read may have raced a cancel, a reset or a newer screenshot: re-verify.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	stale := g.gen != r.gen || r.shots[g.out].rev != g.s.rev
+	r.mu.Unlock()
+	if stale {
+		return fmt.Errorf("tools: screenshot of %q changed while checking geometry; take a new one", g.out)
 	}
 	for _, o := range outs {
 		if o.Name == g.out {

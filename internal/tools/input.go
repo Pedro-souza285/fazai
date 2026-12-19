@@ -54,6 +54,9 @@ func (r *Registry) inject(ctx context.Context, g *ground, target *desktop.Point,
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return do(ctx)
 }
 
@@ -229,12 +232,17 @@ func scrollDef() *toolDef {
 }
 
 // keyTarget optionally grounds x,y so keyboard tools can also show where they act; absent
-// coordinates mean no grounding and no pulse marker, the pre-input delay still applies.
+// coordinates mean no shot grounding and no pulse marker — but the call still carries the
+// current generation so a Reset before the effect lands is rejected.
 func (r *Registry) keyTarget(ctx context.Context, args map[string]any) (*ground, *desktop.Point, error) {
 	_, hasX := args["x"]
 	_, hasY := args["y"]
+	_, hasOut := args["output"]
 	if !hasX && !hasY {
-		return nil, nil, nil
+		if hasOut {
+			return nil, nil, errors.New("tools: \"output\" requires \"x\" and \"y\"")
+		}
+		return &ground{gen: r.generation()}, nil, nil
 	}
 	if !hasX || !hasY {
 		return nil, nil, errors.New("tools: \"x\" and \"y\" must be given together")

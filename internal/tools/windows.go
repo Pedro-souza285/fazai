@@ -96,10 +96,19 @@ func focusWindowDef() *toolDef {
 			if label == "" {
 				label = id
 			}
+			// The detail must name the actual window even when the model's label says otherwise.
+			actual := fmt.Sprintf("focus window %s", id)
+			if title != "" || appID != "" {
+				actual += fmt.Sprintf(" (%q %q)", title, appID)
+			}
+			gen := r.generation()
 			step := core.Step{Tool: "focus_window", Title: fmt.Sprintf("Focusing “%s”", label),
-				Detail: stepDetail("focus window "+id, args)}
+				Detail: stepDetail(actual, args)}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				if err := ctx.Err(); err != nil {
+					return mcp.CallResult{}, err
+				}
+				if err := r.verifyTarget(ctx, ground{gen: gen}); err != nil {
 					return mcp.CallResult{}, err
 				}
 				if err := r.deps.Windows.Focus(ctx, id); err != nil {

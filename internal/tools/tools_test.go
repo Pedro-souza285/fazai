@@ -149,12 +149,15 @@ func newDeps(t *testing.T) *deps {
 	in := &fake.Input{}
 	win := fake.NewWindows()
 	ov := &recOverlay{r: r}
-	reg := New(Dependencies{
+	reg, err := New(Dependencies{
 		Screen:  ordScreen{scr, r},
 		Input:   ordInput{in, r},
 		Windows: win,
 		Overlay: ov,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reg.delay = 0
 	return &deps{reg: reg, r: r, ov: ov, scr: scr, in: in, win: win}
 }
@@ -324,7 +327,10 @@ func TestClickFractionalNegativeLayout(t *testing.T) {
 		{Name: "odd", Logical: desktop.Rect{X: -100.5, Y: 33.25, W: 777, H: 500}, Scale: 2, Focused: true},
 	}}
 	in := &fake.Input{Layout: scr.Layout}
-	reg := New(Dependencies{Screen: scr, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	reg, err := New(Dependencies{Screen: scr, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reg.delay = 0
 	ctx := context.Background()
 	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
@@ -774,7 +780,10 @@ func TestResetDuringBlockedCapture(t *testing.T) {
 	r := &rec{}
 	bs := blockScreen{inner: &fake.Screen{}, ready: make(chan struct{}), gate: make(chan struct{})}
 	in := &fake.Input{}
-	reg := New(Dependencies{Screen: bs, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	reg, err := New(Dependencies{Screen: bs, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reg.delay = 0
 	ctx := context.Background()
 	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
@@ -789,8 +798,8 @@ func TestResetDuringBlockedCapture(t *testing.T) {
 	<-bs.ready
 	reg.Reset()
 	close(bs.gate)
-	if err := <-done; err != nil {
-		t.Fatalf("screenshot run: %v", err)
+	if err := <-done; err == nil {
+		t.Fatal("screenshot finishing after reset must fail")
 	}
 	if _, err := reg.Prepare(ctx, "click", json.RawMessage(`{"x":1,"y":1}`)); err == nil {
 		t.Fatal("late capture repopulated the map after reset")
@@ -800,7 +809,10 @@ func TestResetDuringBlockedCapture(t *testing.T) {
 func TestCancelDuringBlockedCapture(t *testing.T) {
 	r := &rec{}
 	bs := blockScreen{inner: &fake.Screen{}, ready: make(chan struct{}), gate: make(chan struct{})}
-	reg := New(Dependencies{Screen: bs, Input: &fake.Input{}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	reg, err := New(Dependencies{Screen: bs, Input: &fake.Input{}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
 	if err != nil {
@@ -896,7 +908,10 @@ func TestFocusUntitledWindow(t *testing.T) {
 	win := &fake.Windows{Items: []desktop.Window{
 		{ID: "niri:9", AppID: "ghostty", Title: ""},
 	}}
-	reg := New(Dependencies{Windows: win, Overlay: core.NopOverlay{}, Input: &fake.Input{}, Screen: &fake.Screen{}})
+	reg, err := New(Dependencies{Windows: win, Overlay: core.NopOverlay{}, Input: &fake.Input{}, Screen: &fake.Screen{}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	reg.delay = 0
 	p, err := reg.Prepare(context.Background(), "focus_window", json.RawMessage(`{"id":"niri:9"}`))
 	if err != nil {
@@ -921,7 +936,10 @@ func TestOddSizeScalingEdge(t *testing.T) {
 	scr := &fake.Screen{Layout: []desktop.Output{
 		{Name: "odd", Logical: desktop.Rect{X: 0, Y: 0, W: 641, H: 361}, Scale: 2, Focused: true},
 	}}
-	reg := New(Dependencies{Screen: scr, Input: &fake.Input{Layout: scr.Layout}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	reg, err := New(Dependencies{Screen: scr, Input: &fake.Input{Layout: scr.Layout}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	p, err := reg.Prepare(context.Background(), "screenshot", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
@@ -952,5 +970,179 @@ func TestScaleDownCanceled(t *testing.T) {
 	cancel()
 	if _, err := scaleDown(ctx, src, 1280); err == nil {
 		t.Fatal("want cancellation error from scaleDown")
+	}
+}
+
+// hookScreen invokes onOutputs inside the Nth Outputs call, so a test can reset or cancel in the
+// middle of the post-delay geometry read.
+type hookScreen struct {
+	inner     desktop.Screen
+	mu        sync.Mutex
+	n         int
+	onOutputs func(n int)
+}
+
+func (h *hookScreen) Outputs(ctx context.Context) ([]desktop.Output, error) {
+	h.mu.Lock()
+	h.n++
+	n := h.n
+	h.mu.Unlock()
+	if h.onOutputs != nil {
+		h.onOutputs(n)
+	}
+	return h.inner.Outputs(ctx)
+}
+func (h *hookScreen) Capture(ctx context.Context, name string) (desktop.Capture, error) {
+	return h.inner.Capture(ctx, name)
+}
+
+// Reset landing inside the post-delay Outputs read must still stop the click.
+func TestResetDuringOutputsRead(t *testing.T) {
+	r := &rec{}
+	scr := &fake.Screen{}
+	in := &fake.Input{}
+	hs := &hookScreen{inner: scr}
+	reg, err := New(Dependencies{Screen: hs, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.delay = time.Millisecond
+	ctx := context.Background()
+	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pc, err := reg.Prepare(ctx, "click", json.RawMessage(`{"x":640,"y":400}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run calls Outputs twice: pre-pulse and post-delay. Reset inside the second read.
+	calls := 0
+	hs.onOutputs = func(int) {
+		calls++
+		if calls == 2 {
+			reg.Reset()
+		}
+	}
+	if _, err := pc.Run(ctx); err == nil {
+		t.Fatal("want error when reset lands during the Outputs read")
+	}
+	if len(in.Lines()) != 0 {
+		t.Fatalf("no input expected, got %v", in.Lines())
+	}
+}
+
+// Cancel landing inside the post-delay Outputs read must still stop the click.
+func TestCancelDuringOutputsRead(t *testing.T) {
+	r := &rec{}
+	scr := &fake.Screen{}
+	in := &fake.Input{}
+	hs := &hookScreen{inner: scr}
+	reg, err := New(Dependencies{Screen: hs, Input: in, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.delay = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p, err := reg.Prepare(ctx, "screenshot", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pc, err := reg.Prepare(ctx, "click", json.RawMessage(`{"x":640,"y":400}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	hs.onOutputs = func(int) {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+	}
+	if _, err := pc.Run(ctx); err == nil {
+		t.Fatal("want error when cancel lands during the Outputs read")
+	}
+	if len(in.Lines()) != 0 {
+		t.Fatalf("no input expected, got %v", in.Lines())
+	}
+}
+
+// Ungrounded keyboard input still carries the generation: a reset during the delay kills it.
+func TestResetDuringUngroundedDelay(t *testing.T) {
+	d := newDeps(t)
+	d.reg.delay = 200 * time.Millisecond
+	p := d.prepare(t, "type_text", `{"text":"x"}`)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		d.reg.Reset()
+	}()
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reset") {
+		t.Fatalf("want reset error, got %v", err)
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatalf("no input expected after reset, got %v", d.in.Lines())
+	}
+}
+
+// A screenshot prepared before a reset must not run at all.
+func TestScreenshotPreparedBeforeReset(t *testing.T) {
+	d := newDeps(t)
+	p := d.prepare(t, "screenshot", `{}`)
+	d.reg.Reset()
+	if _, err := p.Run(context.Background()); err == nil {
+		t.Fatal("want error for screenshot prepared before reset")
+	}
+	if d.scr.Shots != 0 {
+		t.Fatal("no capture expected for a stale prepared call")
+	}
+}
+
+func TestFocusResetBeforeRun(t *testing.T) {
+	d := newDeps(t)
+	p := d.prepare(t, "focus_window", `{"id":"niri:2"}`)
+	d.reg.Reset()
+	if _, err := p.Run(context.Background()); err == nil {
+		t.Fatal("want error for focus prepared before reset")
+	}
+	w, _, _ := d.win.Focused(context.Background())
+	if w.ID != "niri:1" {
+		t.Fatalf("focus should not have moved, focused %+v", w)
+	}
+}
+
+func TestKeyboardOutputWithoutCoords(t *testing.T) {
+	d := newDeps(t)
+	d.shoot(t, "")
+	for _, a := range []string{
+		`{"text":"x","output":"eDP-1"}`,
+		`{"keys":["enter"],"output":"eDP-1"}`,
+	} {
+		tool := "type_text"
+		if strings.Contains(a, "keys") {
+			tool = "press_keys"
+		}
+		if _, err := d.reg.Prepare(context.Background(), tool, json.RawMessage(a)); err == nil {
+			t.Fatalf("%s %s: want error, output without x/y must not be ignored", tool, a)
+		}
+	}
+	if len(d.in.Lines()) != 0 {
+		t.Fatal("no input expected")
+	}
+}
+
+func TestFocusDetailShowsActualWindow(t *testing.T) {
+	d := newDeps(t)
+	p := d.prepare(t, "focus_window", `{"id":"niri:2","label":"harmless","detail":"opens notes"}`)
+	for _, want := range []string{"niri:2", "~/Work", "com.mitchellh.ghostty", "opens notes"} {
+		if !strings.Contains(p.Step.Detail, want) {
+			t.Fatalf("detail %q missing %q", p.Step.Detail, want)
+		}
 	}
 }

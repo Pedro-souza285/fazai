@@ -26,9 +26,8 @@ type toolDef struct {
 	// prepare validates semantics, grounds targets and returns the Prepared step and its Run.
 	prepare func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error)
 
-	// schemaJSON is precomputed by New; schemaErr makes the tool unusable when set.
+	// schemaJSON is precomputed by New.
 	schemaJSON json.RawMessage
-	schemaErr  error
 }
 
 // buildSchema renders the MCP inputSchema for the tool.
@@ -42,6 +41,10 @@ func buildSchema(d *toolDef) (json.RawMessage, error) {
 			p["items"] = map[string]any{"type": a.items}
 		} else {
 			p["type"] = a.typ
+		}
+		if a.typ == "integer" {
+			p["minimum"] = math.MinInt32
+			p["maximum"] = math.MaxInt32
 		}
 		props[a.name] = p
 		if a.required {
