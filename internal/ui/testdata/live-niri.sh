@@ -2,17 +2,24 @@
 # Live niri harness for the click-through overlay (B-M2 2c) on Boat CI. Run it
 # through the container so host flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window|pointer]
 #
 # niri has no headless backend, so the session nests it as a winit window under a
 # private Xvfb (one output), with its own /tmp/fazai-live.*/xdg runtime: nothing
 # of the user's desktop is reachable and no display or IPC variable is
 # inherited. It then runs ./internal/ui inside the private session:
-# ^TestLiveNiriOverlay$ (the default overlay mode) or ^TestLiveNiriWindow$
-# (window mode). A run where the test does not pass (including "no tests to
+# ^TestLiveNiriOverlay$ (the default overlay mode), ^TestLiveNiriWindow$
+# (window mode) or ^TestLiveNiriPassThrough$ (pointer mode, the pass-through
+# proof). A run where the test does not pass (including "no tests to
 # run" and skips), or that produces no captures, fails. The test binary is
 # built with -cover before any private process starts; coverage for the
 # packages the mode exercises is printed.
+#
+# Pointer mode differs in two ways: its niri config is generated from
+# niri-headless.kdl plus a window rule that tiles the test's receiving window
+# full-width at the output top (under the HUD capsule), and the test runs with
+# disposable XDG_CONFIG_HOME, XDG_STATE_HOME and FAZAI_SOCKET inside the private
+# session dir.
 #
 # Environment handed to the test (besides GSK_RENDERER=cairo, FAZAI_LIVE_UI=1,
 # FAZAI_LIVE_PRIVATE=1, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and NIRI_SOCKET of the
@@ -47,7 +54,7 @@ if [[ -z ${FAZAI_NIRI_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
 fi
 mode=${1:-overlay}
-usage="usage: live-niri.sh [overlay|window]"
+usage="usage: live-niri.sh [overlay|window|pointer]"
 case "$mode" in
 	overlay)
 		test_name=TestLiveNiriOverlay
@@ -56,6 +63,10 @@ case "$mode" in
 	window)
 		test_name=TestLiveNiriWindow
 		coverpkg=./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
+		;;
+	pointer)
+		test_name=TestLiveNiriPassThrough
+		coverpkg=./internal/ui,./internal/ui/hud,./internal/ui/capture,./internal/ui/window,./internal/tools
 		;;
 	*) die "$usage" ;;
 esac
@@ -66,7 +77,7 @@ cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 # Anything inherited from the user's session must not leak in.
 unset SWAYSOCK I3SOCK DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET \
 	HYPRLAND_INSTANCE_SIGNATURE FAZAI_SOCKET FAZAI_LIVE_DIR \
-	FAZAI_LIVE_LAYOUT FAZAI_LIVE_OUTPUT
+	FAZAI_LIVE_LAYOUT FAZAI_LIVE_OUTPUT NIRI_CONFIG XDG_CONFIG_HOME XDG_STATE_HOME
 
 for tool in niri Xvfb tr python3 base64 timeout mktemp go; do
 	command -v "$tool" >/dev/null || die "$tool isn't installed"
@@ -236,6 +247,23 @@ read_layout() {
 	[[ -n $FOCUS ]]
 }
 
+# pointer_kdl writes the pointer mode's niri config: the shared headless base plus
+# one window rule. window-rule is a repeatable section (layout is not, so it can't
+# be amended by appending); matching the receiver's title makes it a full-width
+# column, which puts its button under the HUD capsule at the output top.
+pointer_kdl() { # destination
+	cat "$dir/niri-headless.kdl" >"$1" || return 1
+	cat >>"$1" <<'KDL'
+
+// Test receiver window: tile it across the whole output so its button lies under
+// the HUD capsule. Matched by the title TestLiveNiriPassThrough gives the window.
+window-rule {
+	match title="^fazai-passthrough-receiver$"
+	default-column-width { proportion 1.0; }
+}
+KDL
+}
+
 start_session() {
 	# The directory name is what uitest.PrivateWayland requires: /tmp/fazai-live.*/xdg.
 	sess=$(mktemp -d /tmp/fazai-live.XXXXXX)
@@ -245,6 +273,12 @@ start_session() {
 	mkdir -m 0700 "$caps"
 	unset WAYLAND_DISPLAY NIRI_SOCKET
 
+	kdl="$dir/niri-headless.kdl"
+	if [[ $mode == pointer ]]; then
+		kdl="$sess/niri.kdl"
+		pointer_kdl "$kdl" || die "writing the pointer-mode niri config failed"
+	fi
+
 	# -displayfd lets Xvfb pick a free display and report it once it is ready.
 	Xvfb -displayfd 9 -nolisten tcp -screen 0 1280x800x24 9>"$sess/xdisplay" >"$sess/xvfb.log" 2>&1 &
 	kids+=("$!")
@@ -253,7 +287,7 @@ start_session() {
 	# niri without a command nests itself as a winit window on that X display; the
 	# display is set for niri alone and not exported to anything else.
 	DISPLAY=":$(tr -d '\n' <"$sess/xdisplay")" LIBGL_ALWAYS_SOFTWARE=1 \
-		niri -c "$dir/niri-headless.kdl" >"$sess/comp.log" 2>&1 &
+		niri -c "$kdl" >"$sess/comp.log" 2>&1 &
 	comp_pid=$!
 	kids+=("$comp_pid")
 	wait_for 20 "niri IPC socket" first_socket 'niri.*.sock'
@@ -276,6 +310,12 @@ log="$sess/$mode.log"
 prof="$sess/$mode.cover"
 (
 	cd ./internal/ui
+	if [[ $mode == pointer ]]; then
+		# Throwaway config, state and socket: the proof never touches the real ones.
+		mkdir -m 0700 -p "$sess/config" "$sess/state"
+		export XDG_CONFIG_HOME="$sess/config" XDG_STATE_HOME="$sess/state" \
+			FAZAI_SOCKET="$sess/fazai.sock"
+	fi
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_DIR="$caps" \
 		FAZAI_LIVE_LAYOUT="$layout" FAZAI_LIVE_OUTPUT="$FOCUS" GSK_RENDERER=cairo \
 		exec timeout --signal=TERM --kill-after=10s 150s \
