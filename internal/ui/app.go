@@ -17,6 +17,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/gtkcss"
 	"github.com/nathabonfim59/fazai/internal/ui/hud"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/layershell"
@@ -33,10 +34,12 @@ var (
 )
 
 // hudSurface is the subset of *hud.HUD driven by the daemon host on the GTK main thread.
-// The overlay tracks it to stay stacked below it.
+// The overlay tracks it to stay stacked below it. SetEdge moves it after a saved settings
+// change and does nothing when the edge is unchanged.
 type hudSurface interface {
 	hudTracker
 	Refresh()
+	SetEdge(edge string)
 	Close()
 }
 
@@ -64,9 +67,15 @@ type App struct {
 	canvases canvasFactory
 	gtkApp   *gtk.Application
 
-	// Main-thread state owned between activate and shutdown.
+	// windows builds the main window the first time it is shown (gtkWindow in production).
+	windows windowFactory
+
+	// Main-thread state owned between activate and shutdown. ctl is set at activation and
+	// cleared at shutdown, so main-loop work queued around those edges finds it nil.
+	ctl   core.Controller
 	model *hudmodel.Model
 	hud   hudSurface
+	win   mainWindow
 }
 
 // NewApp constructs a GTK UI host with a stable Overlay ready before Run. It
@@ -96,6 +105,7 @@ func newApp(schedule mainLoopSchedule, displaySync capture.Sync, runLoop mainLoo
 		a.runLoop = a.runGTKLoop
 	}
 	a.canvases = a.gtkCanvases
+	a.windows = a.gtkWindow
 	return a
 }
 
@@ -103,7 +113,8 @@ func newApp(schedule mainLoopSchedule, displaySync capture.Sync, runLoop mainLoo
 func (a *App) Overlay() core.Overlay { return a.surfaces }
 
 // Show presents a named UI surface. "hud" opens the text entry when idle; "window"
-// is reserved until B-M3. Calls before Run are buffered until activation.
+// presents the main window, built on its first show and reused after that. Calls before
+// Run are buffered until activation; calls after shutdown do nothing.
 func (a *App) Show(what string) {
 	switch what {
 	case "hud":
@@ -116,7 +127,7 @@ func (a *App) Show(what string) {
 			}
 		})
 	case "window":
-		slog.Debug("ui: main window is reserved until B-M3")
+		a.dispatch.Post(a.presentWindow)
 	default:
 		slog.Debug("ui: ignoring unknown show target", "what", what)
 	}
@@ -160,12 +171,19 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 				unsub()
 			}
 			a.dispatch.Close()
+			// The window unregisters from capture and closes its pages before the
+			// coordinator and the overlay go.
+			if a.win != nil {
+				a.win.Close()
+				a.win = nil
+			}
 			a.surfaces.Close()
 			if a.hud != nil {
 				a.hud.Close()
 				a.hud = nil
 			}
 			a.model = nil
+			a.ctl = nil
 		})
 	}
 	defer func() {
@@ -183,17 +201,15 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		status := ctl.Status()
 
 		model := hudmodel.New(status, ctl, nil)
-		edge := status.Settings.HUDEdge
-		if edge == "" {
-			edge = core.DefaultSettings().HUDEdge
-		}
 
-		h, err := makeHUD(model, edge)
+		// The activation status sets the HUD edge and the overlay until a save changes them.
+		h, err := makeHUD(model, hudEdge(status.Settings))
 		if err != nil {
 			stopSub()
 			return fmt.Errorf("ui: create HUD: %w", err)
 		}
 
+		a.ctl = ctl
 		a.model = model
 		a.hud = h
 		unsub = stopSub
@@ -214,6 +230,9 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 					if endsTurn(ev) {
 						a.surfaces.turnEnded(ev, a.model.View())
 					}
+				}
+				if a.win != nil && windowEvent(ev.Kind) {
+					a.win.Apply(ev)
 				}
 			},
 			func() {
@@ -292,11 +311,11 @@ func (a *App) runGTKLoop(
 			return
 		}
 
-		provider := gtk.NewCSSProvider()
-		provider.ConnectParsingError(func(_ *gtk.CSSSection, err error) {
-			slog.Warn("ui: hud css parsing error", "err", err)
-		})
-		provider.LoadFromString(style.HUDCSS())
+		// A parse error is logged, and the rules GTK could parse are still installed.
+		provider, cssErr := gtkcss.Load(style.HUDCSS())
+		if cssErr != nil {
+			slog.Warn("ui: hud css parsing error", "err", cssErr)
+		}
 		gtk.StyleContextAddProviderForDisplay(display, provider, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 		cssDisplay = display
 		cssProvider = provider

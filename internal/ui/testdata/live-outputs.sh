@@ -2,7 +2,8 @@
 # Live multi-output harness for the click-through overlay (B-M2 2b/2c) on Boat CI.
 # Run it through the container so host flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-outputs.sh [smoke|canvas|overlay|both]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-outputs.sh \
+#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]
 #
 # Every session boots its own private headless sway (software renderer, no input
 # devices, three outputs) in a fresh /tmp/fazai-live.*/xdg runtime, so nothing
@@ -17,12 +18,23 @@
 #   smoke    sway + grim self-check, no Go build, no fazai, no input: verifies the
 #            three geometries via get_outputs, grabs all three, disables HEADLESS-3
 #            and verifies the remaining two.
-#   canvas   ./internal/ui/canvas ^TestLiveCanvas$
-#   overlay  ./internal/ui        ^TestLiveOverlay$
+#   canvas         ./internal/ui/canvas        ^TestLiveCanvas$
+#   overlay        ./internal/ui               ^TestLiveOverlay$
+#   window         ./internal/ui               ^TestLiveWindow$
+#   shell          ./internal/ui/window        ^TestLiveShell$ (the window shell with fake
+#                  pages; at least 4 PNGs)
+#   conversations  ./internal/ui/conversations ^TestLiveConversations$
+#   settings       ./internal/ui/settings      ^TestLiveSettings$
+#   setup          ./internal/ui/setup         ^TestLiveSetup$
+#   pages          conversations, settings and setup: all three binaries are
+#                  built before the first compositor starts, then each runs in
+#                  a fresh session
 #   both     canvas then overlay, each in a fresh runtime with all outputs clean.
 # A run where the named test does not pass (including "no tests to run" and
-# skips) fails. Test binaries are built with -cover before any sway starts and
-# get function coverage printed for internal/ui and internal/ui/canvas.
+# skips) fails; the page and window modes also fail when they export no PNG, and the
+# shell mode when it exports fewer than 4.
+# Test binaries are built with -cover before any sway starts and get function
+# coverage printed for the packages each mode instruments.
 #
 # Environment handed to the tests (besides GSK_RENDERER=cairo, FAZAI_LIVE_UI=1,
 # FAZAI_LIVE_PRIVATE=1, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and SWAYSOCK of the
@@ -58,9 +70,9 @@ if [[ -z ${FAZAI_OUTPUTS_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1500s "$dir/live-outputs.sh" "$@"
 fi
 mode=${1:-both}
-usage="usage: live-outputs.sh [smoke|canvas|overlay|both]"
+usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]"
 case "$mode" in
-	smoke|canvas|overlay|both) ;;
+	smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both) ;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -305,13 +317,20 @@ start_session() {
 }
 
 # --- test runs ----------------------------------------------------------------------
-build_test() { # name, package, test; compiled before any sway so cold builds don't eat its budget
-	go test -c -cover -coverpkg=./internal/ui,./internal/ui/canvas -o "$build/$1.test" "$2" ||
+# build_test <name> <package> <coverpkg>: compiled before any sway so cold builds
+# don't eat its budget. COVERED records the instrumented packages for the log.
+declare -A COVERED
+build_test() {
+	COVERED[$1]=$3
+	go test -c -cover -coverpkg="$3" -o "$build/$1.test" "$2" ||
 		die "compiling $2 failed"
 }
 
-run_test() { # name, package, test
-	local name=$1 pkg=$2 test=$3 status=0
+# run_test <name> <package> <test> [min PNGs]: min PNGs defaults to 0 (no count
+# requirement); the page and window modes pass 1 so an empty capture dir fails, the
+# shell mode 4.
+run_test() {
+	local name=$1 pkg=$2 test=$3 min_pngs=${4:-0} status=0
 	start_session
 	log="$sess/$name.log"
 	local prof="$sess/$name.cover"
@@ -329,7 +348,7 @@ run_test() { # name, package, test
 	drop_kid "$pid"
 	cat "$log"
 	if [[ -s $prof ]]; then
-		echo "live-outputs: coverage ($name, internal/ui + internal/ui/canvas):" >&2
+		echo "live-outputs: coverage ($name: ${COVERED[$name]}):" >&2
 		go tool cover -func="$prof" >&2 || true
 	fi
 	# Export captured frames even when the tests fail so diagnostics survive; a bad
@@ -340,6 +359,8 @@ run_test() { # name, package, test
 		failed="$test failed (exit $status)"
 	elif ! grep -q "^--- PASS: $test " "$log"; then
 		failed="$test did not run and pass (no matching test, or it skipped)"
+	elif ((exported < min_pngs)); then
+		failed="$test passed but produced $exported PNGs, want at least $min_pngs"
 	fi
 	if [[ -z $failed && -n $export_failed ]]; then failed=${export_failed#; }; else failed+=$export_failed; fi
 	log=""
@@ -373,16 +394,35 @@ print("%dx%d" % struct.unpack(">II", data[16:24]))' "$f") || die "reading the PN
 case "$mode" in
 	smoke) smoke ;;
 	canvas)
-		build_test canvas ./internal/ui/canvas
+		build_test canvas ./internal/ui/canvas ./internal/ui,./internal/ui/canvas
 		run_test canvas ./internal/ui/canvas TestLiveCanvas
 		;;
 	overlay)
-		build_test overlay ./internal/ui
+		build_test overlay ./internal/ui ./internal/ui,./internal/ui/canvas
 		run_test overlay ./internal/ui TestLiveOverlay
 		;;
+	conversations|settings|setup|pages)
+		pages=("$mode")
+		if [[ $mode == pages ]]; then pages=(conversations settings setup); fi
+		for page in "${pages[@]}"; do
+			build_test "$page" "./internal/ui/$page" "./internal/ui/$page"
+		done
+		for page in "${pages[@]}"; do
+			run_test "$page" "./internal/ui/$page" "TestLive${page^}" 1
+		done
+		;;
+	window)
+		build_test window ./internal/ui \
+			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
+		run_test window ./internal/ui TestLiveWindow 1
+		;;
+	shell)
+		build_test shell ./internal/ui/window ./internal/ui/window
+		run_test shell ./internal/ui/window TestLiveShell 4
+		;;
 	both)
-		build_test canvas ./internal/ui/canvas
-		build_test overlay ./internal/ui
+		build_test canvas ./internal/ui/canvas ./internal/ui,./internal/ui/canvas
+		build_test overlay ./internal/ui ./internal/ui,./internal/ui/canvas
 		run_test canvas ./internal/ui/canvas TestLiveCanvas
 		run_test overlay ./internal/ui TestLiveOverlay
 		;;

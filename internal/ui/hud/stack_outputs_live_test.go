@@ -2,7 +2,7 @@ package hud
 
 import (
 	"context"
-	"image"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +15,6 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
-	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
 
 // commandBudget bounds one compositor command or capture. It is below settleBudget, so a
@@ -109,35 +108,11 @@ func (l *liveHUD) wantOn(what, on, off string) {
 	}
 }
 
-// drawnOn captures output with grim and reports whether any pixel differs from its
-// bottom-left corner, the background far from the top-centred capsule. Nothing else is
-// drawn on the private sway's outputs.
+// drawnOn captures output with grim and reports whether any pixel is off the background
+// (see scanCapture).
 func (l *liveHUD) drawnOn(output string) bool {
 	l.t.Helper()
-	path := filepath.Join(l.t.TempDir(), output+".png")
-	l.run("grim -o "+output, "grim", "-o", output, path)
-	s, err := uitest.LoadPNG(path)
-	if err != nil {
-		l.t.Fatalf("outputs: %s: %v", output, err)
-	}
-	size := s.Size()
-	bg, err := s.At(image.Pt(0, size.Y-1))
-	if err != nil {
-		l.t.Fatalf("outputs: %s: %v", output, err)
-	}
-	off := func(a, b uint8) bool { return max(a, b)-min(a, b) > 2 }
-	for y := range size.Y {
-		for x := range size.X {
-			c, err := s.At(image.Pt(x, y))
-			if err != nil {
-				l.t.Fatalf("outputs: %s: %v", output, err)
-			}
-			if off(c.R, bg.R) || off(c.G, bg.G) || off(c.B, bg.B) {
-				return true
-			}
-		}
-	}
-	return false
+	return !l.grab("outputs", output, 0, false).drawn.Empty()
 }
 
 // otherMonitor waits for GDK to list a valid monitor besides home, with its geometry.
@@ -172,29 +147,35 @@ func (l *liveHUD) sway(args ...string) {
 // iterating, so the compositor's events reach GTK meanwhile.
 func (l *liveHUD) run(what, name string, args ...string) {
 	l.t.Helper()
-	ctx, cancel := context.WithTimeout(l.t.Context(), commandBudget)
-	defer cancel()
-	type result struct {
-		out []byte
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-		done <- result{out, err}
-	}()
-	var r result
+	l.offThread("outputs: "+what, func() error {
+		ctx, cancel := context.WithTimeout(l.t.Context(), commandBudget)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, name, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+}
+
+// offThread runs fn on its own goroutine while the main loop keeps iterating, so the
+// compositor's events reach GTK meanwhile, and fails the test with fn's error. fn must not
+// touch GTK or fail the test itself.
+func (l *liveHUD) offThread(what string, fn func() error) {
+	l.t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- fn() }()
+	var err error
 	finished := false
 	l.iterate(what, func() bool {
 		select {
-		case r = <-done:
+		case err = <-done:
 			finished = true
 		default:
 		}
 		return finished
 	})
-	if r.err != nil {
-		l.t.Fatalf("outputs: %s: %v (%s)", what, r.err, strings.TrimSpace(string(r.out)))
+	if err != nil {
+		l.t.Fatalf("%s: %v", what, err)
 	}
 }
 

@@ -1,0 +1,422 @@
+package settings
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/core/fake"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
+)
+
+// stubCtl is the demo controller with counted settings calls, a failure switch for
+// UpdateSettings and a settable Health. Used from one goroutine (the test's, or the GTK
+// thread in the live test), so it needs no lock of its own.
+type stubCtl struct {
+	*fake.Controller
+	fail     error
+	updates  int
+	reads    int
+	statuses int
+	health   core.Health
+}
+
+func newStub(t *testing.T, set core.Settings) *stubCtl {
+	t.Helper()
+	c := &stubCtl{Controller: fake.New()}
+	if err := c.Controller.UpdateSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (c *stubCtl) UpdateSettings(s core.Settings) error {
+	c.updates++
+	if c.fail != nil {
+		return c.fail
+	}
+	return c.Controller.UpdateSettings(s)
+}
+
+func (c *stubCtl) Settings() core.Settings {
+	c.reads++
+	return c.Controller.Settings()
+}
+
+func (c *stubCtl) Status() core.Status {
+	c.statuses++
+	st := c.Controller.Status()
+	st.Health = c.health
+	return st
+}
+
+// seeded is a fully populated snapshot that differs from the defaults in every field the
+// form edits, with the reserved SpeakReplies set.
+func seeded() core.Settings {
+	return core.Settings{
+		Model:          "claude-opus-4-7",
+		Effort:         "high",
+		Approvals:      core.ApproveEverything,
+		NeedTakeover:   false,
+		ContinueWithin: 90 * time.Second,
+		Language:       "pt-BR",
+		ShowOverlay:    false,
+		HUDEdge:        "bottom",
+		SpeakReplies:   true,
+	}
+}
+
+// appliedLog records the applied callback.
+type appliedLog struct{ got []core.Settings }
+
+func (a *appliedLog) fn(s core.Settings) { a.got = append(a.got, s) }
+
+func TestOpenHydratesWithoutWriting(t *testing.T) {
+	ctl := newStub(t, seeded())
+	ctl.health = core.Health{Hex: "Hex isn't running"}
+	var log appliedLog
+	s := &state{ctl: ctl, applied: log.fn}
+	if !s.open() {
+		t.Fatal("open of a fresh page reported closed")
+	}
+	checkDraft(t, s.form, seeded())
+	if s.dirty() {
+		t.Error("hydrated page is dirty")
+	}
+	if s.hex != "Hex isn't running" {
+		t.Errorf("hex = %q, want the Health.Hex text", s.hex)
+	}
+	s.save() // a clean save is a no-op
+	s.open()
+	s.open()
+	if ctl.updates != 0 || len(log.got) != 0 {
+		t.Errorf("load wrote: %d updates, %d applied", ctl.updates, len(log.got))
+	}
+	if s.saved {
+		t.Error("a clean save reported Applied")
+	}
+	if ctl.statuses != 1 {
+		t.Errorf("Status read %d times over three opens, want once", ctl.statuses)
+	}
+	if ctl.reads != 3 {
+		t.Errorf("Settings read %d times over three opens, want 3", ctl.reads)
+	}
+}
+
+// TestReopenRebasesDrafts: settings changed elsewhere reach the untouched fields, edited
+// drafts (including an unparseable duration) and the last error survive.
+func TestReopenRebasesDrafts(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Effort = "max"
+	s.form.ContinueWithin = "soon"
+	s.save()
+	if s.failed == "" {
+		t.Fatal("unparseable duration saved without error")
+	}
+	failed := s.failed
+
+	elsewhere := core.DefaultSettings()
+	elsewhere.Model = "claude-sonnet-4-7"
+	elsewhere.Effort = "low"
+	elsewhere.HUDEdge = "bottom"
+	elsewhere.ContinueWithin = time.Minute
+	elsewhere.SpeakReplies = true
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s.open()
+
+	if s.form.Effort != "max" || s.form.ContinueWithin != "soon" {
+		t.Errorf("drafts lost on reopen: effort %q, follow-up %q", s.form.Effort, s.form.ContinueWithin)
+	}
+	if s.form.Model != "claude-sonnet-4-7" || s.form.HUDEdge != "bottom" {
+		t.Errorf("untouched fields did not follow the snapshot: model %q, edge %q", s.form.Model, s.form.HUDEdge)
+	}
+	if s.failed != failed {
+		t.Errorf("error after reopen = %q, want %q kept", s.failed, failed)
+	}
+	if ctl.updates != 0 {
+		t.Errorf("reopen wrote %d times", ctl.updates)
+	}
+
+	s.form.ContinueWithin = "45s"
+	s.save()
+	want := elsewhere
+	want.Effort = "max"
+	want.ContinueWithin = 45 * time.Second
+	if got := ctl.Controller.Settings(); got != want {
+		t.Errorf("saved %+v, want %+v (SpeakReplies from the fresh snapshot)", got, want)
+	}
+}
+
+// TestRebaseCleanFollowsSnapshot: a clean form, even one with a duration spelled
+// differently, takes every fresh value.
+func TestRebaseCleanFollowsSnapshot(t *testing.T) {
+	f := newForm(core.DefaultSettings())
+	f.ContinueWithin = "180s"
+	f.rebase(seeded())
+	checkDraft(t, f, seeded())
+	if f.Dirty() {
+		t.Error("rebased clean form is dirty")
+	}
+}
+
+// TestFailedSaveThenRetry: an invalid field is refused by validation before the controller,
+// a controller refusal keeps everything, and the retry writes and applies exactly once.
+func TestFailedSaveThenRetry(t *testing.T) {
+	base := core.DefaultSettings()
+	base.SpeakReplies = true
+	ctl := newStub(t, base)
+	var log appliedLog
+	s := &state{ctl: ctl, applied: log.fn}
+	s.open()
+
+	s.form.Model = "two words"
+	s.form.HUDEdge = "bottom"
+	s.save()
+	if !strings.Contains(s.failed, "config:") {
+		t.Errorf("invalid model error = %q, want config.Validate's", s.failed)
+	}
+	if ctl.updates != 0 {
+		t.Errorf("invalid form reached UpdateSettings %d times", ctl.updates)
+	}
+
+	s.form.Model = "claude-opus-4-7"
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed != "settings are locked" || s.saved {
+		t.Errorf("after a refused write: failed %q saved %v", s.failed, s.saved)
+	}
+	if ctl.updates != 1 || len(log.got) != 0 {
+		t.Errorf("refused write: %d updates, %d applied; want 1, 0", ctl.updates, len(log.got))
+	}
+	if !s.dirty() || s.form.Model != "claude-opus-4-7" || s.form.HUDEdge != "bottom" {
+		t.Error("drafts lost after a refused write")
+	}
+	s.open() // a reopen in between keeps drafts and error
+	if s.failed != "settings are locked" || s.form.HUDEdge != "bottom" {
+		t.Errorf("reopen dropped the failure: failed %q edge %q", s.failed, s.form.HUDEdge)
+	}
+
+	ctl.fail = nil
+	s.save()
+	want := base
+	want.Model = "claude-opus-4-7"
+	want.HUDEdge = "bottom"
+	if ctl.updates != 2 || len(log.got) != 1 || log.got[0] != want {
+		t.Fatalf("retry: %d updates, applied %+v; want 2 and [%+v]", ctl.updates, log.got, want)
+	}
+	if s.failed != "" || !s.saved || s.dirty() {
+		t.Errorf("after retry: failed %q saved %v dirty %v", s.failed, s.saved, s.dirty())
+	}
+	s.save()
+	if ctl.updates != 2 || len(log.got) != 1 {
+		t.Error("a second save of the same settings wrote again")
+	}
+	s.edited()
+	if s.saved {
+		t.Error("an edit kept Applied")
+	}
+}
+
+// TestCleanDropsStaleFailure: once the drafts are back to the saved settings — edited
+// back, or met by a rebase — the refusal goes, since Save and Discard are off.
+func TestCleanDropsStaleFailure(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Model = "two words"
+	s.save()
+	if s.failed == "" {
+		t.Fatal("invalid model saved")
+	}
+	s.form.Model = "still bad"
+	s.edited()
+	if s.failed == "" {
+		t.Error("an edit that is still dirty dropped the refusal")
+	}
+	s.form.Model = ""
+	s.edited()
+	if s.failed != "" || s.dirty() {
+		t.Errorf("edited back to the snapshot: failed %q dirty %v", s.failed, s.dirty())
+	}
+
+	s.form.HUDEdge = "bottom"
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed == "" {
+		t.Fatal("refused write left no failure")
+	}
+	ctl.fail = nil
+	s.open() // the snapshot has not moved: still dirty, refusal kept
+	if s.failed == "" {
+		t.Error("a reopen of a dirty form dropped the refusal")
+	}
+	elsewhere := core.DefaultSettings()
+	elsewhere.HUDEdge = "bottom"
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s.open()
+	if s.failed != "" || s.dirty() {
+		t.Errorf("rebased onto the draft: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestOutOfOrderEditsSaveTheSame: the saved settings depend on the final drafts, not on
+// the order they were edited in.
+func TestOutOfOrderEditsSaveTheSame(t *testing.T) {
+	edits := []func(*Form){
+		func(f *Form) { f.Effort = "low" },
+		func(f *Form) { f.HUDEdge = "bottom" },
+		func(f *Form) { f.ShowOverlay = false },
+		func(f *Form) { f.ContinueWithin = "1m" },
+		func(f *Form) { f.Effort = "medium" }, // later edit of the same field wins
+	}
+	run := func(order []int) core.Settings {
+		ctl := newStub(t, core.DefaultSettings())
+		s := &state{ctl: ctl}
+		s.open()
+		for _, i := range order {
+			edits[i](s.form)
+		}
+		s.save()
+		if ctl.updates != 1 {
+			t.Fatalf("order %v: %d writes, want 1", order, ctl.updates)
+		}
+		return ctl.Controller.Settings()
+	}
+	a := run([]int{0, 1, 2, 3, 4})
+	b := run([]int{3, 2, 0, 1, 4})
+	if a != b || a.Effort != "medium" {
+		t.Errorf("orders saved %+v and %+v", a, b)
+	}
+}
+
+func TestDiscard(t *testing.T) {
+	ctl := newStub(t, seeded())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Model = "two words"
+	s.save()
+	s.discard()
+	checkDraft(t, s.form, seeded())
+	if s.failed != "" || s.dirty() || ctl.updates != 0 {
+		t.Errorf("discard: failed %q dirty %v updates %d", s.failed, s.dirty(), ctl.updates)
+	}
+}
+
+// TestNoticeIsIndependent: any notice text is shown as it came, apart from save feedback,
+// and only Dismiss hides it.
+func TestNoticeIsIndependent(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Model = "two words"
+	s.save()
+	failed := s.failed
+
+	text := "Couldn't save your settings, so they last only until fazai restarts: disk full"
+	if !s.apply(core.Event{Kind: core.EvNotice, Text: text}) || s.notice != text {
+		t.Fatalf("notice = %q, want it shown literally", s.notice)
+	}
+	if s.failed != failed || !s.dirty() {
+		t.Error("a notice touched the save failure or the drafts")
+	}
+	other := "Takeover detection is off"
+	s.apply(core.Event{Kind: core.EvNotice, Text: other})
+	if s.notice != other {
+		t.Errorf("notice = %q, want the latest", s.notice)
+	}
+	if s.apply(core.Event{Kind: core.EvNotice}) || s.notice != other {
+		t.Error("an empty notice replaced the shown one")
+	}
+	s.form.Model = "ok"
+	s.save()
+	if s.notice != other {
+		t.Error("a successful save hid the notice")
+	}
+	s.dismiss()
+	if s.notice != "" {
+		t.Error("dismiss kept the notice")
+	}
+	for _, k := range []core.EventKind{core.EvLevel, core.EvPartial, core.EvAssistantDelta, core.EvState} {
+		if s.apply(core.Event{Kind: k, Text: "x"}) {
+			t.Errorf("%s changed the page", k)
+		}
+	}
+}
+
+func TestHealthHint(t *testing.T) {
+	s := &state{ctl: newStub(t, core.DefaultSettings())}
+	s.open()
+	if s.apply(core.Event{Kind: core.EvHealth}) {
+		t.Error("EvHealth without Health changed the page")
+	}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Hex: "Hex isn't running"}}) || s.hex != "Hex isn't running" {
+		t.Errorf("hex = %q", s.hex)
+	}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}}) || s.hex != "" {
+		t.Errorf("hex = %q after Hex recovered", s.hex)
+	}
+}
+
+func TestCloseIsPermanent(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	var log appliedLog
+	s := &state{ctl: ctl, applied: log.fn}
+	s.open()
+	s.form.Effort = "max"
+	s.close()
+	s.save()
+	s.discard()
+	if s.open() {
+		t.Error("open after close reported usable")
+	}
+	if s.apply(core.Event{Kind: core.EvNotice, Text: "late"}) {
+		t.Error("apply after close changed the page")
+	}
+	if s.dirty() || ctl.updates != 0 || len(log.got) != 0 || ctl.reads != 1 {
+		t.Errorf("after close: dirty %v updates %d applied %d reads %d", s.dirty(), ctl.updates, len(log.got), ctl.reads)
+	}
+}
+
+// TestSettingsCopy keeps the page's copy within the design rules.
+func TestSettingsCopy(t *testing.T) {
+	keys := []copybook.Key{
+		copybook.SettingsTitle, copybook.SettingsSave, copybook.SettingsDiscard, copybook.SettingsApplied,
+		copybook.SettingsGroupClaude, copybook.SettingsModel, copybook.SettingsModelHint,
+		copybook.SettingsModelPlaceholder, copybook.SettingsEffort, copybook.SettingsEffortHint,
+		copybook.SettingsEffortDefault, copybook.SettingsEffortLow, copybook.SettingsEffortMedium,
+		copybook.SettingsEffortHigh, copybook.SettingsEffortXHigh, copybook.SettingsEffortMax,
+		copybook.SettingsGroupApprovals, copybook.SettingsApprovals, copybook.SettingsApprovalsHint,
+		copybook.SettingsApproveImportant, copybook.SettingsApproveEvery, copybook.SettingsApproveCommands,
+		copybook.SettingsTakeover, copybook.SettingsTakeoverHint, copybook.SettingsGroupDictation,
+		copybook.SettingsLanguage, copybook.SettingsLanguageHint, copybook.SettingsLanguagePlaceholder,
+		copybook.SettingsFollowUp, copybook.SettingsFollowUpHint, copybook.SettingsGroupScreen,
+		copybook.SettingsOverlay, copybook.SettingsOverlayHint, copybook.SettingsHUDEdge,
+		copybook.SettingsHUDEdgeHint, copybook.SettingsEdgeTop, copybook.SettingsEdgeBottom,
+		copybook.SettingsSetupLink, copybook.SettingsSetupLinkHint, copybook.SettingsDismiss,
+	}
+	for _, k := range keys {
+		s := copybook.Text(k)
+		if s == "" || strings.Contains(s, "!") || strings.Contains(s, "...") {
+			t.Errorf("copy %q breaks the rules (empty, exclamation or three dots)", s)
+		}
+	}
+	if !strings.Contains(copybook.Text(copybook.SettingsApprovalsHint), "Commands always ask") {
+		t.Error("the approvals hint no longer says commands always ask")
+	}
+	// A successful save is only in memory until the store writes it, so the header must not
+	// promise more than that.
+	if got := copybook.Text(copybook.SettingsApplied); got != "Applied" {
+		t.Errorf("save feedback %q, want Applied", got)
+	}
+	if got := copybook.SettingsSaveFailed("disk full"); got != "Couldn't save your settings. disk full" {
+		t.Errorf("SettingsSaveFailed = %q", got)
+	}
+}

@@ -1,0 +1,446 @@
+/* fazai main window. Scoped: every rule hangs under the .fazai-window root class (set on the
+ * GtkWindow), so the provider never touches the HUD or any other surface.
+ * The fz_win_* and fz_* placeholders (written with a leading at-sign below) are substituted by
+ * internal/ui/style from the Go tokens; the fazai_window_* colors (also at-sign names) are
+ * emitted as color defines by the same package, one set per appearance. The HUD's fazai_*
+ * names are a different namespace on purpose: named colors are display-global in GTK.
+ *
+ * Who owns which box, in px, inclusive of padding and border (GTK min-width/min-height is the
+ * content box, so each rule below subtracts its own padding and border):
+ *   .fz-sidebar  owns its width (SidebarW). Page Go code sets inner margins.
+ *   .fz-nav      owns its height (NavItemH) and its horizontal padding.
+ *   .fz-header   owns its height (HeaderH) and the horizontal Gutter. The headline sits in it.
+ *   .fz-panel    owns fill and radius only: no padding. Page Go code sets the Gutter margins
+ *                and the SectionGap between groups, so each page scrolls independently.
+ *   .fz-row      owns min height (RowH; a title + description row reaches RowHDescribed from
+ *                its content) and the RowInset horizontal padding. It only washes on hover
+ *                and press as button.fz-row or .fz-row.fz-focus; a plain row is static.
+ *   .fz-card     owns fill, border and radius only: no padding.
+ *   buttons      28 high, entries 28 high (26 + 1px border each side), radius md.
+ *   button.fz-segment  a button with Space8 side padding instead of Space12.
+ *   windowcontrols button  24 square (16 icon + 4 padding each side), 4 apart.
+ * Selected and current: .fz-nav.fz-selected is the current page; .fz-row.fz-selected is the
+ * selected list row. Both also paint on :active so selection lands on press, not release.
+ * Hover is instant: transition is none everywhere. Keyboard focus is a 2px ring on
+ * :focus-visible (entries: :focus-within, since their focus sits on the inner text node).
+ * Muted text falls back to the regular text color on any hovered, pressed or selected fill,
+ * because the light palette's muted gray is under 4.5:1 on them. */
+
+.fazai-window {
+  background-color: @fazai_window_base;
+  color: @fazai_window_text;
+  font-family: "Inter", "Cantarell", "DejaVu Sans", sans-serif;
+  font-size: @fz_body_size;
+}
+
+/* ---- Structure ---- */
+
+.fazai-window .fz-sidebar {
+  background-color: @fazai_window_base;
+  min-width: @fz_win_sidebar_w;
+  padding: 0;
+  border: none;
+}
+
+.fazai-window .fz-panel {
+  background-color: @fazai_window_panel;
+  color: @fazai_window_text;
+  border-radius: @fz_win_radius_lg;
+  padding: 0;
+  border: none;
+}
+
+.fazai-window .fz-header {
+  min-height: @fz_win_header_h;
+  padding: 0 @fz_win_gutter;
+  border: none;
+  background-color: transparent;
+}
+
+.fazai-window scrolledwindow,
+.fazai-window viewport {
+  background-color: transparent;
+  background-image: none;
+}
+
+.fazai-window .fz-card {
+  background-color: @fazai_window_card;
+  color: @fazai_window_text;
+  border: 1px solid @fazai_window_hairline;
+  border-radius: @fz_win_radius_lg;
+  padding: 0;
+}
+
+/* Decorative separator only: never the sole carrier of meaning. */
+.fazai-window .fz-hairline {
+  background-color: @fazai_window_hairline;
+  min-width: 1px;
+  min-height: 1px;
+}
+
+/* ---- Type ---- */
+
+.fazai-window .fz-headline {
+  color: @fazai_window_text;
+  font-size: @fz_win_headline_size;
+  font-weight: @fz_win_headline_weight;
+  line-height: @fz_win_headline_lh;
+  letter-spacing: @fz_win_headline_tracking;
+}
+
+.fazai-window .fz-display {
+  color: @fazai_window_text;
+  font-size: @fz_win_display_size;
+  font-weight: @fz_win_display_weight;
+  line-height: @fz_win_display_lh;
+}
+
+.fazai-window .fz-body {
+  color: @fazai_window_text;
+  font-size: @fz_body_size;
+  font-weight: @fz_win_body_weight;
+  line-height: @fz_win_body_lh;
+}
+
+.fazai-window .fz-title {
+  color: @fazai_window_text;
+  font-size: @fz_win_title_size;
+  font-weight: @fz_win_title_weight;
+  line-height: @fz_win_title_lh;
+}
+
+.fazai-window .fz-strong {
+  color: @fazai_window_text;
+  font-size: @fz_label_size;
+  font-weight: @fz_label_weight;
+  line-height: @fz_win_strong_lh;
+}
+
+.fazai-window .fz-row-title {
+  color: @fazai_window_text;
+  font-size: @fz_win_row_title_size;
+  font-weight: @fz_win_row_title_weight;
+  line-height: @fz_win_row_title_lh;
+}
+
+.fazai-window .fz-description {
+  color: @fazai_window_muted;
+  font-size: @fz_win_description_size;
+  font-weight: @fz_win_description_weight;
+  line-height: @fz_win_description_lh;
+}
+
+.fazai-window .fz-meta {
+  color: @fazai_window_muted;
+  font-size: @fz_meta_size;
+  font-weight: @fz_win_meta_weight;
+  line-height: @fz_win_meta_lh;
+}
+
+/* Code, paths and commands only. */
+.fazai-window .fz-mono {
+  color: @fazai_window_text;
+  font-family: monospace;
+  font-size: @fz_mono_size;
+  font-weight: @fz_win_mono_weight;
+  line-height: @fz_win_mono_lh;
+}
+
+.fazai-window .fz-muted {
+  color: @fazai_window_muted;
+}
+
+/* Numbers that change in place: timers, counts. Combine with another type class. */
+.fazai-window .fz-tabular {
+  font-feature-settings: "tnum" 1;
+}
+
+/* ---- Navigation ---- */
+
+/* The nav item is a flat button: the longer selectors below (three parts) outrank the
+ * generic button:hover rule further down (two classes plus an element). */
+.fazai-window .fz-nav {
+  min-height: @fz_win_nav_h;
+  padding: 0 @fz_win_nav_pad_x;
+  border: none;
+  border-radius: @fz_win_radius_md;
+  background-image: none;
+  background-color: transparent;
+  color: @fazai_window_text;
+  font-size: @fz_win_row_title_size;
+  font-weight: @fz_win_row_title_weight;
+  box-shadow: none;
+  transition: none;
+}
+
+.fazai-window .fz-nav:hover,
+.fazai-window .fz-nav:active,
+.fazai-window .fz-nav.fz-selected {
+  background-color: @fazai_window_nav_selected;
+}
+
+/* Hover and current share the fill (design.md: sidebar item selected); the current page is
+ * told apart by the strong weight. */
+.fazai-window .fz-nav.fz-selected {
+  font-weight: @fz_label_weight;
+}
+
+/* ---- Rows ---- */
+
+.fazai-window .fz-row {
+  min-height: @fz_win_row_content_h;
+  padding: @fz_win_row_pad_y @fz_win_row_inset;
+  border: none;
+  border-radius: @fz_win_radius_md;
+  background-image: none;
+  background-color: transparent;
+  color: @fazai_window_text;
+  box-shadow: none;
+  transition: none;
+}
+
+/* A row is interactive only as a button (button.fz-row) or as a custom focusable box
+ * (.fz-row.fz-focus): only those get the hover and press wash. A plain .fz-row, one that
+ * just lays out a title, a description and a control, never changes on hover. */
+.fazai-window button.fz-row:hover,
+.fazai-window .fz-row.fz-focus:hover {
+  background-color: @fazai_window_hover;
+}
+
+.fazai-window .fz-selected {
+  background-color: @fazai_window_selected;
+}
+
+/* Selection lands on press. A selected row stays selected under the pointer: the :hover
+ * variant outranks the hover wash above. */
+.fazai-window button.fz-row:active,
+.fazai-window .fz-row.fz-focus:active,
+.fazai-window .fz-row.fz-selected,
+.fazai-window .fz-row.fz-selected:hover {
+  background-color: @fazai_window_selected;
+}
+
+/* ---- Muted text on a filled state ---- */
+
+.fazai-window .fz-row.fz-focus:hover .fz-muted,
+.fazai-window .fz-row.fz-focus:hover .fz-description,
+.fazai-window .fz-row.fz-focus:hover .fz-meta,
+.fazai-window .fz-row.fz-focus:active .fz-muted,
+.fazai-window .fz-row.fz-focus:active .fz-description,
+.fazai-window .fz-row.fz-focus:active .fz-meta,
+.fazai-window .fz-nav:hover .fz-muted,
+.fazai-window .fz-nav:hover .fz-description,
+.fazai-window .fz-nav:hover .fz-meta,
+.fazai-window .fz-nav:active .fz-muted,
+.fazai-window .fz-nav:active .fz-description,
+.fazai-window .fz-nav:active .fz-meta,
+.fazai-window button:hover .fz-muted,
+.fazai-window button:hover .fz-description,
+.fazai-window button:hover .fz-meta,
+.fazai-window button:active .fz-muted,
+.fazai-window button:active .fz-description,
+.fazai-window button:active .fz-meta,
+.fazai-window .fz-selected .fz-muted,
+.fazai-window .fz-selected .fz-description,
+.fazai-window .fz-selected .fz-meta {
+  color: @fazai_window_text;
+}
+
+/* ---- Buttons ---- */
+
+/* background-image and transition are reset so theme gradients and fades can't delay hover. */
+.fazai-window button {
+  min-height: @fz_win_control_h;
+  padding: 0 @fz_win_control_pad_x;
+  border: none;
+  border-radius: @fz_win_radius_md;
+  background-image: none;
+  background-color: @fazai_window_button;
+  color: @fazai_window_text;
+  font-size: @fz_label_size;
+  font-weight: @fz_label_weight;
+  box-shadow: none;
+  transition: none;
+}
+
+.fazai-window button:hover,
+.fazai-window button:active {
+  background-color: @fazai_window_button_hover;
+}
+
+/* Disabled: faded as a whole by the one opacity that still keeps the label at 4.5:1 on its
+ * fill, on every window surface in both appearances (see DisabledOpacity). The theme's own
+ * disabled filter is reset so the two never stack. */
+.fazai-window button:disabled {
+  opacity: @fz_win_disabled_opacity;
+  filter: none;
+}
+
+/* The one primary action per page. */
+.fazai-window button.fz-primary {
+  background-color: @fazai_window_primary_fill;
+  color: @fazai_window_primary_text;
+}
+
+.fazai-window button.fz-primary:hover,
+.fazai-window button.fz-primary:active {
+  background-color: @fazai_window_primary_hover;
+}
+
+/* A segment of a segmented control: a button with a tighter side padding, so a row of
+ * them fits; height, fills and type stay the button's. */
+.fazai-window button.fz-segment {
+  padding-left: @fz_win_segment_pad_x;
+  padding-right: @fz_win_segment_pad_x;
+}
+
+/* ---- Window controls ---- */
+
+/* The window has no titlebar: its controls sit in the sidebar's brand row beside the name
+ * and must fit the 200 sidebar with all three shown. Each is a square target (icon plus its
+ * padding), transparent at rest with the button hover fill; one more element than the
+ * generic button rules above, so these win. The icon keeps its own size and loses the
+ * theme's backing circle. */
+.fazai-window windowcontrols {
+  border-spacing: @fz_win_titlebutton_gap;
+}
+
+.fazai-window windowcontrols button {
+  min-width: @fz_win_titlebutton_content;
+  min-height: @fz_win_titlebutton_content;
+  padding: @fz_win_titlebutton_pad;
+  border-radius: @fz_win_radius_md;
+  background-color: transparent;
+}
+
+.fazai-window windowcontrols button:hover,
+.fazai-window windowcontrols button:active {
+  background-color: @fazai_window_button_hover;
+}
+
+.fazai-window windowcontrols button image {
+  -gtk-icon-size: @fz_win_titlebutton_icon;
+  min-width: @fz_win_titlebutton_icon;
+  min-height: @fz_win_titlebutton_icon;
+  padding: 0;
+  border-radius: 0;
+  background-image: none;
+  background-color: transparent;
+  box-shadow: none;
+  transition: none;
+}
+
+/* A control the compositor does not offer (sway has no minimize) is shown disabled: muted
+ * instead of half transparent, so its glyph keeps 3:1 against the sidebar. The theme's own
+ * disabled opacity and filters would stack on ours, so both levels are reset. */
+.fazai-window windowcontrols button:disabled {
+  opacity: 1;
+  filter: none;
+  color: @fazai_window_muted;
+}
+
+.fazai-window windowcontrols button:disabled image {
+  opacity: 1;
+  filter: none;
+  -gtk-icon-filter: none;
+  color: @fazai_window_muted;
+}
+
+/* ---- Entries ---- */
+
+/* The border is the muted gray, not the hairline: a field's edge is a component (3:1). */
+.fazai-window entry {
+  min-height: @fz_win_entry_content_h;
+  padding: 0 @fz_win_entry_pad_x;
+  border: 1px solid @fazai_window_entry_border;
+  border-radius: @fz_win_radius_md;
+  background-image: none;
+  background-color: @fazai_window_entry_fill;
+  color: @fazai_window_text;
+  caret-color: @fazai_window_focus;
+  box-shadow: none;
+  transition: none;
+}
+
+.fazai-window entry:hover {
+  border-color: @fazai_window_text;
+}
+
+.fazai-window entry placeholder {
+  color: @fazai_window_muted;
+  opacity: 1;
+}
+
+/* A GTK4 entry is never :focus itself: focus sits on its inner text node, so the entry is
+ * :focus-within. The opaque ring replaces the theme's translucent outline. */
+.fazai-window entry:focus-within {
+  border-color: @fazai_window_focus;
+  outline: 2px solid @fazai_window_focus;
+  outline-offset: -2px;
+}
+
+/* ---- Switches ---- */
+
+.fazai-window switch {
+  min-width: @fz_win_switch_w;
+  min-height: @fz_win_switch_h;
+  padding: 0;
+  margin: 0;
+  border: none;
+  border-radius: @fz_win_switch_radius;
+  background-image: none;
+  background-color: @fazai_window_switch_off;
+  color: @fazai_window_knob;
+  box-shadow: none;
+  transition: none;
+}
+
+.fazai-window switch:hover {
+  background-color: @fazai_window_switch_off_hover;
+}
+
+.fazai-window switch:checked {
+  background-color: @fazai_window_switch_on;
+}
+
+.fazai-window switch:checked:hover {
+  background-color: @fazai_window_switch_on_hover;
+}
+
+.fazai-window switch:disabled {
+  opacity: 0.5;
+}
+
+.fazai-window switch slider {
+  min-width: @fz_win_knob;
+  min-height: @fz_win_knob;
+  margin: @fz_win_knob_margin;
+  border: none;
+  border-radius: @fz_win_knob_radius;
+  background-image: none;
+  background-color: @fazai_window_knob;
+  box-shadow: none;
+  transition: none;
+}
+
+/* The ring sits outside the track so it never crosses the knob. */
+.fazai-window switch:focus-visible {
+  outline: 2px solid @fazai_window_focus;
+  outline-offset: 2px;
+}
+
+/* ---- Keyboard focus ---- */
+
+/* Inset, so scrolled and clipped containers never cut the ring. .fz-focus is for custom
+ * focusable boxes (a whole row that takes focus). */
+.fazai-window button:focus-visible,
+.fazai-window .fz-nav:focus-visible,
+.fazai-window .fz-focus:focus-visible {
+  outline: 2px solid @fazai_window_focus;
+  outline-offset: -2px;
+}
+
+.fazai-window selection {
+  background-color: alpha(@fazai_window_focus, 0.35);
+  color: @fazai_window_text;
+}
