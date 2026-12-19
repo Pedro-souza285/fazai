@@ -1,5 +1,6 @@
 // Package tools implements the MCP tools fazai exposes to Claude: screenshot, pointer and
-// keyboard input, and window listing/focus. A Registry validates and grounds each call into a
+// keyboard input, window listing/focus, app/URL/clipboard conveniences, overlay annotations,
+// wait and run_command. A Registry validates and grounds each call into a
 // Prepared step; the orchestrator decides admission, approval and takeover gating, then calls Run.
 //
 // Image coordinates: pointer tools take x,y as pixels in the last screenshot of an output; the
@@ -32,16 +33,22 @@ const (
 )
 
 // Dependencies are the desktop services tools act through. Overlay may be nil (no drawing);
-// Screen, Input and Windows are required by their tools and fail clearly when absent.
+// Screen, Input, Windows and A11y are required by their respective tools and fail clearly when
+// absent.
 type Dependencies struct {
 	Screen  desktop.Screen
 	Input   desktop.Input
 	Windows desktop.Windows
+	A11y    desktop.A11y
 	Overlay core.Overlay
 
 	// ShowOverlay reports whether pulse markers should be drawn (Settings.ShowOverlay).
 	// Nil means always draw. The pre-input delay happens either way.
 	ShowOverlay func() bool
+
+	// Exec configures spawned processes (run_command, launch_app, open_url, clipboard tools).
+	// The zero value runs real processes; tests inject a Runner.
+	Exec Exec
 }
 
 // Prepared is a validated, grounded tool call. The orchestrator emits Step, gates on the flags,
@@ -87,11 +94,14 @@ type Registry struct {
 
 	delay time.Duration // pulse → input pause; tests shorten it
 
-	mu    sync.Mutex
-	shots map[string]shot
-	last  string // most recently captured output name
-	gen   uint64 // bumps on Reset
-	rev   uint64 // bumps on every recorded shot
+	mu      sync.Mutex
+	shots   map[string]shot
+	last    string    // most recently captured output name
+	snap    *a11ySnap // latest accessibility snapshot in this generation
+	snapRev uint64    // bumps on every recorded accessibility snapshot
+	snapSeq uint64    // monotonic sequence assigned when an elements capture starts
+	gen     uint64    // bumps on Reset
+	rev     uint64    // bumps on every recorded shot
 }
 
 // New builds the registry. The screenshot map starts empty: input tools require a screenshot of
@@ -119,12 +129,14 @@ func New(deps Dependencies) (*Registry, error) {
 	return r, nil
 }
 
-// Reset drops the screenshot map and bumps the generation, so calls prepared before a
-// conversation reset can never inject input afterwards.
+// Reset drops the screenshot and accessibility snapshot maps and bumps the generation, so calls
+// prepared before a conversation reset can never inject input or perform accessibility actions
+// afterwards.
 func (r *Registry) Reset() {
 	r.mu.Lock()
 	r.shots = map[string]shot{}
 	r.last = ""
+	r.snap = nil
 	r.gen++
 	r.mu.Unlock()
 }
@@ -161,7 +173,7 @@ func (r *Registry) Prepare(ctx context.Context, name string, raw json.RawMessage
 		return Prepared{}, err
 	}
 	p.Mutates = d.mutates
-	p.RequiresTakeover = d.mutates
+	p.RequiresTakeover = d.mutates || d.takeover
 	p.Consequential = argBool(args, "consequential")
 	return p, nil
 }

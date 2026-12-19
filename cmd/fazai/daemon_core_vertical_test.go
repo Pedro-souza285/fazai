@@ -453,6 +453,8 @@ func (fc *fakeClaudeProc) handle(line []byte) {
 	reply := "no scenario for: " + text
 	lower := strings.ToLower(text)
 	switch {
+	case strings.Contains(lower, "m2-tour"):
+		reply = fc.m2Tour() // daemon_core_m2_test.go
 	case strings.Contains(lower, "click-cancel"):
 		reply = fc.clickCancel()
 	case strings.Contains(lower, "screenshot"):

@@ -106,6 +106,9 @@ type toolSpec struct {
 	block                             chan struct{} // Run waits for it (or ctx)
 	ignoreCtx                         bool          // Run waits for block even when cancelled
 	err                               error
+	res                               *mcp.CallResult // returned instead of "<name> ok" (an IsError result, say)
+	draw                              func()          // called once Run got past block, cancelled or not (a late annotation)
+	stopErr                           error           // returned instead of ctx.Err() when cancelled while blocked
 }
 
 type fakeTools struct {
@@ -149,6 +152,24 @@ func (f *fakeTools) setErr(name string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.specs[name].err = err
+}
+
+func (f *fakeTools) setResult(name string, r *mcp.CallResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs[name].res = r
+}
+
+func (f *fakeTools) setStopErr(name string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs[name].stopErr = err
+}
+
+func (f *fakeTools) setDraw(name string, fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.specs[name].draw = fn
 }
 
 func (f *fakeTools) List() []mcp.Tool {
@@ -195,7 +216,7 @@ func (f *fakeTools) Prepare(ctx context.Context, name string, _ json.RawMessage)
 		}
 	}
 	f.mu.Lock()
-	block, runErr, ignore := sp.block, sp.err, sp.ignoreCtx
+	block, runErr, ignore, runRes, draw, stopErr := sp.block, sp.err, sp.ignoreCtx, sp.res, sp.draw, sp.stopErr
 	f.mu.Unlock()
 	step := core.Step{Tool: name, Title: "Doing " + name, Detail: "exact " + name + " detail", Target: &desktop.Point{X: 10, Y: 20}}
 	return tools.Prepared{
@@ -212,8 +233,14 @@ func (f *fakeTools) Prepare(ctx context.Context, name string, _ json.RawMessage)
 				select {
 				case <-block:
 				case <-ctx.Done():
+					if stopErr != nil {
+						return mcp.CallResult{}, stopErr
+					}
 					return mcp.CallResult{}, ctx.Err()
 				}
+			}
+			if draw != nil {
+				draw()
 			}
 			if err := ctx.Err(); err != nil && !ignore {
 				return mcp.CallResult{}, err
@@ -223,6 +250,9 @@ func (f *fakeTools) Prepare(ctx context.Context, name string, _ json.RawMessage)
 			f.mu.Unlock()
 			if runErr != nil {
 				return mcp.CallResult{}, runErr
+			}
+			if runRes != nil {
+				return *runRes, nil
 			}
 			return mcp.CallResult{Content: []mcp.Content{{Type: "text", Text: name + " ok"}}}, nil
 		},
@@ -309,10 +339,54 @@ func (f *fakeInput) setErr(err error) {
 
 type fakeOverlay struct {
 	core.NopOverlay
-	clears atomic.Int32
+	clears  atomic.Int32
+	live    atomic.Int32 // annotations drawn since the last clear-all
+	mu      sync.Mutex
+	hold    chan struct{} // when set, ClearAnnotations waits for it
+	started chan struct{} // one value per ClearAnnotations that began
 }
 
-func (o *fakeOverlay) ClearAnnotations(string) { o.clears.Add(1) }
+func (o *fakeOverlay) ClearAnnotations(string) {
+	select {
+	case o.started <- struct{}{}:
+	default:
+	}
+	o.mu.Lock()
+	hold := o.hold
+	o.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	o.live.Store(0)
+	o.clears.Add(1)
+}
+
+func (o *fakeOverlay) Annotate(core.Annotation) string {
+	o.live.Add(1)
+	return "ann"
+}
+
+// holdClears makes ClearAnnotations block until the returned func is called (or the test ends,
+// before the harness's Close).
+func (h *harness) holdClears() func() {
+	ch := make(chan struct{})
+	h.overlay.mu.Lock()
+	h.overlay.hold = ch
+	h.overlay.mu.Unlock()
+	var once sync.Once
+	release := func() { once.Do(func() { close(ch) }) }
+	h.t.Cleanup(release)
+	return release
+}
+
+func (h *harness) nextClear() {
+	h.t.Helper()
+	select {
+	case <-h.overlay.started:
+	case <-time.After(waitFor):
+		h.t.Fatal("no ClearAnnotations started")
+	}
+}
 
 // ---- fake Hex dictation ----
 
@@ -431,7 +505,7 @@ func newHarness(t *testing.T, opts ...option) *harness {
 		agents:  make(chan *fakeAgent, 16),
 		tools:   newFakeTools(),
 		input:   &fakeInput{gates: make(chan chan struct{}, 16), unblock: make(chan struct{})},
-		overlay: &fakeOverlay{},
+		overlay: &fakeOverlay{started: make(chan struct{}, 64)},
 		starts:  make(chan string, 16),
 	}
 	deps := Dependencies{

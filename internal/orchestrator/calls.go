@@ -24,6 +24,7 @@ const (
 	releaseText     = "fazai couldn't confirm it released the keyboard and mouse, so the action was not performed. Stop and wait."
 	tooManyText     = "This conversation made too many tool calls; ask the user to start a new conversation."
 	noWatchNotice   = "Takeover detection is off: fazai won't stop if you touch the mouse or keyboard."
+	strayCmdNotice  = "fazai couldn't stop a command it started; it may still be running."
 
 	// maxRequestIDs bounds the IDs (and tombstones) one session records.
 	maxRequestIDs = 4096
@@ -262,6 +263,15 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 		}
 		// awaitApproval rechecked everything and returns with mu held.
 	}
+	// An annotation clear from an ended or paused turn must reach the UI before this step can
+	// draw (a pulse, an annotation) or it would erase it.
+	if r, stop := c.settleOverlayLocked(cl, acts); stop {
+		if c.state == core.StateWaiting {
+			c.setStateLocked(core.StateThinking, "")
+		}
+		c.mu.Unlock()
+		return r
+	}
 	// mu is held from the last check to the step start; Run follows right after, and any later
 	// stop reaches it through cl.ctx.
 	step.Status = core.StepRunning
@@ -287,6 +297,13 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 		// An interrupted or failed input may have left a key or button down: release it before
 		// the gate admits the next effect, which waits for this batch.
 		c.releaseInputLocked()
+	}
+	var ke *tools.GroupKillError
+	if errors.As(err, &ke) && (stopped || !c.currentLocked(tr)) {
+		// The stop result below (or the dropped result of an ended turn) hides the error, but
+		// the command may still be running: tell the user, without the diagnostics. A failure
+		// that isn't a stop already shows in its step.
+		c.noticeLocked(strayCmdNotice)
 	}
 	if !c.currentLocked(tr) {
 		return interrupted(cl)

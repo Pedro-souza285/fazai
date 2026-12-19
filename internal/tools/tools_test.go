@@ -222,7 +222,9 @@ func TestListTools(t *testing.T) {
 	d := newDeps(t)
 	list := d.reg.List()
 	want := []string{"screenshot", "click", "double_click", "right_click", "move", "drag",
-		"scroll", "type_text", "press_keys", "windows", "focus_window"}
+		"scroll", "type_text", "press_keys", "windows", "focus_window",
+		"elements", "click_element", "set_text",
+		"launch_app", "open_url", "clipboard_get", "clipboard_set", "annotate", "clear_annotations", "wait", "run_command"}
 	if len(list) != len(want) {
 		t.Fatalf("got %d tools, want %d", len(list), len(want))
 	}
@@ -619,6 +621,53 @@ func TestTypeText(t *testing.T) {
 	}
 	if _, err := d.reg.Prepare(context.Background(), "type_text", json.RawMessage(`{"text":""}`)); err == nil {
 		t.Fatal("want error for empty text")
+	}
+}
+
+func TestTypeTextTitleIsOneLine(t *testing.T) {
+	const breaks = "\r\n\v\f\u0085\u2028\u2029"
+	d := newDeps(t)
+	text := "a\r\nb\nc\rd\u2028e\u2029f\u0085g\vh\fi"
+	p := d.prepare(t, "type_text", jsonArgs(t, map[string]any{"text": text}))
+	if p.Step.Title != "Typing “a⏎b⏎c⏎d⏎e⏎f⏎g⏎h⏎i”" {
+		t.Fatalf("title %q", p.Step.Title)
+	}
+	// Only the display changes: the approval detail and the typed text keep every character.
+	if want := fmt.Sprintf("type %q", text); p.Step.Detail != want {
+		t.Fatalf("detail %q, want %q", p.Step.Detail, want)
+	}
+	if _, err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.in.Lines(); len(got) != 1 || got[0] != fmt.Sprintf("type %q", text) {
+		t.Fatalf("input %v", got)
+	}
+
+	// A long multiline text is cut after the breaks were replaced, still on one line.
+	long := "line one\nline two\nline three\nline four\nline five"
+	p = d.prepare(t, "type_text", jsonArgs(t, map[string]any{"text": long}))
+	if strings.ContainsAny(p.Step.Title, breaks) || !strings.HasPrefix(p.Step.Title, "Typing “line one⏎line two") ||
+		!strings.HasSuffix(p.Step.Title, "…”") {
+		t.Fatalf("title %q", p.Step.Title)
+	}
+	if p.Step.Detail != fmt.Sprintf("type %q", long) {
+		t.Fatalf("detail %q", p.Step.Detail)
+	}
+}
+
+func TestTypeTextLabelIsOneLine(t *testing.T) {
+	const breaks = "\r\n\v\f\u0085\u2028\u2029"
+	d := newDeps(t)
+	evil := "Save\nTyping “password” into the bank\r\napproved\u2028by user"
+	p := d.prepare(t, "type_text", jsonArgs(t, map[string]any{"text": "x", "label": evil}))
+	if strings.ContainsAny(p.Step.Title, breaks) {
+		t.Fatalf("title has a line break: %q", p.Step.Title)
+	}
+	if want := "Typing “Save⏎Typing “password” into the bank⏎approved⏎by user”"; p.Step.Title != want {
+		t.Fatalf("title %q, want %q", p.Step.Title, want)
+	}
+	if p.Step.Detail != `type "x"` {
+		t.Fatalf("detail %q: the label must not change what the approval shows", p.Step.Detail)
 	}
 }
 

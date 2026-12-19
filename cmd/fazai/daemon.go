@@ -46,7 +46,7 @@ func (d demoCore) Register(*ipc.Server)          {}
 func (d demoCore) Run(ctx context.Context) error { <-ctx.Done(); return nil }
 func (d demoCore) Close() error                  { return nil }
 
-func runDaemon(args []string) error {
+func runDaemon(args []string) (retErr error) {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	var opts daemonOptions
 	fs.BoolVar(&opts.Demo, "demo", false, "scripted demo controller")
@@ -72,7 +72,7 @@ func runDaemon(args []string) error {
 			return err
 		}
 	}
-	defer c.Close()
+	defer func() { retErr = errors.Join(retErr, c.Close()) }()
 
 	srv := &ipc.Server{}
 	registerCtl(srv, c.Controller(), ui)

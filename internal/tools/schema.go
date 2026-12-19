@@ -10,11 +10,12 @@ import (
 // argSpec declares one tool argument. It is the single source for both the published JSON schema
 // (tools/list) and the decode-time validation in Prepare: they can never drift apart.
 type argSpec struct {
-	name     string
-	typ      string // "number", "integer", "string", "boolean", "array"
-	items    string // element type for "array" ("string")
-	required bool
-	desc     string
+	name        string
+	typ         string // "number", "integer", "string", "boolean", "array"
+	items       string // element type for "array" ("string")
+	required    bool
+	nonNegative bool // for "integer": minimum 0 in schema and decode
+	desc        string
 }
 
 // toolDef is one registered tool.
@@ -23,6 +24,10 @@ type toolDef struct {
 	desc    string
 	args    []argSpec
 	mutates bool
+	// takeover makes the call refuse to run while the physical-input watcher is unhealthy even
+	// though it does not mutate the desktop (overlay drawing: it must not race the takeover
+	// pause that clears annotations).
+	takeover bool
 	// prepare validates semantics, grounds targets and returns the Prepared step and its Run.
 	prepare func(r *Registry, ctx context.Context, args map[string]any) (Prepared, error)
 
@@ -43,7 +48,11 @@ func buildSchema(d *toolDef) (json.RawMessage, error) {
 			p["type"] = a.typ
 		}
 		if a.typ == "integer" {
-			p["minimum"] = math.MinInt32
+			if a.nonNegative {
+				p["minimum"] = 0
+			} else {
+				p["minimum"] = math.MinInt32
+			}
 			p["maximum"] = math.MaxInt32
 		}
 		props[a.name] = p
@@ -125,6 +134,9 @@ func checkType(tool string, a argSpec, v any) error {
 		f, ok := v.(float64)
 		if !ok || f != math.Trunc(f) || f > math.MaxInt32 || f < math.MinInt32 {
 			return bad()
+		}
+		if a.nonNegative && f < 0 {
+			return fmt.Errorf("tools: %s: argument %q must be non-negative", tool, a.name)
 		}
 	case "string":
 		if _, ok := v.(string); !ok {
