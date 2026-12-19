@@ -73,12 +73,17 @@ func (s *state) dropStaleFailure() {
 // win. Then it writes once through Form.save, which owns validation (config.Validate) and
 // the controller call. A clean form writes nothing and says nothing. A refusal keeps every
 // draft and the error; success clears the error and, through Form.save, calls applied once.
+// When that success changed the effective agent, one Recheck follows because Setup may never
+// be built to check the new CLI.
 func (s *state) save() {
 	if !s.dirty() {
 		return
 	}
+	beforeAgent := effectiveAgent(s.form.base.Agent)
 	if s.ctl != nil {
-		s.rebaseForm(s.ctl.Settings())
+		fresh := s.ctl.Settings()
+		beforeAgent = effectiveAgent(fresh.Agent)
+		s.rebaseForm(fresh)
 	}
 	if !s.form.Dirty() {
 		s.dropStaleFailure()
@@ -89,6 +94,10 @@ func (s *state) save() {
 		return
 	}
 	s.failed, s.saved = "", true
+	if s.ctl != nil && beforeAgent != effectiveAgent(s.form.base.Agent) {
+		s.invalidateHealthOnSavedAgentChange(beforeAgent)
+		s.ctl.Recheck()
+	}
 }
 
 // discard drops every draft and the last error.
@@ -119,7 +128,7 @@ func (s *state) apply(ev core.Event) bool {
 		if ev.Health == nil {
 			return false
 		}
-		healthFor := s.healthAgent()
+		healthFor := s.savedAgent()
 		if ev.Health.Hex == s.hex && ev.Health.Claude == s.agentHealth && healthFor == s.agentHealthFor {
 			return false
 		}
@@ -197,11 +206,13 @@ func sameSettings(a, b core.Settings) bool {
 }
 
 // rebaseForm moves the draft onto fresh settings. If that changes the visible agent, the
-// model search starts over for it.
+// model search starts over for it; if it changes the saved agent, the prior agent check is
+// invalidated.
 func (s *state) rebaseForm(fresh core.Settings) {
-	before := s.agent()
+	beforeDraft, beforeSaved := s.agent(), s.savedAgent()
 	s.form.rebase(fresh)
-	s.clearQueryForAgentChange(before)
+	s.clearQueryForAgentChange(beforeDraft)
+	s.invalidateHealthOnSavedAgentChange(beforeSaved)
 }
 
 // clearQueryForAgentChange clears the search when the draft agent after an operation differs
@@ -212,24 +223,21 @@ func (s *state) clearQueryForAgentChange(before core.AgentKind) {
 	}
 }
 
-// healthAgent is the agent in the latest settings snapshot the form knows. Using its base
-// rather than live memory keeps a health reply that was queued before an external agent switch
-// with the agent it checked. Before the first open there is no such snapshot, so use the
-// controller's current one.
-func (s *state) healthAgent() core.AgentKind {
-	if s.form != nil {
-		return effectiveAgent(s.form.base.Agent)
+// invalidateHealthOnSavedAgentChange drops the last agent check whenever the saved agent
+// changes, even when a later change returns to the checked agent before EvHealth arrives.
+func (s *state) invalidateHealthOnSavedAgentChange(before core.AgentKind) {
+	if s.savedAgent() != before {
+		s.agentHealth, s.agentHealthFor = "", ""
 	}
-	return s.savedAgent()
 }
 
-// savedAgent is the agent in the controller's current settings — the one Health.Claude
-// describes. Reading it fresh keeps it right even when an EvSettings was missed.
+// savedAgent is the agent in the latest settings snapshot the form knows. The base advances
+// on open, EvSettings and the pre-save rebase, so rendering never reads Settings again.
 func (s *state) savedAgent() core.AgentKind {
-	if s.closed || s.ctl == nil {
+	if s.closed || s.form == nil {
 		return ""
 	}
-	return effectiveAgent(s.ctl.Settings().Agent)
+	return effectiveAgent(s.form.base.Agent)
 }
 
 // dismiss hides the current notice.
