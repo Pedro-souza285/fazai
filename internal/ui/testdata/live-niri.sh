@@ -2,16 +2,17 @@
 # Live niri harness for the click-through overlay (B-M2 2c) on Boat CI. Run it
 # through the container so host flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window]
 #
 # niri has no headless backend, so the session nests it as a winit window under a
 # private Xvfb (one output), with its own /tmp/fazai-live.*/xdg runtime: nothing
 # of the user's desktop is reachable and no display or IPC variable is
-# inherited. It then runs ./internal/ui ^TestLiveNiriOverlay$ inside the private
-# session. A run where the test does not pass (including "no tests to run" and
-# skips), or that produces no captures, fails. The test binary is built with
-# -cover before any private process starts; coverage for internal/ui and its
-# overlay packages is printed.
+# inherited. It then runs ./internal/ui inside the private session:
+# ^TestLiveNiriOverlay$ (the default overlay mode) or ^TestLiveNiriWindow$
+# (window mode). A run where the test does not pass (including "no tests to
+# run" and skips), or that produces no captures, fails. The test binary is
+# built with -cover before any private process starts; coverage for the
+# packages the mode exercises is printed.
 #
 # Environment handed to the test (besides GSK_RENDERER=cairo, FAZAI_LIVE_UI=1,
 # FAZAI_LIVE_PRIVATE=1, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and NIRI_SOCKET of the
@@ -45,8 +46,20 @@ if [[ -z ${FAZAI_NIRI_BOUND:-} ]]; then
 	export FAZAI_NIRI_BOUND=1
 	exec timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
 fi
-[[ $# == 0 || ${1:-} == overlay ]] || die "usage: live-niri.sh [overlay]"
-(($# <= 1)) || die "usage: live-niri.sh [overlay]"
+mode=${1:-overlay}
+usage="usage: live-niri.sh [overlay|window]"
+case "$mode" in
+	overlay)
+		test_name=TestLiveNiriOverlay
+		coverpkg=./internal/ui,./internal/ui/canvas,./internal/ui/scene,./internal/ui/uitest
+		;;
+	window)
+		test_name=TestLiveNiriWindow
+		coverpkg=./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
+		;;
+	*) die "$usage" ;;
+esac
+(($# <= 1)) || die "$usage"
 
 cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 
@@ -255,19 +268,19 @@ start_session() {
 # --- test run ---------------------------------------------------------------------
 # Compiled before any private process starts, so a cold gotk4 build can't eat
 # the session's budgets.
-go test -c -cover -coverpkg=./internal/ui,./internal/ui/canvas,./internal/ui/scene,./internal/ui/uitest \
-	-o "$build/ui.test" ./internal/ui || die "compiling ./internal/ui failed"
+go test -c -cover -coverpkg="$coverpkg" -o "$build/ui.test" ./internal/ui ||
+	die "compiling ./internal/ui failed"
 
 start_session
-log="$sess/overlay.log"
-prof="$sess/overlay.cover"
+log="$sess/$mode.log"
+prof="$sess/$mode.cover"
 (
 	cd ./internal/ui
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_DIR="$caps" \
 		FAZAI_LIVE_LAYOUT="$layout" FAZAI_LIVE_OUTPUT="$FOCUS" GSK_RENDERER=cairo \
 		exec timeout --signal=TERM --kill-after=10s 150s \
 		"$build/ui.test" -test.v -test.count=1 -test.timeout=120s \
-		-test.run '^TestLiveNiriOverlay$' -test.coverprofile="$prof"
+		-test.run "^${test_name}\$" -test.coverprofile="$prof"
 ) >"$log" 2>&1 &
 test_pid=$!
 kids+=("$test_pid")
@@ -275,7 +288,7 @@ status=0
 wait "$test_pid" || status=$?
 drop_kid "$test_pid" # already reaped; never signal it again
 if [[ -s $prof ]]; then
-	echo "live-niri: coverage:" >&2
+	echo "live-niri: coverage ($mode: $coverpkg):" >&2
 	go tool cover -func="$prof" >&2 || true
 fi
 # Export captured frames even when the test fails so diagnostics survive; a bad
@@ -283,11 +296,11 @@ fi
 failed=""
 export_pngs "$caps" || failed="exporting captured frames failed"
 if ((status != 0)); then
-	failed="TestLiveNiriOverlay failed (exit $status)${failed:+; $failed}"
-elif ! grep -q '^--- PASS: TestLiveNiriOverlay ' "$log"; then
-	failed="TestLiveNiriOverlay did not run and pass (no matching test, or it skipped)${failed:+; $failed}"
+	failed="$test_name failed (exit $status)${failed:+; $failed}"
+elif ! grep -q "^--- PASS: $test_name " "$log"; then
+	failed="$test_name did not run and pass (no matching test, or it skipped)${failed:+; $failed}"
 elif ((exported == 0)); then
-	failed="TestLiveNiriOverlay passed but produced no captures${failed:+; $failed}"
+	failed="$test_name passed but produced no captures${failed:+; $failed}"
 fi
 # On failure die with the session still up: die() prints the test log, and the
 # EXIT cleanup tails comp.log/xvfb.log before tearing everything down.
