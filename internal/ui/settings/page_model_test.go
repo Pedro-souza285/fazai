@@ -480,8 +480,8 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 		t.Errorf("EvSettings: saved %v updates %d, want false and 1", s.saved, ctl.updates)
 	}
 
-	// An external change that brings the untouched fields into line with the edits makes the
-	// form clean and drops the stale refusal.
+	// An external change that brings the settings into line with the edits makes the form
+	// clean and drops the stale refusal.
 	ctl.fail = errors.New("settings are locked")
 	s.save()
 	if s.failed == "" {
@@ -547,6 +547,31 @@ func TestEvSettingsUnchangedNotificationIgnored(t *testing.T) {
 	}
 	if s.failed != failed || !s.dirty() {
 		t.Errorf("unchanged EvSettings disturbed drafts: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestEvSettingsDefaultAgentSpellingIgnored: the empty setting and explicit claude are the
+// same effective agent, so rewriting only that spelling is another unchanged notification.
+func TestEvSettingsDefaultAgentSpellingIgnored(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	s.save()
+	if !s.saved {
+		t.Fatal("setup save did not report Applied")
+	}
+	explicit := ctl.Controller.Settings()
+	explicit.Agent = core.AgentClaude
+	if err := ctl.Controller.UpdateSettings(explicit); err != nil {
+		t.Fatal(err)
+	}
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("default-agent respelling reported a visible change")
+	}
+	if !s.saved {
+		t.Error("default-agent respelling cleared Applied")
 	}
 }
 
@@ -633,6 +658,9 @@ func TestAgentStateMethods(t *testing.T) {
 	ctl := newStub(t, set)
 	s := &state{ctl: ctl}
 	s.open()
+	if s.agent() != core.AgentClaude {
+		t.Errorf("agent() = %q, want claude", s.agent())
+	}
 	if !s.effortVisible() {
 		t.Error("effort hidden for Claude")
 	}
@@ -660,7 +688,7 @@ func TestAgentStateMethods(t *testing.T) {
 		t.Error("OpenCode: switch or effort visibility wrong")
 	}
 	s.close()
-	if s.setAgent(core.AgentClaude) || s.setModel("x") || s.effortVisible() {
+	if s.agent() != "" || s.setAgent(core.AgentClaude) || s.setModel("x") || s.effortVisible() {
 		t.Error("closed state methods reported activity")
 	}
 }

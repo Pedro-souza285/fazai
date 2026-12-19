@@ -344,6 +344,34 @@ func TestCatalogQueryClearsOnAgentSwitch(t *testing.T) {
 	}
 }
 
+// TestCatalogQueryClearsWhenAgentRebasesOrDiscards: user picks are not the only way the
+// visible agent changes: following an external settings change and discarding an agent draft
+// both restart that agent's search too.
+func TestCatalogQueryClearsWhenAgentRebasesOrDiscards(t *testing.T) {
+	s, ctl := newModelState(t, true)
+	s.setModelQuery("opus")
+	elsewhere := core.DefaultSettings()
+	elsewhere.Agent = core.AgentCodex
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	if !s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Fatal("external agent change reported no change")
+	}
+	if s.agent() != core.AgentCodex || s.catalogView(core.AgentCodex).Query != "" {
+		t.Errorf("after rebase: agent %q query %q", s.agent(), s.catalogView(core.AgentCodex).Query)
+	}
+
+	if !s.setAgent(core.AgentOpenCode) {
+		t.Fatal("draft agent switch reported no change")
+	}
+	s.setModelQuery("kimi")
+	s.discard()
+	if s.agent() != core.AgentCodex || s.catalogView(core.AgentCodex).Query != "" {
+		t.Errorf("after discard: agent %q query %q", s.agent(), s.catalogView(core.AgentCodex).Query)
+	}
+}
+
 // TestCatalogViewCachesModelsAndMatches: a view is cheap to repeat while neither the catalog
 // nor the query changed: the picker can redraw rows without copying or scanning the list.
 func TestCatalogViewCachesModelsAndMatches(t *testing.T) {
@@ -438,6 +466,32 @@ func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
 	}
 	if s.apply(core.Event{Kind: core.EvHealth, Health: &health}) {
 		t.Error("unchanged agent health reported a change")
+	}
+}
+
+// TestCatalogEmptyHealthCanFinishUnchecked: an empty Health.Claude is a passed check. Even
+// though its text equals the unchecked zero value, the transition still re-renders the row.
+func TestCatalogEmptyHealthCanFinishUnchecked(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	elsewhere := core.DefaultSettings()
+	elsewhere.Agent = core.AgentCodex
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if v := s.catalogView(core.AgentCodex); v.HealthChecked || v.Health != "" {
+		t.Fatalf("after switch: %+v, want unchecked", v)
+	}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}}) {
+		t.Fatal("passing empty health after an unchecked switch reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); !v.HealthChecked || v.Health != "" {
+		t.Errorf("after passing health: %+v, want checked and empty", v)
+	}
+	if s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}}) {
+		t.Error("repeated passing health reported a change")
 	}
 }
 
