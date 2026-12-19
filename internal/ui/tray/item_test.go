@@ -243,12 +243,6 @@ func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	}
 }
 
-func TestSNINewItemRejectsNilAction(t *testing.T) {
-	if _, err := newSNIItem(nil, Snapshot{State: core.StateIdle}, nil); err == nil {
-		t.Fatal("newSNIItem accepted a nil action callback")
-	}
-}
-
 func TestSNIPropertiesErrors(t *testing.T) {
 	p := &sniProperties{item: &sniItem{view: sniViewOf(Snapshot{State: core.StateIdle})}}
 	if _, err := p.Get("org.example.Other", "Title"); err != prop.ErrIfaceNotFound {

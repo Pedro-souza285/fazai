@@ -851,6 +851,17 @@ func TestLiveTraySNINoHostCancelAndClose(t *testing.T) {
 	sniTestWaitNameReleased(t, client, name2)
 }
 
+func TestLiveTraySNINilActionRejected(t *testing.T) {
+	conn := privateTrayBus(t)
+	snap := Snapshot{State: core.StateIdle}
+	if _, err := newSNIItem(conn, snap, func(Action) {}); err != nil {
+		t.Fatalf("valid item export on the private bus connection failed: %v", err)
+	}
+	if _, err := newSNIItem(conn, snap, nil); err == nil || !strings.Contains(err.Error(), "nil action") {
+		t.Fatalf("newSNIItem with nil act on a valid connection = %v, want nil action error", err)
+	}
+}
+
 // TestLiveTraySNIDisconnectWhileIdle drops the bus socket under an idle runner and expects it
 // to return promptly with its item name released.
 func TestLiveTraySNIDisconnectWhileIdle(t *testing.T) {
@@ -906,7 +917,7 @@ func TestLiveTraySNIDisconnectWhileIdle(t *testing.T) {
 func TestLiveTraySNIBlockedWriteCancelAndCleanup(t *testing.T) {
 	_ = privateTrayBus(t)
 	t.Run("context cancel interrupts blocked write", func(t *testing.T) {
-		bc, conn := sniTestPipeConn(t)
+		bc, conn, started := sniTestPipeConn(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		stop := bc.abortOnCancel(ctx)
@@ -915,7 +926,7 @@ func TestLiveTraySNIBlockedWriteCancelAndCleanup(t *testing.T) {
 		go func() {
 			writeDone <- conn.Emit(sniItemPath, sniItemInterface+".NewIcon")
 		}()
-		time.Sleep(50 * time.Millisecond)
+		sniTestWaitWriteStarted(t, started)
 		start := time.Now()
 		cancel()
 		select {
@@ -942,12 +953,12 @@ func TestLiveTraySNIBlockedWriteCancelAndCleanup(t *testing.T) {
 	})
 
 	t.Run("cleanup interrupts blocked write", func(t *testing.T) {
-		bc, conn := sniTestPipeConn(t)
+		bc, conn, started := sniTestPipeConn(t)
 		writeDone := make(chan error, 1)
 		go func() {
 			writeDone <- conn.Emit(sniItemPath, sniItemInterface+".NewIcon")
 		}()
-		time.Sleep(50 * time.Millisecond)
+		sniTestWaitWriteStarted(t, started)
 		start := time.Now()
 		wait := make(chan struct{})
 		go func() {
@@ -973,16 +984,39 @@ func TestLiveTraySNIBlockedWriteCancelAndCleanup(t *testing.T) {
 	})
 }
 
-func sniTestPipeConn(t *testing.T) (*busConn, *dbus.Conn) {
+func sniTestWaitWriteStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("signal write never reached the connection")
+	}
+}
+
+// sniTestWriteSignalConn wraps a net.Conn so tests can wait for a write to actually start before
+// interrupting it.
+type sniTestWriteSignalConn struct {
+	net.Conn
+	started chan struct{}
+	once    sync.Once
+}
+
+func (c *sniTestWriteSignalConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	return c.Conn.Write(p)
+}
+
+func sniTestPipeConn(t *testing.T) (*busConn, *dbus.Conn, <-chan struct{}) {
 	t.Helper()
 	local, peer := net.Pipe()
 	t.Cleanup(func() {
 		_ = peer.Close()
 		_ = local.Close()
 	})
-	conn, err := dbus.NewConn(local)
+	signaled := &sniTestWriteSignalConn{Conn: local, started: make(chan struct{})}
+	conn, err := dbus.NewConn(signaled)
 	if err != nil {
 		t.Fatalf("dbus.NewConn on in-memory pipe: %v", err)
 	}
-	return &busConn{conn: conn, raw: local}, conn
+	return &busConn{conn: conn, raw: signaled}, conn, signaled.started
 }

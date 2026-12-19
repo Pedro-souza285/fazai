@@ -139,8 +139,8 @@ func TestRunAbsentBusSilent(t *testing.T) {
 func TestRunRejectsNilAction(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(t.TempDir(), "absent"))
 	t.Setenv("XDG_RUNTIME_DIR", "")
-	if err := Run(context.Background(), Snapshot{State: core.StateIdle}, make(chan Snapshot), nil); err == nil {
-		t.Fatal("Run accepted a nil action callback")
+	if err := Run(context.Background(), Snapshot{State: core.StateIdle}, make(chan Snapshot), nil); err == nil || !strings.Contains(err.Error(), "nil action") {
+		t.Fatalf("Run with nil act = %v, want nil action error", err)
 	}
 }
 
