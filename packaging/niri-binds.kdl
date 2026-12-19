@@ -1,14 +1,17 @@
 // fazai key bindings for niri — copy inside the binds {} section of
 // ~/.config/niri/config.kdl, then reload the config.
+//
+// These are only suggested defaults — pick combinations that are unused in
+// your own config.
 
 // Press to start listening (the HUD capsule appears and shows live words),
 // press again to stop and send. niri binds fire on key press only — there is
 // no key-release action, so hold-to-talk is not possible; the toggle is the
 // niri-native way.
-Mod+Space hotkey-overlay-title="fazai: talk" { spawn "fazai" "ctl" "talk"; }
+Mod+Alt+Space hotkey-overlay-title="fazai: talk" { spawn "fazai" "ctl" "talk"; }
 
 // Type a request instead of speaking: opens the HUD in text mode.
-Mod+Shift+Space hotkey-overlay-title="fazai: type" { spawn "fazai" "ctl" "show" "hud"; }
+Mod+Alt+Return hotkey-overlay-title="fazai: type" { spawn "fazai" "ctl" "show" "hud"; }
 
 // Optional: cancel the current turn from the compositor. Esc inside the HUD
 // does the same while it has keyboard focus.

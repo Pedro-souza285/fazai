@@ -69,14 +69,16 @@ Add inside the `binds {}` section of `~/.config/niri/config.kdl`:
 
 ```kdl
 // Press to start listening, press again to stop and send.
-Mod+Space { spawn "fazai" "ctl" "talk"; }
+Mod+Alt+Space { spawn "fazai" "ctl" "talk"; }
 // Type a request instead of speaking (HUD text mode).
-Mod+Shift+Space { spawn "fazai" "ctl" "show" "hud"; }
+Mod+Alt+Return { spawn "fazai" "ctl" "show" "hud"; }
 ```
 
-niri binds fire on key press only — there is no key-release action, so hold-to-talk
-isn't possible; the toggle is the niri-native way. Esc inside the HUD cancels the
-current turn (or bind `fazai ctl cancel` to a key, see `niri-binds.kdl`).
+These are suggested defaults — pick combinations that are unused in your own
+config. niri binds fire on key press only — there is no key-release action, so
+hold-to-talk isn't possible; the toggle is the niri-native way. Esc inside the
+HUD cancels the current turn (or bind `fazai ctl cancel` to a key, see
+`niri-binds.kdl`).
 
 ## Command line
 

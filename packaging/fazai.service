@@ -8,6 +8,11 @@
 Description=fazai voice computer-use assistant (daemon)
 Documentation=https://github.com/nathabonfim59/fazai
 PartOf=graphical-session.target
+# Under niri, graphical-session.target can be reached before niri.service has
+# imported the session environment (WAYLAND_DISPLAY); order after it. The
+# After= is a no-op elsewhere, where niri.service does not exist.
+After=niri.service
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/bin/fazai daemon
