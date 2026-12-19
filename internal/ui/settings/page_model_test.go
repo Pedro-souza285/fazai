@@ -422,8 +422,8 @@ func TestSettingsCopy(t *testing.T) {
 }
 
 // TestExternalSettingsRebasesUntouchedKeepsEdits: EvSettings with no payload reads current
-// Settings, moves untouched fields and the untouched agent/model selection, keeps edited
-// drafts, writes nothing, clears Applied and drops a refusal once nothing is left to save.
+// Settings, moves untouched fields and the untouched agent/model selection, keeps real unsaved
+// edits, writes nothing, clears Applied and drops a refusal once nothing is left to save.
 func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 	base := core.DefaultSettings()
 	base.Agent = core.AgentClaude
@@ -432,16 +432,24 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 	ctl := newStub(t, base)
 	s := &state{ctl: ctl}
 	s.open()
-	s.form.Effort = "max"
+
+	// A distinct initial save becomes the snapshot; fields in it are no longer unsaved edits.
 	s.form.HUDEdge = "bottom"
+	s.edited()
 	s.save()
 	if !s.saved || ctl.updates != 1 {
-		t.Fatalf("setup save: saved %v updates %d", s.saved, ctl.updates)
+		t.Fatalf("initial save: saved %v updates %d", s.saved, ctl.updates)
 	}
 
-	elsewhere := base
+	// These are real unsaved edits: they were made after the save and must survive rebase.
+	s.form.Effort = "max"
+	s.form.Language = "en-US"
+	s.edited()
+
+	elsewhere := ctl.Controller.Settings()
 	elsewhere.Agent = core.AgentCodex
 	elsewhere.Model = "gpt-6.3-astra"
+	elsewhere.HUDEdge = "top" // saved below, but not edited since: it follows the fresh value
 	elsewhere.ContinueWithin = time.Minute
 	elsewhere.SpeakReplies = true
 	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
@@ -461,16 +469,19 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 	if s.form.ContinueWithin != "1m0s" {
 		t.Errorf("untouched ContinueWithin = %q, want 1m0s", s.form.ContinueWithin)
 	}
-	// Edited fields survive and Applied clears; no write happens on the event.
-	if s.form.Effort != "max" || s.form.HUDEdge != "bottom" {
-		t.Errorf("edited drafts lost: Effort %q HUDEdge %q", s.form.Effort, s.form.HUDEdge)
+	if s.form.HUDEdge != "top" {
+		t.Errorf("saved-but-untouched HUDEdge = %q, want it to track the fresh settings", s.form.HUDEdge)
+	}
+	// Unsaved edits survive and Applied clears; no write happens on the event.
+	if s.form.Effort != "max" || s.form.Language != "en-US" {
+		t.Errorf("unsaved edits lost: Effort %q Language %q", s.form.Effort, s.form.Language)
 	}
 	if s.saved || ctl.updates != 1 {
 		t.Errorf("EvSettings: saved %v updates %d, want false and 1", s.saved, ctl.updates)
 	}
 
-	// With the drafts edited, an external change that brings the untouched fields into line
-	// makes the form clean and drops the stale refusal.
+	// An external change that brings the untouched fields into line with the edits makes the
+	// form clean and drops the stale refusal.
 	ctl.fail = errors.New("settings are locked")
 	s.save()
 	if s.failed == "" {
@@ -478,14 +489,64 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 	}
 	ctl.fail = nil
 	matching := ctl.Controller.Settings()
-	matching.HUDEdge = "bottom"
 	matching.Effort = "max"
+	matching.Language = "en-US"
 	if err := ctl.Controller.UpdateSettings(matching); err != nil {
 		t.Fatal(err)
 	}
 	s.apply(core.Event{Kind: core.EvSettings})
 	if s.failed != "" || s.dirty() {
 		t.Errorf("after matching EvSettings: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestEvSettingsOwnSaveEchoPreservesApplied: the controller publishes EvSettings for the
+// page's own successful save too. That echo carries no new settings, so it neither clears
+// Applied nor causes a redraw.
+func TestEvSettingsOwnSaveEchoPreservesApplied(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	s.save()
+	if !s.saved {
+		t.Fatal("setup save did not report Applied")
+	}
+	reads := ctl.reads
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("own-save EvSettings echo reported a visible change")
+	}
+	if ctl.reads != reads+1 {
+		t.Errorf("EvSettings read Settings %d times, want 1", ctl.reads-reads)
+	}
+	if !s.saved || s.dirty() || s.failed != "" {
+		t.Errorf("after own-save echo: saved %v dirty %v failed %q", s.saved, s.dirty(), s.failed)
+	}
+}
+
+// TestEvSettingsUnchangedNotificationIgnored: a payload-less notification whose settings are
+// exactly the ones the form already knows is noise, even while drafts or a refusal are shown.
+func TestEvSettingsUnchangedNotificationIgnored(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Model = "two words"
+	s.edited()
+	s.save()
+	if s.failed == "" {
+		t.Fatal("setup: invalid model save left no failure")
+	}
+	failed := s.failed
+	reads := ctl.reads
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("unchanged EvSettings reported a visible change")
+	}
+	if ctl.reads != reads+1 {
+		t.Errorf("unchanged EvSettings read Settings %d times, want 1", ctl.reads-reads)
+	}
+	if s.failed != failed || !s.dirty() {
+		t.Errorf("unchanged EvSettings disturbed drafts: failed %q dirty %v", s.failed, s.dirty())
 	}
 }
 

@@ -75,9 +75,6 @@ func TestCatalogRequestOnDemandAndCoalesce(t *testing.T) {
 	if !s.catalogView(core.AgentOpenCode).Loading {
 		t.Error("OpenCode reply state was disturbed by Claude's reply")
 	}
-	if s.requestModels(core.AgentOpenCode) { // still pending; coalesced
-		t.Error("OpenCode still pending but request reported issued")
-	}
 	if !s.requestModels(core.AgentClaude) {
 		t.Error("request after a completed reply was not issued")
 	}
@@ -222,8 +219,9 @@ func TestCatalogLateReplyAfterSwitch(t *testing.T) {
 	}
 }
 
-// TestCatalogRetry: retry clears the error result, shows loading, forces a fresh ListModels
-// even while pending, and the new reply is accepted.
+// TestCatalogRetry: retry clears the error result, shows loading and forces a fresh
+// ListModels. While that request is in flight neither retry nor demand starts a second one:
+// same-agent replies carry no request ID, so two in flight would be impossible to tell apart.
 func TestCatalogRetry(t *testing.T) {
 	s, ctl := newModelState(t, true)
 	s.requestModels(core.AgentOpenCode)
@@ -242,15 +240,14 @@ func TestCatalogRetry(t *testing.T) {
 	if len(ctl.calls) != 2 {
 		t.Fatalf("ListModels calls = %d, want 2", len(ctl.calls))
 	}
-	// A retry while pending forces another request; ordinary requests still coalesce.
-	if !s.retryModels(core.AgentOpenCode) {
-		t.Error("retry while pending was refused")
+	if s.retryModels(core.AgentOpenCode) {
+		t.Error("retry while pending forced a second in-flight request")
 	}
 	if s.requestModels(core.AgentOpenCode) {
 		t.Error("request while pending was not coalesced after retry")
 	}
-	if len(ctl.calls) != 3 {
-		t.Errorf("ListModels calls = %d, want 3", len(ctl.calls))
+	if len(ctl.calls) != 2 {
+		t.Errorf("ListModels calls = %d, want 2 with only one request in flight", len(ctl.calls))
 	}
 	ok := core.ModelList{Agent: core.AgentOpenCode, Models: []core.ModelInfo{{ID: "openai/gpt-6-astra", Name: "GPT-6 Astra"}}}
 	s.apply(core.Event{Kind: core.EvModels, Models: &ok})
@@ -318,6 +315,132 @@ func TestCatalogSearchDerived(t *testing.T) {
 	}
 }
 
+// TestCatalogQueryClearsOnAgentSwitch: the search box belongs to the agent being picked, so
+// a real switch starts the next agent with an empty search. A no-op pick is not a switch.
+func TestCatalogQueryClearsOnAgentSwitch(t *testing.T) {
+	s, _ := newModelState(t, true)
+	if !s.setModelQuery("opus") {
+		t.Fatal("initial query reported no change")
+	}
+	if !s.setAgent(core.AgentCodex) {
+		t.Fatal("agent switch reported no change")
+	}
+	if got := s.catalogView(core.AgentCodex).Query; got != "" {
+		t.Errorf("query after switch = %q, want empty", got)
+	}
+
+	s.setModelQuery("gpt")
+	if s.setAgent(core.AgentCodex) {
+		t.Error("no-op agent pick reported a change")
+	}
+	if got := s.catalogView(core.AgentCodex).Query; got != "gpt" {
+		t.Errorf("query after no-op pick = %q, want gpt", got)
+	}
+	if !s.setAgent(core.AgentClaude) {
+		t.Fatal("switch back reported no change")
+	}
+	if got := s.catalogView(core.AgentClaude).Query; got != "" {
+		t.Errorf("query after switching back = %q, want empty", got)
+	}
+}
+
+// TestCatalogViewCachesModelsAndMatches: a view is cheap to repeat while neither the catalog
+// nor the query changed: the picker can redraw rows without copying or scanning the list.
+func TestCatalogViewCachesModelsAndMatches(t *testing.T) {
+	s, _ := newModelState(t, true)
+	s.requestModels(core.AgentOpenCode)
+	reply := core.ModelList{Agent: core.AgentOpenCode, Models: []core.ModelInfo{
+		{ID: "openai/gpt-6-astra", Name: "GPT-6 Astra"},
+		{ID: "kimi-code-plan-global/k3.1-pro", Name: "Kimi K3.1 Pro"},
+	}}
+	s.apply(core.Event{Kind: core.EvModels, Models: &reply})
+	s.setModelQuery("gpt")
+
+	first := s.catalogView(core.AgentOpenCode)
+	second := s.catalogView(core.AgentOpenCode)
+	if len(first.Models) != 2 || len(first.Matches) != 1 || len(second.Matches) != 1 {
+		t.Fatalf("views = %+v and %+v", first, second)
+	}
+	if &first.Models[0] != &second.Models[0] {
+		t.Error("repeated catalogView copied the model list")
+	}
+	if &first.Matches[0] != &second.Matches[0] {
+		t.Error("repeated catalogView recomputed or copied the matches")
+	}
+}
+
+// TestCatalogSelectionDoesNotSpillIntoOtherAgents: a view for another agent is only its
+// catalog status. The draft selection, including the empty CLI default, belongs solely to
+// the draft agent's view.
+func TestCatalogSelectionDoesNotSpillIntoOtherAgents(t *testing.T) {
+	set := core.DefaultSettings()
+	set.Model = "claude-opus-4-7"
+	ctl := &modelCtl{Controller: fake.New(), deferReply: true}
+	if err := ctl.Controller.UpdateSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	s := &state{ctl: ctl}
+	s.open()
+
+	s.requestModels(core.AgentCodex)
+	reply := core.ModelList{Agent: core.AgentCodex, Models: []core.ModelInfo{{ID: "gpt-6.3-astra", Name: "GPT-6.3 Astra"}}}
+	s.apply(core.Event{Kind: core.EvModels, Models: &reply})
+
+	if v := s.catalogView(core.AgentClaude); v.Selected != "claude-opus-4-7" || v.DefaultSelected || v.SelectedUnavailable {
+		t.Errorf("draft agent view = %+v, want its saved model selected", v)
+	}
+	if v := s.catalogView(core.AgentCodex); v.Selected != "" || v.DefaultSelected || v.SelectedUnavailable {
+		t.Errorf("other agent view = %+v, want no selection spillover", v)
+	}
+
+	if !s.setAgent(core.AgentCodex) {
+		t.Fatal("agent switch reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); v.Selected != "" || !v.DefaultSelected || v.SelectedUnavailable {
+		t.Errorf("new draft agent view = %+v, want the CLI default selected", v)
+	}
+	if v := s.catalogView(core.AgentClaude); v.Selected != "" || v.DefaultSelected || v.SelectedUnavailable {
+		t.Errorf("former draft agent view = %+v, want no selection", v)
+	}
+}
+
+// TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch: Health.Claude is tagged with the agent
+// it checked. An agent switch leaves the new saved agent unchecked until a fresh EvHealth,
+// rather than showing the previous agent's reason.
+func TestCatalogHealthDoesNotLeakAcrossSavedAgentSwitch(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	ctl.health = core.Health{Claude: "claude isn't logged in"}
+	s := &state{ctl: ctl}
+	s.open()
+	if v := s.catalogView(core.AgentClaude); !v.Saved || v.Health != "claude isn't logged in" {
+		t.Fatalf("initial Claude view = %+v", v)
+	}
+
+	elsewhere := core.DefaultSettings()
+	elsewhere.Agent = core.AgentCodex
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.Health != "" {
+		t.Errorf("Codex view after switch = %+v, want saved but unchecked", v)
+	}
+	if v := s.catalogView(core.AgentClaude); v.Saved || v.Health != "" {
+		t.Errorf("former saved agent view = %+v, want unsaved and no health", v)
+	}
+
+	health := core.Health{Claude: "codex isn't logged in"}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &health}) {
+		t.Fatal("fresh agent health reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); v.Health != "codex isn't logged in" {
+		t.Errorf("Codex health = %q, want the fresh check", v.Health)
+	}
+	if s.apply(core.Event{Kind: core.EvHealth, Health: &health}) {
+		t.Error("unchanged agent health reported a change")
+	}
+}
+
 // TestCatalogDefaultDistinctAndUnavailable: the empty CLI default is distinct from every
 // returned ID, and an unlisted nonempty saved model is reported unavailable only after a
 // successful load.
@@ -369,7 +492,8 @@ func TestCatalogDefaultDistinctAndUnavailable(t *testing.T) {
 }
 
 // TestCatalogNeverAutoSavesOrTouchesHealth: catalog traffic and search never write settings,
-// never clear Applied, never touch Health, and views copy stored slices defensively.
+// never clear Applied and never touch Health. Replies are copied on input so callers cannot
+// mutate the stored catalog; views reuse the cached slices because the picker never mutates them.
 func TestCatalogNeverAutoSavesOrTouchesHealth(t *testing.T) {
 	ctl := newStub(t, core.DefaultSettings())
 	ctl.health = core.Health{Hex: "Hex isn't running"}
@@ -401,12 +525,10 @@ func TestCatalogNeverAutoSavesOrTouchesHealth(t *testing.T) {
 	if v.Models[0].ID != "opus" || v.Matches[0].Name != "Opus" {
 		t.Errorf("stored catalog aliased caller slice: %+v", v)
 	}
-	// Mutating a returned view slice does not change the stored catalog either.
-	v.Models[0].ID = "changed"
-	v.Matches[0].ID = "changed"
+	// A repeated view reuses the cached slices instead of copying them again.
 	again := s.catalogView(core.AgentClaude)
-	if again.Models[0].ID != "opus" || again.Matches[0].ID != "opus" {
-		t.Errorf("returned view aliased stored catalog: %+v", again)
+	if &v.Models[0] != &again.Models[0] || &v.Matches[0] != &again.Matches[0] {
+		t.Error("repeated catalogView copied cached slices")
 	}
 }
 
@@ -481,7 +603,8 @@ func TestCatalogSavedHealthOnlyForSavedAgent(t *testing.T) {
 		t.Errorf("another agent's catalog error touched the saved row: %+v", got)
 	}
 
-	// The saved agent changes: the check and the Saved marker move with it.
+	// The saved agent changes: only the Saved marker moves. The old check reason does not
+	// leak onto the new agent, which stays unchecked until a fresh EvHealth.
 	elsewhere := core.DefaultSettings()
 	elsewhere.Agent = core.AgentCodex
 	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
@@ -491,8 +614,8 @@ func TestCatalogSavedHealthOnlyForSavedAgent(t *testing.T) {
 	if v := s.catalogView(core.AgentClaude); v.Saved || v.Health != "" {
 		t.Errorf("former saved agent still marked: %+v", v)
 	}
-	if v := s.catalogView(core.AgentCodex); !v.Saved || v.Health != "claude isn't running" {
-		t.Errorf("Codex view = %+v, want saved with the latest check", v)
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.Health != "" {
+		t.Errorf("Codex view = %+v, want saved but unchecked", v)
 	}
 }
 
