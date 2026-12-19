@@ -142,8 +142,12 @@ type Dependencies struct {
 	// CheckHealth runs the setup probes (health.Checker.Run); nil leaves Health to the live
 	// takeover and release state. It must return promptly once ctx ends.
 	CheckHealth func(ctx context.Context) health.Report
-	Timing      Timing
-	Now         func() time.Time // tests
+	// ListModels reads the vision-capable models of one agent. It must return promptly once
+	// ctx ends; nil reports model listing unavailable. The controller owns caching and
+	// single-flight, so implementations only query the CLI.
+	ListModels func(context.Context, core.AgentKind) ([]core.ModelInfo, error)
+	Timing     Timing
+	Now        func() time.Time // tests
 }
 
 // Errors returned to the IPC layer for tool calls that are refused before admission.
@@ -186,6 +190,9 @@ type Controller struct {
 	rel        releaseStatus
 	effects    map[*call]struct{} // calls whose effect started and whose worker hasn't finished
 	ovClear    chan struct{}      // closed when the latest ClearAnnotations (and every earlier one) returned
+
+	modelCache   map[core.AgentKind]modelCacheEntry
+	modelFetches map[core.AgentKind]*modelFetch
 }
 
 // releaseStatus tracks ReleaseAll batches. Mutating effects wait for a pending release and are
@@ -225,6 +232,9 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 		settings: settings,
 		effects:  map[*call]struct{}{},
 		pq:       newPersistQueue(),
+
+		modelCache:   map[core.AgentKind]modelCacheEntry{},
+		modelFetches: map[core.AgentKind]*modelFetch{},
 	}
 	if deps.Store != nil {
 		// Before any getter can run: the UI's first History view already has it.
