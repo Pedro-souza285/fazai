@@ -1,8 +1,10 @@
-// Package config stores fazai's settings and history under the XDG directories.
-// Settings live in $XDG_CONFIG_HOME/fazai/settings.json (default ~/.config); history will
-// live under $XDG_DATA_HOME/fazai (M3). Files are 0600 inside 0700 directories, and writes
-// go through a temp file + rename: a symlinked settings.json is replaced, never written
-// through, and a crash never leaves a half-written file.
+// Package config stores fazai's settings under the XDG config directory
+// ($XDG_CONFIG_HOME/fazai/settings.json, default ~/.config; M3 adds history under
+// XDG_STATE_HOME). Files are 0600 inside a 0700 directory, and writes go through a temp
+// file + rename: a symlinked settings.json is replaced, never written through, and a crash
+// never leaves a half-written file. Loads never follow symlinks, so a symlink, FIFO or
+// other non-regular settings.json is rejected instead of blocking or escaping the config
+// directory.
 package config
 
 import (
@@ -14,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"unicode"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -27,27 +30,21 @@ const maxSettingsSize = 1 << 20
 // Dirs overrides the directories a Store uses. An empty field resolves to its XDG default.
 type Dirs struct {
 	Config string // settings; default $XDG_CONFIG_HOME/fazai or ~/.config/fazai
-	Data   string // history (from M3); default $XDG_DATA_HOME/fazai or ~/.local/share/fazai
 }
 
 // Store keeps fazai's on-disk state.
 type Store struct {
 	configDir string
-	dataDir   string
 }
 
-// New resolves dirs to the directories the Store will use. Injected dirs must be absolute;
-// relative XDG environment values are ignored, as the spec requires.
+// New resolves dirs to the directories the Store will use. An injected dir must be
+// absolute; a relative XDG environment value is ignored, as the spec requires.
 func New(dirs Dirs) (*Store, error) {
 	cfg, err := xdgDir(dirs.Config, "XDG_CONFIG_HOME", ".config")
 	if err != nil {
 		return nil, err
 	}
-	data, err := xdgDir(dirs.Data, "XDG_DATA_HOME", filepath.Join(".local", "share"))
-	if err != nil {
-		return nil, err
-	}
-	return &Store{configDir: cfg, dataDir: data}, nil
+	return &Store{configDir: cfg}, nil
 }
 
 func xdgDir(injected, env, fallback string) (string, error) {
@@ -73,9 +70,10 @@ func (s *Store) SettingsPath() string {
 }
 
 // LoadSettings reads settings.json, applying each present field over core.DefaultSettings:
-// explicit false and zero values are kept, omitted fields stay at their defaults. A missing
-// file yields the defaults. A malformed or invalid file yields the defaults plus an error
-// naming the file and the problem.
+// explicit false and zero values are kept, omitted fields stay at their defaults, and
+// unknown fields are ignored so newer versions' settings still load. A missing file yields
+// the defaults. A malformed or invalid file yields the defaults plus an error naming the
+// file and the problem.
 func (s *Store) LoadSettings() (core.Settings, error) {
 	path := s.SettingsPath()
 	data, err := readSettingsFile(path)
@@ -95,26 +93,34 @@ func (s *Store) LoadSettings() (core.Settings, error) {
 	return set, nil
 }
 
-// readSettingsFile reads path after checking it cannot block or exhaust memory: the target
-// must be a regular file (a symlink is resolved once) bounded by maxSettingsSize.
+// readSettingsFile reads path without following symlinks and without ever blocking:
+// O_NOFOLLOW rejects a symlinked settings.json outright, O_NONBLOCK keeps a FIFO open from
+// waiting on a writer, and the regular-file check plus the bounded reader keep races and
+// growth from escaping the size cap.
 func readSettingsFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("config: %s is a symlink", path)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		if info, err = os.Stat(path); err != nil {
-			// %v, not %w: a dangling symlink is a broken config, not a missing file.
-			return nil, fmt.Errorf("config: %s is a dangling symlink: %v", path, err)
-		}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("config: %s is not a regular file", path)
 	}
-	if info.Size() > maxSettingsSize {
-		return nil, fmt.Errorf("config: %s is too large (%d bytes, limit %d)", path, info.Size(), maxSettingsSize)
+	data, err := io.ReadAll(io.LimitReader(f, maxSettingsSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
-	return os.ReadFile(path)
+	if len(data) > maxSettingsSize {
+		return nil, fmt.Errorf("config: %s is too large (limit %d bytes)", path, maxSettingsSize)
+	}
+	return data, nil
 }
 
 func decodeSettings(data []byte, set *core.Settings) error {
@@ -124,7 +130,6 @@ func decodeSettings(data []byte, set *core.Settings) error {
 		return errors.New("settings must be a JSON object")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	if err := dec.Decode(set); err != nil {
 		return fmt.Errorf("cannot parse settings: %w", err)
 	}
@@ -153,7 +158,16 @@ func (s *Store) SaveSettings(set core.Settings) error {
 	if err := os.MkdirAll(s.configDir, 0o700); err != nil {
 		return fmt.Errorf("config: create settings dir: %w", err)
 	}
-	if err := os.Chmod(s.configDir, 0o700); err != nil {
+	info, err := os.Lstat(s.configDir)
+	if err != nil {
+		return fmt.Errorf("config: stat settings dir: %w", err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		// The user pointed the dir elsewhere on purpose; writes may follow, but chmod must
+		// not retarget the link's destination.
+	} else if !info.IsDir() {
+		return fmt.Errorf("config: %s is not a directory", s.configDir)
+	} else if err := os.Chmod(s.configDir, 0o700); err != nil {
 		return fmt.Errorf("config: secure settings dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(s.configDir, ".settings-*.tmp")
@@ -219,20 +233,18 @@ func Validate(s core.Settings) error {
 	default:
 		return fmt.Errorf("config: hud_edge %q is not top or bottom", s.HUDEdge)
 	}
-	if err := checkToken("model", s.Model, 128); err != nil {
+	if err := checkNoJunk("model", s.Model, true); err != nil {
 		return err
 	}
-	return checkToken("language", s.Language, 35)
+	return checkNoJunk("language", s.Language, false)
 }
 
-// checkToken bounds a free-form hint and keeps whitespace and control characters out of
-// values that are passed on command lines and prompts.
-func checkToken(field, v string, max int) error {
-	if len(v) > max {
-		return fmt.Errorf("config: %s is too long (%d chars, limit %d)", field, len(v), max)
-	}
+// checkNoJunk keeps control characters out of values that are passed to command lines,
+// prompts and APIs. rejectSpace additionally forbids whitespace (model names never have
+// any); language hints may legitimately contain spaces.
+func checkNoJunk(field, v string, rejectSpace bool) error {
 	for _, r := range v {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsControl(r) || (rejectSpace && unicode.IsSpace(r)) {
 			return fmt.Errorf("config: %s %q contains whitespace or control characters", field, v)
 		}
 	}

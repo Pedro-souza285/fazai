@@ -14,7 +14,7 @@ import (
 func newStore(t *testing.T) (*Store, string) {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := New(Dirs{Config: filepath.Join(dir, "cfg"), Data: filepath.Join(dir, "data")})
+	st, err := New(Dirs{Config: filepath.Join(dir, "cfg")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +76,37 @@ func TestLoadPartialMergesOverDefaultsAndKeepsExplicitZero(t *testing.T) {
 	want.ShowOverlay = false  // explicit false must not snap back to the default true
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestLoadIgnoresUnknownFields(t *testing.T) {
+	st, _ := newStore(t)
+	writeSettings(t, st, `{
+		"model": "opus",
+		"aprovals": "nonsense",
+		"future_field": {"nested": [1, 2]},
+		"another": null
+	}`)
+	got, err := st.LoadSettings()
+	if err != nil {
+		t.Fatalf("unknown fields must load for compatibility: %v", err)
+	}
+	want := core.DefaultSettings()
+	want.Model = "opus"
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestLoadLanguageWithSpaces(t *testing.T) {
+	st, _ := newStore(t)
+	writeSettings(t, st, `{"language": "portuguese brazil"}`)
+	got, err := st.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Language != "portuguese brazil" {
+		t.Fatalf("got language %q", got.Language)
 	}
 }
 
@@ -175,10 +206,9 @@ func TestSaveDoesNotWriteThroughSymlink(t *testing.T) {
 	}
 }
 
-func TestLoadThroughSymlink(t *testing.T) {
+func TestLoadRejectsSymlink(t *testing.T) {
 	st, _ := newStore(t)
-	dir := t.TempDir()
-	target := filepath.Join(dir, "real.json")
+	target := filepath.Join(t.TempDir(), "real.json")
 	if err := os.WriteFile(target, []byte(`{"hud_edge": "bottom"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -189,11 +219,42 @@ func TestLoadThroughSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := st.LoadSettings()
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("want symlink rejection, got err %v", err)
+	}
+	if got != core.DefaultSettings() {
+		t.Fatalf("on error settings must be defaults, got %+v", got)
+	}
+}
+
+func TestSaveThroughSymlinkedConfigDirKeepsTargetPerms(t *testing.T) {
+	// A user may link the fazai dir into a dotfiles repo: writes follow the link, but the
+	// private-mode chmod must not retarget the linked directory.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles-fazai")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "cfg")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	st, err := New(Dirs{Config: link})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.HUDEdge != "bottom" || got.Approvals != core.ApproveConsequential {
-		t.Fatalf("got %+v", got)
+	if err := st.SaveSettings(core.DefaultSettings()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("symlinked dir mode changed to %v; chmod must not follow the link", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(target, settingsFile)); err != nil {
+		t.Fatalf("settings should land inside the linked dir: %v", err)
 	}
 }
 
@@ -206,7 +267,6 @@ func TestLoadMalformed(t *testing.T) {
 		"scalar":          `"just a string"`,
 		"trailing":        `{"model": "a"} {"model": "b"}`,
 		"wrong type":      `{"approvals": 7, "need_takeover": "yes"}`,
-		"unknown field":   `{"aprovals": "nothing"}`,
 		"bad approvals":   `{"approvals": "sometimes"}`,
 		"empty approvals": `{"approvals": ""}`,
 		"bad effort":      `{"effort": "ludicrous"}`,
@@ -239,19 +299,6 @@ func TestLoadTooLarge(t *testing.T) {
 	writeSettings(t, st, `{"model": "x"}`+strings.Repeat(" ", maxSettingsSize))
 	if _, err := st.LoadSettings(); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("want too-large error, got %v", err)
-	}
-}
-
-func TestLoadDanglingSymlink(t *testing.T) {
-	st, _ := newStore(t)
-	if err := os.MkdirAll(filepath.Dir(st.SettingsPath()), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(filepath.Join(t.TempDir(), "gone.json"), st.SettingsPath()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.LoadSettings(); err == nil || !strings.Contains(err.Error(), "dangling symlink") {
-		t.Fatalf("want dangling-symlink error, got %v", err)
 	}
 }
 
@@ -291,10 +338,13 @@ func TestSaveFailureLeavesNoTempFile(t *testing.T) {
 }
 
 func TestSaveFailureReadOnlyParent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores permission bits")
+	}
 	// cfgDir does not exist and its parent refuses writes, so MkdirAll fails.
 	parent := t.TempDir()
 	cfgDir := filepath.Join(parent, "cfg")
-	st, err := New(Dirs{Config: cfgDir, Data: t.TempDir()})
+	st, err := New(Dirs{Config: cfgDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +401,7 @@ func TestNewDirsResolution(t *testing.T) {
 		t.Fatal("a relative injected dir must be rejected")
 	}
 	abs := t.TempDir()
-	st, err := New(Dirs{Config: abs, Data: abs})
+	st, err := New(Dirs{Config: abs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +413,6 @@ func TestNewDirsResolution(t *testing.T) {
 func TestNewXDGEnv(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)
-	t.Setenv("XDG_DATA_HOME", xdg)
 	st, err := New(Dirs{})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +426,6 @@ func TestNewXDGEnv(t *testing.T) {
 func TestNewRelativeXDGEnvFallsBackToHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", "not-absolute")
-	t.Setenv("XDG_DATA_HOME", "also-not-absolute")
 	t.Setenv("HOME", home)
 	st, err := New(Dirs{})
 	if err != nil {
@@ -391,7 +439,6 @@ func TestNewRelativeXDGEnvFallsBackToHome(t *testing.T) {
 
 func TestNewNoHome(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("HOME", "")
 	if _, err := New(Dirs{}); err == nil {
 		t.Fatal("resolving with neither XDG nor HOME must fail")
@@ -405,7 +452,7 @@ func TestValidate(t *testing.T) {
 	}
 	ok.Effort = "xhigh"
 	ok.Model = "claude-sonnet-4-5"
-	ok.Language = "pt-BR"
+	ok.Language = "portuguese brazil"
 	ok.HUDEdge = "bottom"
 	if err := Validate(ok); err != nil {
 		t.Fatalf("valid settings rejected: %v", err)
@@ -416,8 +463,8 @@ func TestValidate(t *testing.T) {
 		func(s *core.Settings) { s.ContinueWithin = -time.Second },
 		func(s *core.Settings) { s.HUDEdge = "side" },
 		func(s *core.Settings) { s.Model = "a b" },
-		func(s *core.Settings) { s.Language = "en\t" },
-		func(s *core.Settings) { s.Model = strings.Repeat("x", 200) },
+		func(s *core.Settings) { s.Model = "x\ny" },
+		func(s *core.Settings) { s.Language = "en\x01US" },
 	}
 	for i, bad := range bads {
 		s := core.DefaultSettings()
