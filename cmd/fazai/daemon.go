@@ -169,11 +169,17 @@ func (*headlessUI) Run(ctx context.Context, ctl core.Controller) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
 			if core.Droppable(ev.Kind) {
 				continue
 			}
-			b, _ := json.Marshal(ev)
+			b, err := json.Marshal(ev)
+			if err != nil {
+				b, _ = json.Marshal(map[string]string{"Kind": "log_error", "Event": string(ev.Kind), "Error": err.Error()})
+			}
 			fmt.Fprintln(os.Stderr, string(b))
 		}
 	}
