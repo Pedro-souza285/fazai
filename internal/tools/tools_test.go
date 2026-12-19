@@ -108,10 +108,11 @@ func (o ordInput) Type(ctx context.Context, text string) error {
 }
 func (o ordInput) ReleaseAll(ctx context.Context) error { return o.inner.ReleaseAll(ctx) }
 
-// blockScreen holds Capture until gate closes (or ctx is canceled); ready fires once Capture is
-// entered, so tests can interleave Reset/cancel with an in-flight capture.
+// blockScreen holds Capture until gate closes; it is deliberately noncooperative — it ignores
+// ctx and always returns a real capture — so a cancel mid-capture can only be caught by the
+// production checks after Capture returns. ready fires once Capture is entered.
 type blockScreen struct {
-	inner desktop.Screen
+	inner *fake.Screen
 	ready chan struct{}
 	gate  chan struct{}
 }
@@ -125,12 +126,8 @@ func (b blockScreen) Capture(ctx context.Context, name string) (desktop.Capture,
 	default:
 		close(b.ready)
 	}
-	select {
-	case <-b.gate:
-		return b.inner.Capture(ctx, name)
-	case <-ctx.Done():
-		return desktop.Capture{}, ctx.Err()
-	}
+	<-b.gate
+	return b.inner.Capture(ctx, name)
 }
 
 type deps struct {
@@ -808,7 +805,8 @@ func TestResetDuringBlockedCapture(t *testing.T) {
 
 func TestCancelDuringBlockedCapture(t *testing.T) {
 	r := &rec{}
-	bs := blockScreen{inner: &fake.Screen{}, ready: make(chan struct{}), gate: make(chan struct{})}
+	fs := &fake.Screen{}
+	bs := blockScreen{inner: fs, ready: make(chan struct{}), gate: make(chan struct{})}
 	reg, err := New(Dependencies{Screen: bs, Input: &fake.Input{}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
 	if err != nil {
 		t.Fatal(err)
@@ -818,15 +816,27 @@ func TestCancelDuringBlockedCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
+	type outcome struct {
+		res mcp.CallResult
+		err error
+	}
+	done := make(chan outcome, 1)
 	go func() {
-		_, err := p.Run(ctx)
-		done <- err
+		res, err := p.Run(ctx)
+		done <- outcome{res, err}
 	}()
 	<-bs.ready
 	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("want cancellation error from capture")
+	close(bs.gate) // the noncooperative capture still completes with a real image
+	o := <-done
+	if o.err == nil {
+		t.Fatal("want cancellation error after capture")
+	}
+	if len(o.res.Content) != 0 {
+		t.Fatalf("canceled run must not return an image, got %d blocks", len(o.res.Content))
+	}
+	if fs.Shots != 1 {
+		t.Fatalf("capture should have run once, ran %d times", fs.Shots)
 	}
 	if _, err := reg.Prepare(context.Background(), "click", json.RawMessage(`{"x":1,"y":1}`)); err == nil {
 		t.Fatal("canceled capture must not populate the map")
@@ -930,11 +940,12 @@ func TestFocusUntitledWindow(t *testing.T) {
 }
 
 // Odd physical sizes must not sample outside the source: the last row/column of a solid image
-// keeps its color (a previous version darkened the edge).
+// keeps its color. 1281x600 physical scales to 1280x600; the old formula's overshoot darkened
+// the bottom edge to ~129, so >200 discriminates.
 func TestOddSizeScalingEdge(t *testing.T) {
 	r := &rec{}
 	scr := &fake.Screen{Layout: []desktop.Output{
-		{Name: "odd", Logical: desktop.Rect{X: 0, Y: 0, W: 641, H: 361}, Scale: 2, Focused: true},
+		{Name: "odd", Logical: desktop.Rect{X: 0, Y: 0, W: 1281, H: 600}, Scale: 1, Focused: true},
 	}}
 	reg, err := New(Dependencies{Screen: scr, Input: &fake.Input{Layout: scr.Layout}, Overlay: recOverlay{r: r}, Windows: fake.NewWindows()})
 	if err != nil {
@@ -953,13 +964,34 @@ func TestOddSizeScalingEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := img.Bounds(); got.Dx() != 1280 || got.Dy() != 721 {
-		t.Fatalf("image %v, want 1280x721", got)
+	if got := img.Bounds(); got.Dx() != 1280 || got.Dy() != 600 {
+		t.Fatalf("image %v, want 1280x600", got)
 	}
-	for _, pt := range [][2]int{{1279, 720}, {1279, 0}, {0, 720}} {
+	for _, pt := range [][2]int{{1279, 599}, {1279, 0}, {0, 599}} {
 		cr, cg, cb, _ := img.At(pt[0], pt[1]).RGBA()
 		if cr>>8 < 200 || cg>>8 < 200 || cb>>8 < 200 {
 			t.Fatalf("edge pixel %v too dark: %d,%d,%d", pt, cr>>8, cg>>8, cb>>8)
+		}
+	}
+}
+
+// Direct scaleDown on a solid 1281x600 image: the bottom edge must stay exactly the source color.
+func TestScaleDownEdgeExact(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 1281, 600))
+	for i := range src.Pix {
+		src.Pix[i] = 0xf4
+	}
+	dst, err := scaleDown(context.Background(), src, 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dst.Bounds().Dx() != 1280 || dst.Bounds().Dy() != 600 {
+		t.Fatalf("size %v, want 1280x600", dst.Bounds())
+	}
+	for _, pt := range [][2]int{{1279, 599}, {0, 599}, {1279, 0}} {
+		c := dst.RGBAAt(pt[0], pt[1])
+		if c.R != 0xf4 || c.G != 0xf4 || c.B != 0xf4 || c.A != 0xf4 {
+			t.Fatalf("edge pixel %v = %v, want solid 0xf4", pt, c)
 		}
 	}
 }
