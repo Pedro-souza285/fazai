@@ -26,7 +26,8 @@ type canvasWindow struct {
 	s       surface
 	reg     *capture.Surface
 	tick    func(micros int64)
-	mapped  bool // between the map and unmap signals
+	mapHook func() // the set's map hook
+	mapped  bool   // between the map and unmap signals
 	ticking bool
 	untick  func()
 	dead    bool
@@ -36,7 +37,7 @@ var _ window = (*canvasWindow)(nil)
 
 // newCanvasWindow registers s with coord. On failure s is destroyed: nothing is left behind.
 func newCanvasWindow(s surface, coord *capture.Coordinator, h hooks) (*canvasWindow, error) {
-	w := &canvasWindow{s: s, tick: h.tick}
+	w := &canvasWindow{s: s, tick: h.tick, mapHook: h.mapped}
 	reg, err := coord.RegisterSurface(w.apply)
 	if err != nil {
 		s.destroy()
@@ -92,13 +93,15 @@ func (w *canvasWindow) onRealize() {
 	}
 }
 
-// onMap resumes ticks.
+// onMap resumes ticks and reports the map: a newly mapped layer surface stacks above every
+// surface already on its layer, the HUD included.
 func (w *canvasWindow) onMap() {
 	if w.dead {
 		return
 	}
 	w.mapped = true
 	w.syncTick()
+	w.mapHook()
 }
 
 func (w *canvasWindow) onUnmap() {

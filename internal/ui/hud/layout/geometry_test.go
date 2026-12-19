@@ -92,3 +92,46 @@ func TestRoundOutCoversTheCapsule(t *testing.T) {
 		}
 	}
 }
+
+func TestOnMonitorPlacesTheRegionAgainstItsEdge(t *testing.T) {
+	// A 288×76 top window: the capsule sits 12 down and 24 in, as Pad puts it.
+	top := layout.Rect{X: 24, Y: style.HUDMarginTop, W: 240, H: 40}
+	bottom := layout.Rect{X: 24, Y: layout.ShadowPad, W: 240, H: 40}
+	for _, tc := range []struct {
+		name           string
+		edge           layout.Edge
+		monW, monH     int
+		winW, winH     int
+		r, want        layout.Rect
+		wantCentreDiff int
+	}{
+		{"top", layout.EdgeTop, 1920, 1080, 288, 76, top, layout.Rect{X: 816 + 24, Y: style.HUDMarginTop, W: 240, H: 40}, 0},
+		{"bottom", layout.EdgeBottom, 1920, 1080, 288, 88, bottom, layout.Rect{X: 816 + 24, Y: 1080 - 88 + layout.ShadowPad, W: 240, H: 40}, 0},
+		// An odd gap rounds toward the left edge.
+		{"odd gap", layout.EdgeTop, 1921, 1080, 288, 76, top, layout.Rect{X: 816 + 24, Y: style.HUDMarginTop, W: 240, H: 40}, 1},
+		// A window wider than its monitor hangs over both sides.
+		{"overhang", layout.EdgeBottom, 200, 100, 288, 88, bottom, layout.Rect{X: -44 + 24, Y: 100 - 88 + layout.ShadowPad, W: 240, H: 40}, 0},
+		// A morph mid-way: the region is no longer where Pad put it, and is used as given.
+		{"morphing", layout.EdgeTop, 1280, 720, 600, 300, layout.Rect{X: 37, Y: 12, W: 526, H: 211}, layout.Rect{X: 340 + 37, Y: 12, W: 526, H: 211}, 0},
+	} {
+		got := layout.OnMonitor(tc.edge, tc.monW, tc.monH, tc.winW, tc.winH, tc.r)
+		if got != tc.want {
+			t.Errorf("%s: OnMonitor = %+v, want %+v", tc.name, got, tc.want)
+		}
+		// The capsule's centre is the monitor's (up to the rounding) whenever the region is
+		// centred in its window.
+		if tc.r.X*2+tc.r.W == tc.winW {
+			if d := tc.monW - (2*got.X + got.W); d != tc.wantCentreDiff {
+				t.Errorf("%s: centre off by %d half-pixels, want %d", tc.name, d, tc.wantCentreDiff)
+			}
+		}
+	}
+	for _, bad := range [][4]int{{0, 1080, 288, 76}, {1920, 0, 288, 76}, {1920, 1080, 0, 76}, {1920, 1080, 288, -1}} {
+		if got := layout.OnMonitor(layout.EdgeTop, bad[0], bad[1], bad[2], bad[3], top); !got.Empty() {
+			t.Errorf("OnMonitor sizes %v = %+v, want empty", bad, got)
+		}
+	}
+	if got := layout.OnMonitor(layout.EdgeTop, 1920, 1080, 288, 76, layout.Rect{X: 5, Y: 5}); !got.Empty() {
+		t.Errorf("an empty region placed as %+v", got)
+	}
+}

@@ -157,6 +157,7 @@ type windowTest struct {
 	s     *fakeSurface
 	w     *canvasWindow
 	ticks []int64
+	maps  int
 }
 
 func newWindowTest(t *testing.T) *windowTest {
@@ -169,7 +170,10 @@ func newWindowTest(t *testing.T) *windowTest {
 	t.Cleanup(coord.Close)
 	wt.coord = coord
 	wt.s = &fakeSurface{t: t}
-	w, err := newCanvasWindow(wt.s, coord, hooks{tick: func(us int64) { wt.ticks = append(wt.ticks, us) }})
+	w, err := newCanvasWindow(wt.s, coord, hooks{
+		tick:   func(us int64) { wt.ticks = append(wt.ticks, us) },
+		mapped: func() { wt.maps++ },
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,4 +371,33 @@ func TestWindowQueueDraw(t *testing.T) {
 	if wt.s.draws != 1 {
 		t.Fatalf("draws %d, want 1", wt.s.draws)
 	}
+}
+
+// Every map is reported, the restore after each capture included, because every map stacks
+// the canvas above the HUD; a hide, and anything after destroy, is not.
+func TestWindowReportsEveryMap(t *testing.T) {
+	wt := newWindowTest(t)
+	check := func(when string, want int) {
+		t.Helper()
+		if wt.maps != want {
+			t.Fatalf("%s: %d maps reported, want %d", when, wt.maps, want)
+		}
+	}
+	wt.show(true)
+	check("first show", 1)
+	wt.show(true)
+	check("shown again while mapped", 1)
+	for i := range 3 {
+		release := wt.hold()
+		check("hidden for a capture", 1+i)
+		release()
+		check("restored after a capture", 2+i)
+	}
+	wt.show(false)
+	check("hidden", 4)
+	wt.show(true)
+	check("shown again", 5)
+	wt.w.destroy()
+	wt.w.onMap()
+	check("map after destroy", 5)
 }

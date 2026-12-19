@@ -38,10 +38,12 @@ type surfaceOverlay struct {
 	// setting change is dropped on the GTK thread after its id was returned.
 	drawable atomic.Bool
 
-	// The overlay's clock, GLib monotonic clock and timeout; unit tests replace them before Run.
+	// The overlay's clock, GLib monotonic clock, timeout and next-iteration call; unit tests
+	// replace them before Run.
 	now   func() time.Time
 	mono  func() int64
 	after afterFunc
+	soon  afterFunc
 
 	// GTK main thread only, from attach on.
 	host      *overlayHost
@@ -59,6 +61,7 @@ func newSurfaceOverlay(post func(fn func()) bool, dispatch capture.Dispatch, syn
 		now:     time.Now,
 		mono:    glibMonotonic,
 		after:   glibAfter,
+		soon:    glibAfter,
 	}
 	// Until activation reads the settings, calls are accepted and buffered.
 	s.drawable.Store(err == nil)
@@ -73,7 +76,7 @@ func (s *surfaceOverlay) Coordinator() *capture.Coordinator { return s.coord }
 // on the GTK main thread at activation, before the dispatcher starts, so buffered calls find
 // the host. A canvas failure is a warning: the HUD and captures keep working without overlay.
 func (s *surfaceOverlay) attach(newCanvases canvasFactory, show bool) {
-	h := newOverlayHost(s.now, s.mono, s.after)
+	h := newOverlayHost(s.now, s.mono, s.after, s.soon)
 	set, err := newCanvases(h.paint, h.callbacks())
 	if err != nil {
 		slog.Warn("ui: overlay unavailable, annotations and click markers are off", "err", err)
@@ -84,6 +87,10 @@ func (s *surfaceOverlay) attach(newCanvases canvasFactory, show bool) {
 	h.attach(set)
 	s.SetShowOverlay(show)
 }
+
+// bindHUD lets the overlay keep clear of the HUD and stacked below it. It runs on the GTK
+// main thread after attach and before the HUD first shows.
+func (s *surfaceOverlay) bindHUD(t hudTracker) { s.host.bindHUD(t) }
 
 // SetShowOverlay applies Settings.ShowOverlay on the GTK main thread after activation. Off
 // clears what is drawn and makes Annotate report the overlay as unavailable. Without canvases

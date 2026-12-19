@@ -6,9 +6,12 @@ system and goldens (MIT); part B owns this file and may refine it.
 
 ## Surfaces
 
-- **HUD capsule** (layer-shell, overlay layer, top-center of the focused output, 12 px from the
-  edge; bottom option 24 px). Always dark, whatever the theme. Never takes keyboard focus unless
-  the user opens the text field or an approval is pending (then on-demand).
+- **HUD capsule** (layer-shell, overlay layer, top-center of the focused output, exclusive zone
+  -1, exactly 12 px from the output edge, bottom option 24 px). A bar on that edge sits under the
+  capsule. Always dark, whatever the theme. Never takes keyboard focus unless the user opens the
+  text field or an approval is pending (then on-demand). The capsule maps again whenever a canvas
+  maps after it, so it stays above the overlay canvas, and every canvas keeps the capsule and an
+  8 px margin around it free of dim, shapes and pulses.
 - **Overlay canvas** (layer-shell, overlay layer, one per output, anchored to all edges,
   exclusive zone -1, empty input region = click-through, no keyboard). Draws click pulses and
   annotations. Hidden completely during screenshots.

@@ -13,6 +13,7 @@ import (
 	"github.com/diamondburned/gotk4/pkg/pango"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/ui/scene"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
@@ -94,7 +95,9 @@ type Painter struct {
 	fonts *pango.Context
 	font  *pango.FontDescription
 
-	// The inputs the current layer was built from; ok is false until a build succeeds.
+	// The inputs the current layer was built from; ok is false until a build succeeds and
+	// guards the cache. width × height is the output size from the last Update with a valid
+	// geometry, kept through a failed build for the clip that rings still paint under.
 	list          *scene.DrawList
 	width, height float64
 	scale         float64
@@ -106,6 +109,12 @@ type Painter struct {
 	layer  *cairo.Surface
 	lx, ly float64
 	inv    float64
+
+	// cut is the area kept clear of everything drawn, as SetExclude last gave it. clip is cut
+	// intersected with the output, ready for Paint, and clipping says it has area.
+	cut      rect
+	clip     rect
+	clipping bool
 }
 
 // NewPainter returns a Painter with nothing to draw.
@@ -141,38 +150,83 @@ func (p *Painter) Update(list *scene.DrawList, width, height, scale float64) err
 		width*scale > maxLayerSide || height*scale > maxLayerSide {
 		return ErrLayerSize
 	}
+	if width != p.width || height != p.height {
+		p.width, p.height = width, height
+		p.reclip()
+	}
 	layer, lx, ly, err := p.build(list, width, height, scale)
 	if err != nil {
 		return err
 	}
 	p.layer, p.lx, p.ly, p.inv = layer, lx, ly, inv
-	p.list, p.width, p.height, p.scale, p.ok = list, width, height, scale, true
+	p.list, p.scale, p.ok = list, scale, true
 	return nil
 }
 
 // Static reports whether the painter has static content to draw.
 func (p *Painter) Static() bool { return p.layer != nil }
 
+// SetExclude sets the area, in output logical px, that Paint leaves untouched: static layer
+// and rings alike. The HUD's capsule and its margin go here when it is on this output, so
+// neither the dim nor a shape covers it whatever order the compositor stacks them in. An empty
+// r excludes nothing. The static layer is kept: the area is clipped out at paint time. It
+// reports whether the area changed, and so whether the canvas needs a redraw.
+func (p *Painter) SetExclude(r desktop.Rect) bool {
+	c := rect{x: r.X, y: r.Y, w: r.W, h: r.H}
+	if !(c.w > 0 && c.h > 0) {
+		c = rect{}
+	}
+	if c == p.cut {
+		return false
+	}
+	p.cut = c
+	p.reclip()
+	return true
+}
+
+// reclip intersects the excluded area with the output, so the even-odd clip never reaches
+// past the output and a cut wholly off it clips nothing.
+func (p *Painter) reclip() {
+	x0, y0 := math.Max(p.cut.x, 0), math.Max(p.cut.y, 0)
+	x1, y1 := math.Min(p.cut.x+p.cut.w, p.width), math.Min(p.cut.y+p.cut.h, p.height)
+	p.clipping = p.cut.w > 0 && x1 > x0 && y1 > y0
+	p.clip = rect{}
+	if p.clipping {
+		p.clip = rect{x: x0, y: y0, w: x1 - x0, h: y1 - y0}
+	}
+}
+
 // Paint draws the prepared static layer, then rings on top, into cr, whose user space is the
-// output's logical space. It only reads prepared state: no allocation, measurement or layout.
-// rings are surface-local samples for this frame, as scene.Model.Rings returns them.
+// output's logical space, leaving the excluded area untouched. It only reads prepared state:
+// no allocation, measurement or layout. rings are surface-local samples for this frame, as
+// scene.Model.Rings returns them.
 func (p *Painter) Paint(cr *cairo.Context, rings []scene.Ring) {
+	if p.layer == nil && len(rings) == 0 {
+		return
+	}
+	cr.Save()
+	if p.clipping {
+		// The output with the excluded area inside it: under the even-odd rule, the clip is
+		// the output minus that area.
+		cr.NewPath()
+		cr.Rectangle(0, 0, p.width, p.height)
+		cr.Rectangle(p.clip.x, p.clip.y, p.clip.w, p.clip.h)
+		cr.SetFillRule(cairo.FillRuleEvenOdd)
+		cr.Clip()
+	}
+	cr.SetOperator(cairo.OperatorOver)
 	if p.layer != nil {
 		cr.Save()
-		cr.SetOperator(cairo.OperatorOver)
 		cr.Scale(p.inv, p.inv)
 		cr.SetSourceSurface(p.layer, p.lx, p.ly)
 		cr.Paint()
 		cr.Restore()
 	}
-	if len(rings) == 0 {
-		return
-	}
-	cr.Save()
-	cr.SetOperator(cairo.OperatorOver)
-	cr.SetLineCap(cairo.LineCapRound)
-	for _, r := range rings {
-		paintRing(cr, r)
+	if len(rings) > 0 {
+		cr.SetLineCap(cairo.LineCapRound)
+		for _, r := range rings {
+			paintRing(cr, r)
+		}
 	}
 	cr.Restore()
 }

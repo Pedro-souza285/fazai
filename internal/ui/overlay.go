@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/diamondburned/gotk4/pkg/cairo"
+	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -19,6 +20,8 @@ type canvasSet interface {
 	SetVisible(key string, on bool) error
 	SetTicking(key string, on bool)
 	QueueDraw(key string)
+	// MonitorKey names the output of a GDK monitor, by identity.
+	MonitorKey(m *gdk.Monitor) (string, bool)
 	Close()
 }
 
@@ -47,6 +50,8 @@ func (noCanvases) SetVisible(string, bool) error { return nil }
 func (noCanvases) SetTicking(string, bool)       {}
 func (noCanvases) QueueDraw(string)              {}
 func (noCanvases) Close()                        {}
+
+func (noCanvases) MonitorKey(*gdk.Monitor) (string, bool) { return "", false }
 
 // outputState is everything the host keeps for one output.
 type outputState struct {
@@ -92,9 +97,11 @@ type overlayHost struct {
 
 	due    time.Time // deadline of the armed timeout, zero when none
 	cancel func()
+
+	stack hudStack // keeping clear of the HUD, see overlay_stack.go
 }
 
-func newOverlayHost(now func() time.Time, mono func() int64, after afterFunc) *overlayHost {
+func newOverlayHost(now func() time.Time, mono func() int64, after, soon afterFunc) *overlayHost {
 	return &overlayHost{
 		model:    scene.New(),
 		outs:     make(map[string]*outputState),
@@ -102,12 +109,13 @@ func newOverlayHost(now func() time.Time, mono func() int64, after afterFunc) *o
 		after:    after,
 		base:     now(),
 		baseMono: mono(),
+		stack:    hudStack{soon: soon},
 	}
 }
 
 // callbacks are the canvas set's hooks into the host.
 func (h *overlayHost) callbacks() canvas.Callbacks {
-	return canvas.Callbacks{Tick: h.frame, Changed: h.layout}
+	return canvas.Callbacks{Tick: h.frame, Changed: h.layout, Mapped: h.canvasMapped}
 }
 
 // attach takes the canvas set and its first output layout.
@@ -192,6 +200,8 @@ func (h *overlayHost) layout(outs []desktop.Output) {
 			delete(h.outs, name)
 		}
 	}
+	// New painters start with nothing excluded, and the HUD's monitor may have come or gone.
+	h.recut()
 	h.reassert = true
 	h.reconcile(h.now())
 }
@@ -302,6 +312,7 @@ func (h *overlayHost) close() {
 	}
 	h.closed = true
 	h.disarm()
+	h.stack.close()
 	h.set.Close()
 	for _, st := range h.outs {
 		st.painter.Close()

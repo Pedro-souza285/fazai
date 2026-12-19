@@ -19,6 +19,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/core/fake"
 	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/hud"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
@@ -196,6 +197,12 @@ func (h *spyHUD) Close() {
 		surf.Unregister()
 	}
 }
+
+// Track and Raise complete hudSurface. The spy maps no window, so it has nothing to place
+// and nothing to raise.
+func (h *spyHUD) Track(func(hud.Placement), func()) {}
+
+func (h *spyHUD) Raise() bool { return false }
 
 func (h *spyHUD) snapshot() (hudmodel.View, int, string, bool, bool) {
 	h.mu.Lock()

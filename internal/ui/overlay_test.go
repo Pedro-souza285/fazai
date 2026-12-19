@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/diamondburned/gotk4/pkg/cairo"
+	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -103,6 +104,10 @@ type fakeCanvasSet struct {
 	closed  bool
 	// onVisible runs before a visibility change is applied.
 	onVisible func(key string, on bool)
+	// mons names the outputs of GDK monitors, for MonitorKey.
+	mons map[*gdk.Monitor]string
+	// layer, when set, follows the overlay layer's stacking order.
+	layer *layerOrder
 }
 
 type fakeCanvas struct {
@@ -155,7 +160,7 @@ func (f *fakeCanvasSet) SetVisible(key string, on bool) error {
 		if f.coord != nil {
 			surf, err := f.coord.RegisterSurface(func(v bool) {
 				if !w.destroyed {
-					w.mapped = v
+					f.setMapped(key, w, v)
 				}
 			})
 			if err != nil {
@@ -169,9 +174,35 @@ func (f *fakeCanvasSet) SetVisible(key string, on bool) error {
 	if w.surf != nil {
 		w.surf.SetVisible(on)
 	} else {
-		w.mapped = on
+		f.setMapped(key, w, on)
 	}
 	return nil
+}
+
+// setMapped maps or unmaps a window and, like a canvas window, reports each map.
+func (f *fakeCanvasSet) setMapped(key string, w *fakeCanvas, on bool) {
+	was := w.mapped
+	w.mapped = on
+	if on != was && f.layer != nil {
+		f.layer.set(key, on)
+	}
+	if on && !was {
+		if f.cb.Mapped != nil {
+			for _, o := range f.outs {
+				if o.Name == key {
+					f.cb.Mapped(o)
+				}
+			}
+		}
+	}
+}
+
+func (f *fakeCanvasSet) MonitorKey(m *gdk.Monitor) (string, bool) {
+	if f.closed {
+		return "", false
+	}
+	key, ok := f.mons[m]
+	return key, ok && f.has(key)
 }
 
 func (f *fakeCanvasSet) SetTicking(key string, on bool) {
@@ -197,6 +228,9 @@ func (f *fakeCanvasSet) Close() {
 // drop destroys a key's window and forgets its intent, as the set does when a monitor leaves.
 func (f *fakeCanvasSet) drop(key string) {
 	if w := f.wins[key]; w != nil {
+		if w.mapped && f.layer != nil {
+			f.layer.set(key, false)
+		}
 		w.destroyed, w.mapped = true, false
 		w.surf.Unregister()
 		delete(f.wins, key)
@@ -231,10 +265,12 @@ func newTestHost(t *testing.T, outs ...desktop.Output) (*overlayHost, *fakeCanva
 	t.Helper()
 	clk := newFakeClock()
 	timers := &fakeTimers{}
-	h := newOverlayHost(clk.now, func() int64 { return testMono }, timers.after)
+	// Raises are the stacking tests' concern: here they are queued and never run.
+	h := newOverlayHost(clk.now, func() int64 { return testMono }, timers.after, func(time.Duration, func()) func() { return func() {} })
 	set := newFakeCanvasSet(nil, outs...)
 	set.paint, set.cb = h.paint, h.callbacks()
 	h.attach(set)
+	h.bindHUD(&fakeHUD{})
 	h.setShow(true)
 	t.Cleanup(h.close)
 	return h, set, timers, clk
@@ -594,6 +630,15 @@ func newOverlayRig(t *testing.T, st core.Status, outs ...desktop.Output) *overla
 	app.surfaces.now = r.clk.now
 	app.surfaces.mono = func() int64 { return testMono }
 	app.surfaces.after = r.timers.after
+	app.surfaces.soon = func(_ time.Duration, fn func()) func() {
+		cancelled := false
+		loop.schedule(func() {
+			if !cancelled {
+				fn()
+			}
+		})
+		return func() { cancelled = true }
+	}
 	return r
 }
 

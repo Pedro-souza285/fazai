@@ -627,3 +627,76 @@ func TestClose(t *testing.T) {
 		t.Errorf("Changed after Close: %v", r.calls)
 	}
 }
+
+func TestMappedReportsTheOutputAsLastReported(t *testing.T) {
+	p := newFake(t, mon(1, "DP-1", 0, 0, 100, 100, 1), mon(2, "DP-2", 100, 0, 100, 100, 1))
+	var got []desktop.Output
+	s := newSet(p, Callbacks{Mapped: func(o desktop.Output) { got = append(got, o) }})
+	for _, key := range []string{"DP-1", "DP-2"} {
+		if err := s.SetVisible(key, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("Mapped before any window mapped: %v", got)
+	}
+	a, b := p.windows[0], p.windows[1]
+	a.h.mapped()
+	b.h.mapped()
+	a.h.mapped() // a remap after a capture reports again
+	if want := []string{"DP-1", "DP-2", "DP-1"}; !reflect.DeepEqual(names(got), want) {
+		t.Fatalf("mapped = %v, want %v", names(got), want)
+	}
+
+	// A move is reported with the new geometry.
+	p.plug(mon(1, "DP-1", 0, 0, 100, 100, 1), mon(2, "DP-2", 0, 100, 300, 200, 2))
+	b.h.mapped()
+	if last := got[len(got)-1]; last.Name != "DP-2" || last.Logical.W != 300 || last.Scale != 2 {
+		t.Fatalf("mapped after a move = %+v", last)
+	}
+
+	// A window whose monitor left, or of a closed set, reports nothing.
+	n := len(got)
+	p.plug(mon(1, "DP-1", 0, 0, 100, 100, 1))
+	b.h.mapped()
+	s.Close()
+	a.h.mapped()
+	if len(got) != n {
+		t.Fatalf("Mapped after removal or Close: %v", got[n:])
+	}
+}
+
+func TestMappedIsOptional(t *testing.T) {
+	p := newFake(t, mon(1, "DP-1", 0, 0, 100, 100, 1))
+	s := newSet(p, Callbacks{})
+	if err := s.SetVisible("DP-1", true); err != nil {
+		t.Fatal(err)
+	}
+	p.windows[0].h.mapped()
+}
+
+// Keys follow monitor identity: a monitor at the same place under another object is not the
+// one that left, and a monitor with no usable geometry has no key.
+func TestKeyOfFollowsMonitorIdentity(t *testing.T) {
+	p := newFake(t, mon(1, "DP-1", 0, 0, 100, 100, 1), mon(2, "DP-2", 0, 0, 100, 100, 1))
+	s := newSet(p, Callbacks{})
+	for id, want := range map[uintptr]string{1: "DP-1", 2: "DP-2"} {
+		if key, ok := s.keyOf(id); !ok || key != want {
+			t.Errorf("keyOf(%d) = %q, %v; want %q", id, key, ok, want)
+		}
+	}
+	if key, ok := s.keyOf(3); ok {
+		t.Errorf("keyOf an unknown monitor = %q", key)
+	}
+	p.plug(mon(3, "DP-1", 0, 0, 100, 100, 1))
+	if key, ok := s.keyOf(1); ok {
+		t.Errorf("keyOf a monitor that left = %q", key)
+	}
+	if key, ok := s.keyOf(3); !ok || key != "DP-1" {
+		t.Errorf("keyOf the replacement = %q, %v", key, ok)
+	}
+	s.Close()
+	if key, ok := s.keyOf(3); ok {
+		t.Errorf("keyOf after Close = %q", key)
+	}
+}

@@ -644,3 +644,156 @@ func TestPainterClose(t *testing.T) {
 	f.want(t, "ring after Close", 120, 100, ringColor, 1)
 	f.wantClear(t, "static content after Close", 10, 30)
 }
+
+// The excluded area is left untouched by the dim, by shapes and by rings, inside it only.
+func TestPaintExcludeClearsDimShapesAndRings(t *testing.T) {
+	m := sceneList(t, oneOutput,
+		core.Annotation{Kind: core.AnnHighlight, Rect: desktop.Rect{X: 300, Y: 200, W: 50, H: 50}},
+		core.Annotation{Kind: core.AnnRect, Rect: desktop.Rect{X: 100, Y: 20, W: 200, H: 60}},
+	)
+	col := roleColor(scene.ColorAccent)
+	cut := desktop.Rect{X: 120, Y: 0, W: 160, H: 60}
+	ring := []scene.Ring{{X: 200, Y: 40, Radius: 20, Alpha: 1}}
+	for _, scale := range []float64{1, 1.5, 2} {
+		p := newPainter(t)
+		update(t, p, m.List("A"), 400, 300, scale)
+		if !p.SetExclude(cut) {
+			t.Fatal("a new exclusion reported no change")
+		}
+		f := paint(t, p, 400, 300, scale, ring)
+		f.wantClear(t, "dim inside the cut", 200, 10)
+		f.wantClear(t, "shape edge inside the cut", 200, 20)
+		f.wantClear(t, "ring inside the cut", 220, 40)
+		f.want(t, "dim just below the cut", 140, 61, plateColor, dimAlpha)
+		f.want(t, "dim left of the cut", 110, 10, plateColor, dimAlpha)
+		f.want(t, "shape edge outside the cut", 100, 70, col, 1)
+		f.want(t, "dim far from the cut", 20, 290, plateColor, dimAlpha)
+		f.wantClear(t, "highlight hole", 320, 220)
+	}
+}
+
+// Outputs other than the HUD's keep their dim at the same local coordinates: the exclusion is
+// per painter, and clearing it brings the dim back.
+func TestPaintExcludeIsPerPainterAndClears(t *testing.T) {
+	list := &scene.DrawList{Dim: true}
+	hud, other := newPainter(t), newPainter(t)
+	update(t, hud, list, 400, 300, 1)
+	update(t, other, list, 400, 300, 1)
+	cut := desktop.Rect{X: 100, Y: 0, W: 200, H: 60}
+	hud.SetExclude(cut)
+	paint(t, hud, 400, 300, 1, nil).wantClear(t, "HUD output", 200, 30)
+	paint(t, other, 400, 300, 1, nil).want(t, "other output", 200, 30, plateColor, dimAlpha)
+
+	if hud.SetExclude(cut) {
+		t.Error("the same exclusion reported a change")
+	}
+	if !hud.SetExclude(desktop.Rect{}) {
+		t.Error("clearing the exclusion reported no change")
+	}
+	paint(t, hud, 400, 300, 1, nil).want(t, "cleared exclusion", 200, 30, plateColor, dimAlpha)
+	for _, empty := range []desktop.Rect{{X: 10, Y: 10}, {X: 10, Y: 10, W: -5, H: 20}, {W: math.NaN(), H: 10}} {
+		if hud.SetExclude(empty) {
+			t.Errorf("empty exclusion %+v reported a change", empty)
+		}
+	}
+	paint(t, hud, 400, 300, 1, nil).want(t, "after empty exclusions", 200, 30, plateColor, dimAlpha)
+}
+
+// The even-odd clip is the output minus the cut, intersected first: a cut reaching past the
+// output never paints outside it or flips the area beyond it to drawn, and a cut wholly off
+// the output clips nothing.
+func TestPaintExcludeIsIntersectedWithTheOutput(t *testing.T) {
+	list := &scene.DrawList{Dim: true}
+	p := newPainter(t)
+	update(t, p, list, 400, 300, 1)
+
+	p.SetExclude(desktop.Rect{X: -50, Y: 250, W: 200, H: 100}) // over the bottom-left corner
+	f := paint(t, p, 400, 300, 1, nil)
+	f.wantClear(t, "corner inside the cut", 0, 299)
+	f.wantClear(t, "cut inside the output", 149, 251)
+	f.want(t, "right of the cut", 151, 299, plateColor, dimAlpha)
+	f.want(t, "above the cut", 0, 249, plateColor, dimAlpha)
+
+	// Painted on a bigger target, nothing lands past the output: the canvas is the output.
+	surf := cairo.CreateImageSurface(cairo.FormatARGB32, 500, 400)
+	defer surf.Close()
+	cr := cairo.Create(surf)
+	p.Paint(cr, []scene.Ring{{X: 420, Y: 320, Radius: 20, Alpha: 1}})
+	cr.Close()
+	surf.Flush()
+	big := frame{surf: surf, scale: 1}
+	big.wantClear(t, "past the right edge, below the cut", 450, 50)
+	big.wantClear(t, "past the bottom edge", 50, 350)
+	big.wantClear(t, "ring past the corner", 420, 300)
+
+	if !p.SetExclude(desktop.Rect{X: 500, Y: 0, W: 100, H: 100}) {
+		t.Fatal("moving the cut off the output reported no change")
+	}
+	if p.clipping {
+		t.Error("a cut wholly off the output still clips")
+	}
+	paint(t, p, 400, 300, 1, nil).want(t, "cut off the output", 399, 50, plateColor, dimAlpha)
+}
+
+// A resize re-intersects the cut with the new output without rebuilding anything at paint.
+func TestPaintExcludeFollowsResize(t *testing.T) {
+	list := &scene.DrawList{Dim: true}
+	p := newPainter(t)
+	update(t, p, list, 400, 300, 1)
+	p.SetExclude(desktop.Rect{X: 350, Y: 0, W: 100, H: 50})
+	if p.clip != (rect{x: 350, y: 0, w: 50, h: 50}) {
+		t.Fatalf("clip = %+v", p.clip)
+	}
+	update(t, p, list, 800, 300, 1)
+	if p.clip != (rect{x: 350, y: 0, w: 100, h: 50}) {
+		t.Fatalf("clip after growing = %+v", p.clip)
+	}
+	f := paint(t, p, 800, 300, 1, nil)
+	f.wantClear(t, "cut past the old edge", 420, 20)
+	f.want(t, "dim right of the cut", 460, 20, plateColor, dimAlpha)
+}
+
+// Moving the cut, as a morphing HUD does every frame, never rebuilds the static layer, and
+// overlapping highlight holes stay one union under it.
+func TestPaintExcludeKeepsTheLayer(t *testing.T) {
+	list := &scene.DrawList{Output: "A", Scale: 1, Dim: true, Holes: []desktop.Rect{
+		{X: 100, Y: 100, W: 100, H: 100},
+		{X: 150, Y: 150, W: 100, H: 100},
+	}}
+	p := newPainter(t)
+	update(t, p, list, 400, 300, 1)
+	layer := p.layer
+	for i := range 20 {
+		p.SetExclude(desktop.Rect{X: float64(160 + i), Y: 0, W: float64(80 + 2*i), H: float64(40 + i)})
+		update(t, p, list, 400, 300, 1)
+		paint(t, p, 400, 300, 1, nil)
+	}
+	if p.layer != layer {
+		t.Fatal("moving the exclusion rebuilt the static layer")
+	}
+	p.SetExclude(desktop.Rect{X: 140, Y: 0, W: 40, H: 160})
+	f := paint(t, p, 400, 300, 1, nil)
+	f.wantClear(t, "overlap of both holes", 175, 175)
+	f.wantClear(t, "overlap of the holes and the cut", 160, 140)
+	f.wantClear(t, "cut alone", 160, 50)
+	f.want(t, "in neither hole between them", 240, 110, plateColor, dimAlpha)
+}
+
+func TestPaintWithExcludeDoesNotAllocate(t *testing.T) {
+	m := sceneList(t, oneOutput,
+		core.Annotation{Kind: core.AnnHighlight, Rect: desktop.Rect{X: 10, Y: 10, W: 50, H: 50}},
+		core.Annotation{Kind: core.AnnLabel, From: desktop.Point{X: 20, Y: 120}, Text: "Save"},
+	)
+	p := newPainter(t)
+	update(t, p, m.List("A"), 400, 300, 2)
+	p.SetExclude(desktop.Rect{X: 100, Y: 0, W: 200, H: 60})
+	surf := cairo.CreateImageSurface(cairo.FormatARGB32, 800, 600)
+	defer surf.Close()
+	cr := cairo.Create(surf)
+	defer cr.Close()
+	cr.Scale(2, 2)
+	rings := []scene.Ring{{X: 10, Y: 10, Radius: 5, Alpha: 1}, {X: 200, Y: 30, Radius: 28, Alpha: 0.2}}
+	if n := testing.AllocsPerRun(20, func() { p.Paint(cr, rings) }); n != 0 {
+		t.Errorf("Paint with an exclusion allocates %v times a frame", n)
+	}
+}

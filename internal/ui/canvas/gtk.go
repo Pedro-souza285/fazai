@@ -73,6 +73,16 @@ func New(app *gtk.Application, coord *capture.Coordinator, paint Paint, cb Callb
 	return newSet(p, cb), nil
 }
 
+// MonitorKey returns the key of m's output, matched by monitor identity rather than by
+// geometry, so mirrored or overlapping outputs never stand in for each other. It reports
+// false for a nil monitor, one the set does not track and after Close.
+func (s *Set) MonitorKey(m *gdk.Monitor) (string, bool) {
+	if m == nil || m.Object == nil {
+		return "", false
+	}
+	return s.keyOf(m.Object.Native())
+}
+
 func idle(fn func()) func() {
 	h := coreglib.IdleAdd(fn)
 	return func() { coreglib.SourceRemove(h) }

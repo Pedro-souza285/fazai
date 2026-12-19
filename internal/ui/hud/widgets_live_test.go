@@ -69,16 +69,18 @@ func TestLiveWidgets(t *testing.T) {
 	}
 	defer h.Close()
 
-	l := &liveHUD{t: t, h: h}
+	l := &liveHUD{t: t, h: h, coord: coord}
 	l.checkFixedHeights()
 	l.checkOverflow()
 	l.checkCloseRail()
 	l.checkReplyCard()
+	l.checkRaise() // last: it ends with the capsule faded out
 }
 
 type liveHUD struct {
-	t *testing.T
-	h *HUD
+	t     *testing.T
+	h     *HUD
+	coord *capture.Coordinator
 }
 
 // show hands s to the HUD's scene engine and waits for the capsule to come to rest.

@@ -24,7 +24,7 @@ var (
 	ErrUnknownOutput = errors.New("canvas: unknown output")
 )
 
-// Callbacks connect the set to its renderer. Both are optional.
+// Callbacks connect the set to its renderer. All are optional.
 type Callbacks struct {
 	// Tick runs once per frame of an output whose ticking was switched on with SetTicking,
 	// with the frame clock time in microseconds. The canvas is queued for redraw after it.
@@ -33,6 +33,10 @@ type Callbacks struct {
 	// scale changed. The slice is sorted by Y, X, then name and is the caller's to keep. It
 	// is never called from the constructor or after Close.
 	Changed func(outs []desktop.Output)
+	// Mapped runs each time an output's canvas maps, which stacks it above every surface
+	// already on the overlay layer: its first show, after a capture and after a hide. It may
+	// run several times in one main-loop iteration, as when a capture restores every canvas.
+	Mapped func(out desktop.Output)
 }
 
 // monitor is one monitor as the platform sees it.
@@ -48,6 +52,8 @@ type hooks struct {
 	output func() desktop.Output
 	// tick is one frame of a ticking window.
 	tick func(frameMicros int64)
+	// mapped runs after the window mapped.
+	mapped func()
 }
 
 // window is one pinned, click-through canvas surface. A real window registers with the
@@ -124,6 +130,13 @@ func (s *Set) Outputs() []desktop.Output {
 		return a.Name < b.Name
 	})
 	return outs
+}
+
+// keyOf returns the key of the live monitor whose object is id. A monitor that left, and
+// every monitor after Close, has none.
+func (s *Set) keyOf(id uintptr) (string, bool) {
+	key, ok := s.keys[id]
+	return key, ok
 }
 
 // SetVisible records whether the output's canvas should be on screen. The window is built
@@ -263,6 +276,11 @@ func (s *Set) open(e *entry) error {
 			}
 			if !e.dead && !s.closed {
 				e.win.queueDraw()
+			}
+		},
+		mapped: func() {
+			if !e.dead && !s.closed && s.cb.Mapped != nil {
+				s.cb.Mapped(e.out)
 			}
 		},
 	})

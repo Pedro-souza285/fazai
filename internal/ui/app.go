@@ -33,7 +33,9 @@ var (
 )
 
 // hudSurface is the subset of *hud.HUD driven by the daemon host on the GTK main thread.
+// The overlay tracks it to stay stacked below it.
 type hudSurface interface {
+	hudTracker
 	Refresh()
 	Close()
 }
@@ -199,6 +201,7 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 
 		// The overlay host must exist before buffered Annotate and Pulse calls drain.
 		a.surfaces.attach(a.canvases, status.Settings.ShowOverlay)
+		a.surfaces.bindHUD(h)
 
 		// Render the initial seeded state (hidden at idle, visible if active or waiting).
 		a.hud.Refresh()
