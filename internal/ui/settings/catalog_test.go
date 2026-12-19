@@ -504,6 +504,41 @@ func TestCatalogHealthQueuedBeforeSwitchDoesNotTagNewAgent(t *testing.T) {
 	}
 }
 
+// TestCatalogHealthInvalidatedOnEverySavedAgentSwitch: even switching back to the agent that
+// was checked does not revive its old result. Every saved-agent change waits for a fresh
+// EvHealth.
+func TestCatalogHealthInvalidatedOnEverySavedAgentSwitch(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	ctl.health = core.Health{Claude: "claude isn't logged in"}
+	s := &state{ctl: ctl}
+	s.open()
+	if v := s.catalogView(core.AgentClaude); !v.HealthChecked {
+		t.Fatalf("setup: Claude is unchecked: %+v", v)
+	}
+
+	codex := core.DefaultSettings()
+	codex.Agent = core.AgentCodex
+	if err := ctl.Controller.UpdateSettings(codex); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	back := core.DefaultSettings()
+	if err := ctl.Controller.UpdateSettings(back); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if v := s.catalogView(core.AgentClaude); !v.Saved || v.HealthChecked || v.Health != "" {
+		t.Errorf("Claude after A-B-A switch = %+v, want saved but unchecked", v)
+	}
+
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "claude isn't running"}}) {
+		t.Fatal("fresh health reported no change")
+	}
+	if v := s.catalogView(core.AgentClaude); !v.HealthChecked || v.Health != "claude isn't running" {
+		t.Errorf("after fresh health: %+v", v)
+	}
+}
+
 // TestCatalogEmptyHealthCanFinishUnchecked: an empty Health.Claude is a passed check. Even
 // though its text equals the unchecked zero value, the transition still re-renders the row.
 func TestCatalogEmptyHealthCanFinishUnchecked(t *testing.T) {
@@ -593,8 +628,6 @@ func TestCatalogNeverAutoSavesOrTouchesHealth(t *testing.T) {
 	if !s.saved || ctl.updates != 1 {
 		t.Fatalf("setup save: saved %v updates %d", s.saved, ctl.updates)
 	}
-	mctl := &modelCtl{Controller: ctl.Controller, deferReply: true}
-	s.ctl = mctl
 	s.requestModels(core.AgentClaude)
 	models := []core.ModelInfo{{ID: "opus", Name: "Opus", Default: true}}
 	reply := core.ModelList{Agent: core.AgentClaude, Models: models}
