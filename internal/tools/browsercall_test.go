@@ -26,10 +26,12 @@ type fakeBrowser struct {
 	client *ipc.Client
 	token  string
 
-	mu      sync.Mutex
-	calls   []bridgeCallRecord
-	cancels []string
-	handler func(method string, args json.RawMessage) (json.RawMessage, error)
+	mu       sync.Mutex
+	calls    []bridgeCallRecord
+	cancels  []string
+	handler  func(method string, args json.RawMessage) (json.RawMessage, error)
+	releases []func()
+	replyWG  sync.WaitGroup
 
 	loopCancel   context.CancelFunc
 	loopDone     chan struct{}
@@ -84,11 +86,24 @@ func startFakeBrowser(t *testing.T, handler func(method string, args json.RawMes
 	go f.pollLoop(loopCtx)
 
 	t.Cleanup(func() {
+		// Release blocked test handlers first so reply goroutines can exit even when a test
+		// aborted with Fatal before its own cleanup/unblock ran.
+		f.runReleases()
 		loopCancel()
 		select {
 		case <-f.loopDone:
 		case <-time.After(2 * time.Second):
 			t.Error("fake browser poll loop did not stop")
+		}
+		repliesDone := make(chan struct{})
+		go func() {
+			f.replyWG.Wait()
+			close(repliesDone)
+		}()
+		select {
+		case <-repliesDone:
+		case <-time.After(2 * time.Second):
+			t.Error("fake browser reply goroutines did not stop")
 		}
 		_ = b.Close()
 		_ = client.Close()
@@ -103,6 +118,24 @@ func startFakeBrowser(t *testing.T, handler func(method string, args json.RawMes
 		}
 	})
 	return f
+}
+
+// addRelease registers a cleanup hook that runs before the fake browser waits for its handlers and
+// reply goroutines; use it to close channels a blocked test handler waits on.
+func (f *fakeBrowser) addRelease(fn func()) {
+	f.mu.Lock()
+	f.releases = append(f.releases, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeBrowser) runReleases() {
+	f.mu.Lock()
+	releases := f.releases
+	f.releases = nil
+	f.mu.Unlock()
+	for _, fn := range releases {
+		fn()
+	}
 }
 
 func (f *fakeBrowser) getToken() string {
@@ -139,7 +172,9 @@ func (f *fakeBrowser) pollLoop(ctx context.Context) {
 			handler := f.handler
 			token := f.token
 			f.mu.Unlock()
+			f.replyWG.Add(1)
 			go func(msg *browser.Message, token string, handler func(string, json.RawMessage) (json.RawMessage, error)) {
+				defer f.replyWG.Done()
 				var result json.RawMessage
 				var err error
 				if handler != nil {
@@ -645,12 +680,12 @@ func TestBrowserResetAndSessionChecks(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
-		t.Cleanup(func() { once.Do(func() { close(release) }) })
 		f := startFakeBrowser(t, func(method string, args json.RawMessage) (json.RawMessage, error) {
 			close(entered)
 			<-release
 			return browserTextJSON("clicked")
 		})
+		f.addRelease(func() { once.Do(func() { close(release) }) })
 		r := newBrowserTestRegistry(t, f.bridge)
 		p := browserPrepare(t, r, "browser_click", `{"snapshot_id":"snap-1","ref":"@e1"}`)
 		type outcome struct {
@@ -683,13 +718,13 @@ func TestBrowserResetAndSessionChecks(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var once sync.Once
-		t.Cleanup(func() { once.Do(func() { close(release) }) })
 		rawImage := screenshotResult(t, "Captured screenshot", testPNG(t, 16, 8), "image/png")
 		f := startFakeBrowser(t, func(method string, args json.RawMessage) (json.RawMessage, error) {
 			close(entered)
 			<-release
 			return rawImage, nil
 		})
+		f.addRelease(func() { once.Do(func() { close(release) }) })
 		r := newBrowserTestRegistry(t, f.bridge)
 		p := browserPrepare(t, r, "browser_screenshot", `{}`)
 		type outcome struct {
@@ -750,12 +785,12 @@ func TestBrowserCancellationDuringCall(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { close(release) }) })
 	f := startFakeBrowser(t, func(method string, args json.RawMessage) (json.RawMessage, error) {
 		close(entered)
 		<-release
 		return browserTextJSON("late result")
 	})
+	f.addRelease(func() { once.Do(func() { close(release) }) })
 	r := newBrowserTestRegistry(t, f.bridge)
 	p := browserPrepare(t, r, "browser_click", `{"snapshot_id":"snap-1","ref":"@e1"}`)
 	ctx, cancel := context.WithCancel(context.Background())

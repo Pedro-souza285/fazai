@@ -38,11 +38,14 @@ var wantBrowserMutating = map[string]bool{
 	"browser_scroll":   true,
 }
 
+// newBrowserTestRegistry builds a registry containing exactly the browser definitions. It does
+// not call New, so production registration (including browserDefs after integration) cannot make
+// the helper see duplicate tools.
 func newBrowserTestRegistry(t *testing.T, bridge *browser.Bridge) *Registry {
 	t.Helper()
-	r, err := New(Dependencies{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
+	r := &Registry{
+		byName: map[string]*toolDef{},
+		shots:  map[string]shot{},
 	}
 	for _, d := range browserDefs(bridge) {
 		raw, err := buildSchema(d)
@@ -114,6 +117,55 @@ func TestBrowserDefsSchemaAndFlags(t *testing.T) {
 	for _, name := range wantBrowserToolNames {
 		if !listed[name] {
 			t.Errorf("registry List is missing %s", name)
+		}
+	}
+}
+
+func TestBrowserTextResultBounds(t *testing.T) {
+	// Empty text is a valid result.
+	res, err := browserTextResult("browser_text", json.RawMessage(`{"text":""}`))
+	if err != nil {
+		t.Fatalf("empty text result: %v", err)
+	}
+	if len(res.Content) != 1 || res.Content[0].Type != "text" || res.Content[0].Text != "" {
+		t.Fatalf("empty text content = %+v", res.Content)
+	}
+
+	// Exactly the 64 KiB bound is accepted.
+	maxRaw, err := json.Marshal(map[string]any{"text": strings.Repeat("x", maxBrowserTextLen)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = browserTextResult("browser_text", maxRaw)
+	if err != nil {
+		t.Fatalf("max text result: %v", err)
+	}
+	if len(res.Content) != 1 || len(res.Content[0].Text) != maxBrowserTextLen {
+		t.Fatalf("max text content length = %d, want %d", len(res.Content[0].Text), maxBrowserTextLen)
+	}
+
+	// One byte over the bound is rejected; this failed before the bound was added.
+	overRaw, err := json.Marshal(map[string]any{"text": strings.Repeat("x", maxBrowserTextLen+1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := browserTextResult("browser_text", overRaw); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("oversized text result error = %v, want size rejection", err)
+	}
+
+	malformed := []json.RawMessage{
+		nil,
+		json.RawMessage(`null`),
+		json.RawMessage(`[]`),
+		json.RawMessage(`{}`),
+		json.RawMessage(`{"text":null}`),
+		json.RawMessage(`{"text":123}`),
+		json.RawMessage(`{"text":[]}`),
+		json.RawMessage(`{"text":"x"`),
+	}
+	for _, raw := range malformed {
+		if _, err := browserTextResult("browser_text", raw); err == nil {
+			t.Errorf("accepted malformed result %s", raw)
 		}
 	}
 }
