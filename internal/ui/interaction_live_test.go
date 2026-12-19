@@ -435,11 +435,13 @@ func (x *ix) rowPress() {
 	x.parkPointer()
 }
 
-// settingsHeaderFocus (finding G1): an edit typed in the first field turns Discard and
-// Save on; Tab from the Settings page button reaches the header button (the first page
-// stops once enabled), Space uses it, which turns both off. Focus must stay in the page,
-// and the next Tab must not leave it for the sidebar or the window controls. The finding
-// is only asserted once the button was reached and used from the keyboard.
+// settingsHeaderFocus (finding G1): a valid language edit typed with real keys turns
+// Discard and Save on; Tab from the Settings page button reaches the header button (the
+// first page stops once enabled), Space uses it, which turns both off. Focus must stay in
+// the page, and the next Tab must not leave it for the sidebar or the window controls. The
+// finding is only asserted once the button was reached and used from the keyboard. The
+// first entry is the model search now, and searching is not a draft edit, so the language
+// field carries this proof.
 func (x *ix) settingsHeaderFocus(which copybook.Key) {
 	nav := x.openPage(window.PageSettings)
 	root := x.set.Root()
@@ -451,11 +453,14 @@ func (x *ix) settingsHeaderFocus(which copybook.Key) {
 		}
 		x.waitState("reset: a clean form", func() bool { return !save.Sensitive() })
 	}
-	x.waitState("the form hydrated", func() bool { e := x.firstEntry(root); return e != nil && e.IsSensitive() })
-	entry := x.firstEntry(root)
+	x.waitState("the form hydrated", func() bool {
+		e := x.entryByPlaceholder(root, copybook.SettingsLanguagePlaceholder)
+		return e != nil && e.IsSensitive()
+	})
+	entry := x.entryByPlaceholder(root, copybook.SettingsLanguagePlaceholder)
 	x.grab(nav[1])
-	x.tabTo("the first settings field", x.inside(entry), entry)
-	x.key("x")
+	x.tabTo("the language field", x.is(entry), entry)
+	x.typeKeys("en")
 	x.waitState("Save and Discard on after an edit", func() bool { return save.Sensitive() && discard.Sensitive() })
 	target := save
 	if which == copybook.SettingsDiscard {
