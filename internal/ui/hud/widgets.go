@@ -71,6 +71,8 @@ type widgets struct {
 	replyScroll *gtk.ScrolledWindow
 	reply       *gtk.Label
 	expand      *gtk.Button
+	// replyScrolls is whether the reply card may show its scrollbar; see setReplyScrolls.
+	replyScrolls bool
 
 	entry *gtk.Entry
 }
@@ -258,8 +260,10 @@ func (w *widgets) buildRows() {
 	w.replyBox = gtk.NewBox(gtk.OrientationVertical, style.Space4)
 	w.reply = textLabel()
 	w.reply.SetYAlign(0)
+	// The card is as tall as its text up to its cap (setExpanded); it has no minimum, so a
+	// one-line reply is one line high. Its scrollbar comes only past the collapsed cap.
 	w.replyScroll = gtk.NewScrolledWindow()
-	w.replyScroll.SetPolicy(gtk.PolicyNever, gtk.PolicyAutomatic)
+	w.replyScroll.SetPolicy(gtk.PolicyNever, gtk.PolicyExternal)
 	w.replyScroll.SetPropagateNaturalHeight(true)
 	w.replyScroll.SetChild(w.reply)
 	w.expand = button(copybook.Text(copybook.HUDExpand), false)
@@ -301,12 +305,28 @@ func (w *widgets) setOverflow(on bool) {
 	w.clip.SetPolicy(gtk.PolicyExternal, policy)
 }
 
-// replyHeights returns the reply box's min and max content height.
-func replyHeights(expanded bool) (minH, maxH int) {
-	if expanded {
-		return replyClosed, replyOpen
+// setReplyScrolls lets the reply card show its scrollbar only while on: the reply is past
+// its collapsed cap. An automatic policy holds the card at least as tall as its scrollbar
+// (46 under Adwaita), a blank band below a short reply; past the cap the card is taller
+// than that anyway. It only touches GTK on a change.
+func (w *widgets) setReplyScrolls(on bool) {
+	if on == w.replyScrolls {
+		return
 	}
-	return replyClosed, replyClosed
+	w.replyScrolls = on
+	policy := gtk.PolicyExternal
+	if on {
+		policy = gtk.PolicyAutomatic
+	}
+	w.replyScroll.SetPolicy(gtk.PolicyNever, policy)
+}
+
+// replyHeight is the reply card's cap: shorter text sets its own height.
+func replyHeight(expanded bool) int {
+	if expanded {
+		return replyOpen
+	}
+	return replyClosed
 }
 
 // setText sets a label only when its text changed, so stable content costs no layout.
@@ -382,6 +402,10 @@ func (w *widgets) show(prev, s layout.Scene) {
 
 	setVisible(w.replyBox, prev.Reply != "", s.Reply != "")
 	setText(w.reply, prev.Reply, s.Reply)
+	if s.Reply != "" && (prev.Reply == "" || prev.ReplyTurn != s.ReplyTurn) {
+		// A new reply starts at its first line, wherever the last one was scrolled to.
+		w.replyScroll.VAdjustment().SetValue(0)
+	}
 	if prev.Expanded != s.Expanded {
 		w.setExpanded(s.Expanded)
 	}
@@ -414,11 +438,7 @@ func (w *widgets) rebuildAnswer(id string) {
 }
 
 func (w *widgets) setExpanded(expanded bool) {
-	minH, maxH := replyHeights(expanded)
-	// Order matters: GTK warns about a max below the current min and vice versa.
-	w.replyScroll.SetMinContentHeight(-1)
-	w.replyScroll.SetMaxContentHeight(maxH)
-	w.replyScroll.SetMinContentHeight(minH)
+	w.replyScroll.SetMaxContentHeight(replyHeight(expanded))
 	label, a11y := copybook.HUDExpand, copybook.HUDA11yExpandReply
 	if expanded {
 		label, a11y = copybook.HUDCollapse, copybook.HUDA11yCollapseReply

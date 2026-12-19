@@ -251,7 +251,7 @@ if [[ $mode == widgets || $mode == both ]]; then
 	widgets_cover="$work/widgets.cover"
 	widgets_status=0
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 GSK_RENDERER=cairo \
-		"$widgets_bin" -test.v -test.count=1 -test.timeout=60s -test.run '^(TestLiveWidgets|TestOverflows)$' \
+		"$widgets_bin" -test.v -test.count=1 -test.timeout=60s -test.run '^(TestLiveWidgets|TestOverflows|TestReplyHeights)$' \
 		-test.coverprofile="$widgets_cover" || widgets_status=$?
 	if [[ -s $widgets_cover ]]; then
 		echo "live-capture: coverage (internal/ui/hud, TestLiveWidgets + TestOverflows):" >&2
