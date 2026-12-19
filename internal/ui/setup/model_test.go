@@ -1,0 +1,289 @@
+package setup_test
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
+	"github.com/nathabonfim59/fazai/internal/ui/setup"
+)
+
+// wantRows pins each check to its title key and optionality, in the fixed row order shared
+// with `fazai doctor`: Claude, Hex, takeover, virtual input, screen capture, accessibility.
+var wantRows = []struct {
+	id       setup.CheckID
+	title    copybook.Key
+	optional bool
+	set      func(*core.Health, string)
+}{
+	{setup.CheckClaude, copybook.SetupCheckClaude, false, func(h *core.Health, s string) { h.Claude = s }},
+	{setup.CheckHex, copybook.SetupCheckHex, false, func(h *core.Health, s string) { h.Hex = s }},
+	{setup.CheckTakeover, copybook.SetupCheckTakeover, false, func(h *core.Health, s string) { h.Takeover = s }},
+	{setup.CheckInput, copybook.SetupCheckInput, false, func(h *core.Health, s string) { h.Input = s }},
+	{setup.CheckCapture, copybook.SetupCheckCapture, false, func(h *core.Health, s string) { h.Capture = s }},
+	{setup.CheckA11y, copybook.SetupCheckA11y, true, func(h *core.Health, s string) { h.A11y = s }},
+}
+
+func TestHealthy(t *testing.T) {
+	v := setup.NewModel(core.Status{}).View()
+	if !v.Healthy || v.Problems != 0 {
+		t.Errorf("empty health: Healthy=%v Problems=%d, want healthy with no problems", v.Healthy, v.Problems)
+	}
+	if v.CompositorNote != "" || v.DoctorNote != "" {
+		t.Errorf("notes = %q, %q; want both empty", v.CompositorNote, v.DoctorNote)
+	}
+	for i, row := range v.Rows {
+		if !row.OK || row.Detail != "" {
+			t.Errorf("row %d = %+v, want OK row with no detail", i, row)
+		}
+	}
+}
+
+func TestRowOrder(t *testing.T) {
+	v := setup.NewModel(core.Status{}).View()
+	if len(v.Rows) != len(wantRows) {
+		t.Fatalf("len(Rows) = %d, want %d", len(v.Rows), len(wantRows))
+	}
+	for i, want := range wantRows {
+		row := v.Rows[i]
+		if row.ID != want.id || row.Title != want.title || row.Optional != want.optional {
+			t.Errorf("row %d = {ID:%d Title:%q Optional:%v}, want {ID:%d Title:%q Optional:%v}",
+				i, row.ID, row.Title, row.Optional, want.id, want.title, want.optional)
+		}
+	}
+}
+
+// TestEachCheck proves every Health field lands verbatim on its row, that required failures
+// count as problems while the optional check never does, and that the diagnostics note
+// appears on any failure.
+func TestEachCheck(t *testing.T) {
+	for _, want := range wantRows {
+		var h core.Health
+		want.set(&h, "the backend's own words: something is wrong")
+		v := setup.NewModel(core.Status{Health: h}).View()
+		row := v.Rows[int(want.id)]
+		if row.OK {
+			t.Errorf("%v: row OK with failing health text", want.id)
+		}
+		if row.Detail != "the backend's own words: something is wrong" {
+			t.Errorf("%v: Detail = %q, health text not preserved verbatim", want.id, row.Detail)
+		}
+		for i, r := range v.Rows {
+			if i != int(want.id) && !r.OK {
+				t.Errorf("%v: row %d also failed: %+v", want.id, i, r)
+			}
+		}
+		if v.DoctorNote != copybook.SetupDoctorNote {
+			t.Errorf("%v: DoctorNote = %q, want %q", want.id, v.DoctorNote, copybook.SetupDoctorNote)
+		}
+		if want.optional {
+			if v.Problems != 0 || !v.Healthy {
+				t.Errorf("%v: optional failure counted: Problems=%d Healthy=%v", want.id, v.Problems, v.Healthy)
+			}
+		} else if v.Problems != 1 || v.Healthy {
+			t.Errorf("%v: Problems=%d Healthy=%v, want 1 and false", want.id, v.Problems, v.Healthy)
+		}
+		compositor := want.id == setup.CheckInput || want.id == setup.CheckCapture
+		if compositor && v.CompositorNote != copybook.SetupCompositorNote {
+			t.Errorf("%v: CompositorNote = %q, want %q", want.id, v.CompositorNote, copybook.SetupCompositorNote)
+		}
+		if !compositor && v.CompositorNote != "" {
+			t.Errorf("%v: CompositorNote = %q, want empty", want.id, v.CompositorNote)
+		}
+	}
+}
+
+func TestMultipleFailures(t *testing.T) {
+	h := core.Health{
+		Claude:  "claude not found",
+		Hex:     "Hex isn't running",
+		Capture: "compositor has no screencopy",
+	}
+	v := setup.NewModel(core.Status{Health: h}).View()
+	if v.Healthy || v.Problems != 3 {
+		t.Errorf("Problems=%d Healthy=%v, want 3 and false", v.Problems, v.Healthy)
+	}
+	for _, id := range []setup.CheckID{setup.CheckClaude, setup.CheckHex, setup.CheckCapture} {
+		if v.Rows[int(id)].OK {
+			t.Errorf("row %d OK despite failing health text", id)
+		}
+	}
+	for _, id := range []setup.CheckID{setup.CheckTakeover, setup.CheckInput, setup.CheckA11y} {
+		if !v.Rows[int(id)].OK {
+			t.Errorf("row %d failed with no health text", id)
+		}
+	}
+	if v.CompositorNote != copybook.SetupCompositorNote {
+		t.Errorf("CompositorNote = %q, want %q", v.CompositorNote, copybook.SetupCompositorNote)
+	}
+	if v.DoctorNote != copybook.SetupDoctorNote {
+		t.Errorf("DoctorNote = %q, want %q", v.DoctorNote, copybook.SetupDoctorNote)
+	}
+}
+
+// TestRecovered applies failure reports then healthy ones: rows and notes must clear,
+// fully and one check at a time.
+func TestRecovered(t *testing.T) {
+	m := setup.NewModel(core.Status{})
+	failing := core.Health{Hex: "Hex isn't running", Input: "compositor has no virtual input"}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &failing})
+	if v := m.View(); v.Problems != 2 || v.Healthy {
+		t.Fatalf("after failures: Problems=%d Healthy=%v, want 2 and false", v.Problems, v.Healthy)
+	}
+	partial := core.Health{Input: "compositor has no virtual input"}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &partial})
+	if v := m.View(); v.Problems != 1 || !v.Rows[setup.CheckHex].OK || v.Rows[setup.CheckInput].OK {
+		t.Fatalf("after partial recovery: Problems=%d hex OK=%v input OK=%v",
+			v.Problems, v.Rows[setup.CheckHex].OK, v.Rows[setup.CheckInput].OK)
+	}
+	fixed := core.Health{}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &fixed})
+	v := m.View()
+	if !v.Healthy || v.Problems != 0 || v.CompositorNote != "" || v.DoctorNote != "" {
+		t.Errorf("after full recovery: Problems=%d Healthy=%v CompositorNote=%q DoctorNote=%q",
+			v.Problems, v.Healthy, v.CompositorNote, v.DoctorNote)
+	}
+	for i, row := range v.Rows {
+		if !row.OK || row.Detail != "" {
+			t.Errorf("row %d still failing after recovery: %+v", i, row)
+		}
+	}
+}
+
+// TestApplyIgnores keeps the report on EvHealth with a nil Health and ignores other events,
+// even ones that happen to carry a Health.
+func TestApplyIgnores(t *testing.T) {
+	h := core.Health{Claude: "claude not found"}
+	m := setup.NewModel(core.Status{Health: h})
+	m.Apply(core.Event{Kind: core.EvHealth})
+	if got := m.View().Rows[setup.CheckClaude].Detail; got != "claude not found" {
+		t.Errorf("nil Health replaced the report: Detail = %q", got)
+	}
+	stray := core.Health{Claude: "claude is fine now"}
+	m.Apply(core.Event{Kind: core.EvNotice, Health: &stray})
+	m.Apply(core.Event{Kind: core.EvState, Health: &stray})
+	if got := m.View().Rows[setup.CheckClaude].Detail; got != "claude not found" {
+		t.Errorf("unrelated event changed the report: Detail = %q", got)
+	}
+}
+
+// TestDetailVerbatim pins that health text arrives on the row byte-identical, including the
+// "what is wrong. how to fix it" shape the backend already writes.
+func TestDetailVerbatim(t *testing.T) {
+	texts := []string{
+		"Hex isn't running. Start Hex, then check again.",
+		"Can't read the keyboard or mouse; add yourself to the input group",
+		"weird: /dev/input/event3 (permission denied)",
+	}
+	for _, text := range texts {
+		v := setup.NewModel(core.Status{Health: core.Health{Hex: text}}).View()
+		if got := v.Rows[setup.CheckHex].Detail; got != text {
+			t.Errorf("Detail = %q, want verbatim %q", got, text)
+		}
+	}
+}
+
+// TestBindsMatchPackaging compares the copyable snippet's lines with the active bindings in
+// packaging/niri-binds.kdl: every nonempty line that isn't a comment, byte-identical and in
+// order.
+func TestBindsMatchPackaging(t *testing.T) {
+	data, err := os.ReadFile("../../../packaging/niri-binds.kdl")
+	if err != nil {
+		t.Fatalf("packaging/niri-binds.kdl not readable: %v", err)
+	}
+	want := activeLines(string(data))
+	got := activeLines(setup.Binds)
+	if len(want) == 0 {
+		t.Fatal("packaging/niri-binds.kdl has no active bindings")
+	}
+	for line := range strings.Lines(setup.Binds) {
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" || strings.HasPrefix(line, "//") {
+			t.Errorf("setup.Binds must hold only active bindings, found %q", line)
+		}
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("setup.Binds active lines =\n%s\nwant packaging/niri-binds.kdl active lines =\n%s",
+			strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func activeLines(s string) []string {
+	var out []string
+	for line := range strings.Lines(s) {
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// englishSetup pins every Setup key to its exact English copy, so no UI literal lives
+// outside the copybook.
+var englishSetup = map[copybook.Key]string{
+	copybook.SetupIntro:          "What fazai needs to work",
+	copybook.SetupCheckClaude:    "Claude Code",
+	copybook.SetupCheckHex:       "Hex",
+	copybook.SetupCheckTakeover:  "Takeover detection",
+	copybook.SetupCheckInput:     "Virtual input",
+	copybook.SetupCheckCapture:   "Screen capture",
+	copybook.SetupCheckA11y:      "Accessibility bus",
+	copybook.SetupCompositorNote: "Use niri or sway for virtual input and screen capture.",
+	copybook.SetupDoctorNote:     "Run fazai doctor for diagnostics.",
+	copybook.SetupHealthy:        "Everything fazai needs is working.",
+	copybook.SetupRecheck:        "Check again",
+	copybook.SetupBindsTitle:     "niri keyboard shortcuts",
+	copybook.SetupBindsIntro:     "Paste inside the binds {} section of ~/.config/niri/config.kdl, then reload.",
+	copybook.SetupBindsTalk:      "Press Mod+Space to start listening. Press it again to send.",
+	copybook.SetupBindsType:      "Mod+Shift+Space opens the HUD to type a request.",
+	copybook.SetupBindsCopy:      "Copy bindings",
+	copybook.SetupBindsCopied:    "Bindings copied",
+	copybook.SetupA11yCopyBinds:  "Copy niri keyboard shortcuts",
+	copybook.SetupStartupTitle:   "Start at login",
+	copybook.SetupStartupHint:    "Start fazai automatically when your Wayland session begins.",
+	copybook.SetupStartupCommand: "systemctl --user enable --now fazai",
+}
+
+func TestEnglishStrings(t *testing.T) {
+	for k, want := range englishSetup {
+		if got := copybook.Text(k); got != want {
+			t.Errorf("Text(%q) = %q, want %q", k, got, want)
+		}
+	}
+}
+
+// TestCopyStyle enforces docs/design.md over the resolved setup strings: nonempty, no
+// exclamation marks, "…" as one character, single line, trimmed.
+func TestCopyStyle(t *testing.T) {
+	for k := range englishSetup {
+		s := copybook.Text(k)
+		if s == "" {
+			t.Errorf("Text(%q) is empty", k)
+			continue
+		}
+		if strings.Contains(s, "!") {
+			t.Errorf("%q = %q contains an exclamation mark", k, s)
+		}
+		if strings.Contains(s, "..") {
+			t.Errorf("%q = %q uses ASCII dots instead of “…”", k, s)
+		}
+		if strings.ContainsAny(s, "\n\t") {
+			t.Errorf("%q = %q is not a single line", k, s)
+		}
+		if s != strings.TrimSpace(s) {
+			t.Errorf("%q = %q has stray whitespace", k, s)
+		}
+	}
+}
+
+func TestSetupProblems(t *testing.T) {
+	for n, want := range map[int]string{0: "0 problems to fix", 1: "1 problem to fix", 4: "4 problems to fix"} {
+		if got := copybook.SetupProblems(n); got != want {
+			t.Errorf("SetupProblems(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
