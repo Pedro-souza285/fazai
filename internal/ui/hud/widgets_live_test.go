@@ -22,6 +22,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/gtkcss"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
@@ -40,36 +41,7 @@ const settleBudget = 5 * time.Second
 // Run on Boat inside the private sway of internal/ui/testdata/live-capture.sh
 // (FAZAI_LIVE_UI=1, FAZAI_LIVE_PRIVATE=1); it never opens a window on the user's session.
 func TestLiveWidgets(t *testing.T) {
-	uitest.Live(t)
-	uitest.RequirePrivateWayland(t)
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if !gtk.InitCheck() {
-		t.Fatal("gtk could not open the private display")
-	}
-	display := gdk.DisplayGetDefault()
-	css := gtk.NewCSSProvider()
-	css.LoadFromString(style.HUDCSS())
-	gtk.StyleContextAddProviderForDisplay(display, css, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-	defer gtk.StyleContextRemoveProviderForDisplay(display, css)
-
-	app := gtk.NewApplication("dev.fazai.HUDLiveTest", gio.ApplicationNonUnique)
-	if err := app.Register(context.Background()); err != nil {
-		t.Fatalf("register the GTK application: %v", err)
-	}
-	coord, err := capture.New(func(fn func()) { coreglib.IdleAdd(fn) }, func() { display.Sync() })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer coord.Close()
-	model := hudmodel.New(core.Status{State: core.StateIdle, Settings: core.DefaultSettings()}, nil, nil)
-	h, err := New(app, coord, model, "top")
-	if err != nil {
-		t.Fatalf("hud.New: %v", err)
-	}
-	defer h.Close()
-
-	l := &liveHUD{t: t, h: h, coord: coord}
+	l := startLiveHUD(t)
 	l.checkFixedHeights()
 	l.checkOverflow()
 	l.checkCloseRail()
@@ -77,6 +49,46 @@ func TestLiveWidgets(t *testing.T) {
 	l.checkOutputResize() // puts the output back as it was
 	l.checkReducedSwitch()
 	l.checkRaise() // last: it ends with the capsule faded out
+}
+
+// startLiveHUD builds the real HUD, hidden, on the private display, as the host does. It
+// locks the test to one OS thread for GTK; cleanups run on that goroutine, so the HUD, the
+// coordinator and the stylesheet go away on the thread GTK lives on, before it is unlocked.
+func startLiveHUD(t *testing.T) *liveHUD {
+	t.Helper()
+	uitest.Live(t)
+	uitest.RequirePrivateWayland(t)
+	runtime.LockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
+	if !gtk.InitCheck() {
+		t.Fatal("gtk could not open the private display")
+	}
+	display := gdk.DisplayGetDefault()
+	css, err := gtkcss.Load(style.HUDCSS())
+	if err != nil {
+		t.Fatalf("load the HUD stylesheet: %v", err)
+	}
+	gtk.StyleContextAddProviderForDisplay(display, css, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+	t.Cleanup(func() { gtk.StyleContextRemoveProviderForDisplay(display, css) })
+
+	app := gtk.NewApplication("dev.fazai.HUDLiveTest", gio.ApplicationNonUnique)
+	ctx, cancel := context.WithTimeout(t.Context(), commandBudget)
+	defer cancel()
+	if err := app.Register(ctx); err != nil {
+		t.Fatalf("register the GTK application: %v", err)
+	}
+	coord, err := capture.New(func(fn func()) { coreglib.IdleAdd(fn) }, func() { display.Sync() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(coord.Close)
+	model := hudmodel.New(core.Status{State: core.StateIdle, Settings: core.DefaultSettings()}, nil, nil)
+	h, err := New(app, coord, model, "top")
+	if err != nil {
+		t.Fatalf("hud.New: %v", err)
+	}
+	t.Cleanup(h.Close)
+	return &liveHUD{t: t, h: h, coord: coord}
 }
 
 type liveHUD struct {
