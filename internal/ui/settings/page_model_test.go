@@ -20,6 +20,7 @@ type stubCtl struct {
 	updates  int
 	reads    int
 	statuses int
+	rechecks int
 	health   core.Health
 }
 
@@ -51,6 +52,8 @@ func (c *stubCtl) Status() core.Status {
 	st.Health = c.health
 	return st
 }
+
+func (c *stubCtl) Recheck() { c.rechecks++ }
 
 // seeded is a fully populated snapshot that differs from the defaults in every field the
 // form edits, with the reserved SpeakReplies set.
@@ -220,6 +223,54 @@ func TestFailedSaveThenRetry(t *testing.T) {
 	s.edited()
 	if s.saved {
 		t.Error("an edit kept Applied")
+	}
+}
+
+// TestSaveAgentSwitchRechecksOnce: a successful save that changes the effective agent starts
+// one health recheck, because Setup may never be built. Refused, unchanged and same-agent
+// saves never do.
+func TestSaveAgentSwitchRechecksOnce(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.save() // unchanged
+	if ctl.rechecks != 0 {
+		t.Fatalf("unchanged save started %d rechecks", ctl.rechecks)
+	}
+
+	if !s.setAgent(core.AgentCodex) {
+		t.Fatal("agent switch reported no change")
+	}
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed == "" || ctl.rechecks != 0 {
+		t.Fatalf("refused save: failed %q rechecks %d", s.failed, ctl.rechecks)
+	}
+	ctl.fail = nil
+	s.save()
+	if s.failed != "" || !s.saved {
+		t.Fatalf("agent switch save: failed %q saved %v", s.failed, s.saved)
+	}
+	if ctl.rechecks != 1 {
+		t.Fatalf("agent switch started %d rechecks, want 1", ctl.rechecks)
+	}
+
+	s.save() // now unchanged
+	if ctl.rechecks != 1 {
+		t.Errorf("unchanged save started another recheck: %d", ctl.rechecks)
+	}
+	s.form.Effort = "low"
+	s.edited()
+	s.save()
+	if s.failed != "" || ctl.rechecks != 1 {
+		t.Errorf("same-agent save: failed %q rechecks %d, want no recheck", s.failed, ctl.rechecks)
+	}
+	if !s.setAgent(core.AgentClaude) {
+		t.Fatal("switch back reported no change")
+	}
+	s.save()
+	if ctl.rechecks != 2 {
+		t.Errorf("second agent switch started %d total rechecks, want 2", ctl.rechecks)
 	}
 }
 

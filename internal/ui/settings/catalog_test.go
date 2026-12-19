@@ -709,9 +709,10 @@ func TestCatalogSavedHealthOnlyForSavedAgent(t *testing.T) {
 }
 
 // TestCatalogSavedAfterOwnSave: Saved follows a save made through the page itself, not only
-// external changes.
+// external changes. The new agent stays unchecked until that recheck's EvHealth arrives.
 func TestCatalogSavedAfterOwnSave(t *testing.T) {
 	ctl := newStub(t, core.DefaultSettings())
+	ctl.health = core.Health{Claude: "claude isn't logged in"}
 	s := &state{ctl: ctl}
 	s.open()
 	s.form.SetAgent(core.AgentCodex)
@@ -721,11 +722,43 @@ func TestCatalogSavedAfterOwnSave(t *testing.T) {
 	if s.failed != "" {
 		t.Fatalf("save failed: %s", s.failed)
 	}
-	if v := s.catalogView(core.AgentCodex); !v.Saved {
-		t.Errorf("just-saved agent not marked saved: %+v", v)
+	if ctl.rechecks != 1 {
+		t.Errorf("agent-changing save started %d rechecks, want 1", ctl.rechecks)
 	}
-	if v := s.catalogView(core.AgentClaude); v.Saved {
-		t.Errorf("previous agent still saved: %+v", v)
+	if v := s.catalogView(core.AgentCodex); !v.Saved || v.HealthChecked || v.Health != "" {
+		t.Errorf("just-saved agent view = %+v, want saved but unchecked", v)
+	}
+	if v := s.catalogView(core.AgentClaude); v.Saved || v.Health != "" {
+		t.Errorf("previous agent still saved or checked: %+v", v)
+	}
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("own-save echo reported a visible change")
+	}
+	if v := s.catalogView(core.AgentCodex); v.HealthChecked {
+		t.Errorf("own-save echo checked the agent before EvHealth: %+v", v)
+	}
+	if !s.apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}}) {
+		t.Fatal("passing recheck health reported no change")
+	}
+	if v := s.catalogView(core.AgentCodex); !v.HealthChecked || v.Health != "" {
+		t.Errorf("after recheck health: %+v, want checked and passing", v)
+	}
+}
+
+// TestCatalogViewDoesNotReadSettings: rendering rows must not call back into the controller.
+// The saved agent comes from the settings snapshot already event-rebased into the form.
+func TestCatalogViewDoesNotReadSettings(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	reads := ctl.reads
+	for range 8 {
+		s.catalogView(core.AgentClaude)
+		s.catalogView(core.AgentCodex)
+		s.catalogView(core.AgentOpenCode)
+	}
+	if ctl.reads != reads {
+		t.Errorf("catalog views read Settings %d times", ctl.reads-reads)
 	}
 }
 
