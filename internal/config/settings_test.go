@@ -55,6 +55,28 @@ func TestLoadEmptyObjectReturnsDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAgentAndYolo(t *testing.T) {
+	st, _ := newStore(t)
+	writeSettings(t, st, `{"agent": "codex", "approvals": "yolo"}`)
+	got, err := st.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := core.DefaultSettings()
+	want.Agent = core.AgentCodex
+	want.Approvals = core.ApproveYolo
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	if err := st.SaveSettings(got); err != nil {
+		t.Fatal(err)
+	}
+	back, err := st.LoadSettings()
+	if err != nil || back != want {
+		t.Fatalf("roundtrip: got %+v err %v, want %+v", back, err, want)
+	}
+}
+
 func TestLoadPartialMergesOverDefaultsAndKeepsExplicitZero(t *testing.T) {
 	st, _ := newStore(t)
 	writeSettings(t, st, `{
@@ -288,6 +310,7 @@ func TestLoadMalformed(t *testing.T) {
 		"wrong type":      `{"approvals": 7, "need_takeover": "yes"}`,
 		"bad approvals":   `{"approvals": "sometimes"}`,
 		"empty approvals": `{"approvals": ""}`,
+		"bad agent":       `{"agent": "gemini"}`,
 		"bad effort":      `{"effort": "ludicrous"}`,
 		"bad hud edge":    `{"hud_edge": "left"}`,
 		"empty hud edge":  `{"hud_edge": ""}`,
@@ -406,7 +429,7 @@ func assertNoTemp(t *testing.T, dir string) {
 func TestSaveRejectsInvalidSettings(t *testing.T) {
 	st, _ := newStore(t)
 	bad := core.DefaultSettings()
-	bad.Approvals = "yolo"
+	bad.Approvals = "ask-nicely"
 	if err := st.SaveSettings(bad); err == nil {
 		t.Fatal("invalid settings must not reach disk")
 	}
@@ -476,7 +499,20 @@ func TestValidate(t *testing.T) {
 	if err := Validate(ok); err != nil {
 		t.Fatalf("valid settings rejected: %v", err)
 	}
+	for _, agent := range []core.AgentKind{"", core.AgentClaude, core.AgentCodex, core.AgentOpenCode} {
+		ok.Agent = agent
+		if err := Validate(ok); err != nil {
+			t.Fatalf("agent %q rejected: %v", agent, err)
+		}
+	}
+	ok.Agent = ""
+	ok.Approvals = core.ApproveYolo
+	if err := Validate(ok); err != nil {
+		t.Fatalf("yolo approvals rejected: %v", err)
+	}
 	bads := []func(*core.Settings){
+		func(s *core.Settings) { s.Agent = "gemini" },
+		func(s *core.Settings) { s.Agent = "chatgpt" },
 		func(s *core.Settings) { s.Approvals = "ask-nicely" },
 		func(s *core.Settings) { s.Effort = "ultra" },
 		func(s *core.Settings) { s.ContinueWithin = -time.Second },

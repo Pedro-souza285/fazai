@@ -12,6 +12,7 @@ fazai ctl cancel                     cancel the current turn
 fazai ctl resume                     continue after a pause
 fazai ctl new                        start a new conversation
 fazai ctl approve | deny             answer the pending approval
+fazai ctl yolo on|off|toggle         toggle approvals between yolo (ask for nothing) and the default
 fazai ctl status                     print the daemon's state as JSON
 fazai doctor                         check the setup and print fixes
 fazai mcp                            the MCP server fazai starts for Claude (not for you)
@@ -39,3 +40,7 @@ bindsym --release Mod4+Mod1+space exec fazai ctl talk stop
 ## Status
 
 `fazai ctl status` prints the current state, the conversation, any approval waiting for an answer, the setup checks and the settings as JSON, for status bars and scripts.
+
+## Yolo
+
+`fazai ctl yolo on` turns approvals off completely: the agent's steps run without asking, shell commands included. `fazai ctl yolo off` goes back to the default (important steps), and `toggle` flips between the two. The command prints the resulting mode. Taking over still pauses and Esc still cancels; the setting is kept in `settings.json` like any other.
