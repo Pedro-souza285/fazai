@@ -9,16 +9,23 @@ import (
 
 // XKB keymaps for the Linux Wayland virtual keyboard (zwp_virtual_keyboard_v1).
 //
-// A virtual keyboard sends evdev keycodes interpreted through a keymap the client uploads. Dive
-// uploads its own: a fixed base layout (modifiers, named keys, a-z, 0-9) whose keycodes never move,
-// so a key held in one action (or by a crashed broker) can always be released by keycode, plus
-// one keycode per extra character for text typing, each on level 1, so typing never depends on
-// the user's layout or on Shift. Characters beyond the free keycodes go out in later keymaps.
+// A virtual keyboard sends evdev keycodes interpreted through a keymap the client uploads. fazai
+// uploads its own, so typing never depends on the user's layout. Its base layout is a US keyboard
+// on the real evdev keycodes: apps that look at the physical key rather than the keysym (Chromium
+// derives KeyboardEvent.code, and keyCode for anything that is not a letter or digit, from it) see
+// the key a person would have pressed. A key on the wrong code is not cosmetic: a space on evdev 14
+// reaches web pages as code=Backspace keyCode=8 and deletes the previous character.
+//
+// Characters a US keyboard lacks go on extra keycodes (xkbTextKeycodes), one per character on
+// level 1, in keymaps built for the text at hand. Characters outside the BMP still cannot reach
+// Chromium as keys; Type sends text through the input method where it can (input_im.go).
 
 const (
-	xkbFirstKeycode = 9 // evdev code 1; xkb keycode 8 (evdev 0, KEY_RESERVED) is never used
+	evdevOffset = 8
+	// xkbFirstKeycode is the lowest keycode a keymap declares; xkb keycode 8 (evdev 0,
+	// KEY_RESERVED) is never sent.
+	xkbFirstKeycode = 9
 	xkbLastKeycode  = 255
-	evdevOffset     = 8
 )
 
 // Real modifier masks as the virtual keyboard's modifiers request expects them.
@@ -30,38 +37,126 @@ const (
 )
 
 type xkbBaseKey struct {
-	keysym string
-	mod    uint32 // modifier mask the key sets while held, 0 for ordinary keys
-	modMap string // xkb modifier_map name
+	evdev  uint32
+	syms   []string // level 1, then level 2 (Shift) if the key has one
+	mod    uint32   // modifier mask the key sets while held, 0 for ordinary keys
+	modMap string   // xkb modifier_map name
 }
 
-// xkbBaseKeys is the fixed base layout, in keycode order. Never reorder or remove entries:
-// release-only recovery in another process relies on these keycodes staying put.
+func (k xkbBaseKey) keycode() uint32 { return k.evdev + evdevOffset }
+
+// xkbBaseKeys is the base layout: a US keyboard on Linux evdev codes (linux/input-event-codes.h).
 var xkbBaseKeys = func() []xkbBaseKey {
 	keys := []xkbBaseKey{
-		{"Shift_L", modShift, "Shift"}, {"Shift_R", modShift, "Shift"},
-		{"Control_L", modControl, "Control"}, {"Control_R", modControl, "Control"},
-		{"Alt_L", modMod1, "Mod1"}, {"Alt_R", modMod1, "Mod1"},
-		{"Super_L", modMod4, "Mod4"}, {"Super_R", modMod4, "Mod4"},
-		{"Return", 0, ""}, {"Tab", 0, ""}, {"Escape", 0, ""}, {"BackSpace", 0, ""}, {"Delete", 0, ""},
-		{"space", 0, ""}, {"Caps_Lock", 0, ""}, {"Insert", 0, ""},
-		{"Left", 0, ""}, {"Up", 0, ""}, {"Right", 0, ""}, {"Down", 0, ""},
-		{"Home", 0, ""}, {"End", 0, ""}, {"Prior", 0, ""}, {"Next", 0, ""},
+		{evdev: 42, syms: []string{"Shift_L"}, mod: modShift, modMap: "Shift"},
+		{evdev: 54, syms: []string{"Shift_R"}, mod: modShift, modMap: "Shift"},
+		{evdev: 29, syms: []string{"Control_L"}, mod: modControl, modMap: "Control"},
+		{evdev: 97, syms: []string{"Control_R"}, mod: modControl, modMap: "Control"},
+		{evdev: 56, syms: []string{"Alt_L"}, mod: modMod1, modMap: "Mod1"},
+		{evdev: 100, syms: []string{"Alt_R"}, mod: modMod1, modMap: "Mod1"},
+		{evdev: 125, syms: []string{"Super_L"}, mod: modMod4, modMap: "Mod4"},
+		{evdev: 126, syms: []string{"Super_R"}, mod: modMod4, modMap: "Mod4"},
+		{evdev: 28, syms: []string{"Return"}},
+		// Shift+Tab is ISO_Left_Tab, GTK's backward focus move.
+		{evdev: 15, syms: []string{"Tab", "ISO_Left_Tab"}},
+		{evdev: 1, syms: []string{"Escape"}},
+		{evdev: 14, syms: []string{"BackSpace"}},
+		{evdev: 111, syms: []string{"Delete"}},
+		{evdev: 57, syms: []string{"space"}},
+		{evdev: 58, syms: []string{"Caps_Lock"}},
+		{evdev: 110, syms: []string{"Insert"}},
+		{evdev: 105, syms: []string{"Left"}},
+		{evdev: 103, syms: []string{"Up"}},
+		{evdev: 106, syms: []string{"Right"}},
+		{evdev: 108, syms: []string{"Down"}},
+		{evdev: 102, syms: []string{"Home"}},
+		{evdev: 107, syms: []string{"End"}},
+		{evdev: 104, syms: []string{"Prior"}},
+		{evdev: 109, syms: []string{"Next"}},
 	}
 	for i := 1; i <= 12; i++ {
-		keys = append(keys, xkbBaseKey{keysym: fmt.Sprintf("F%d", i)})
+		ev := uint32(58 + i) // F1..F10 are 59..68
+		if i > 10 {
+			ev = uint32(87 + i - 11) // F11 87, F12 88
+		}
+		keys = append(keys, xkbBaseKey{evdev: ev, syms: []string{fmt.Sprintf("F%d", i)}})
 	}
-	for c := 'a'; c <= 'z'; c++ {
-		keys = append(keys, xkbBaseKey{keysym: string(c)})
+	// Letters, with the capital on level 2 so Shift+letter matches shortcuts like Ctrl+Shift+U.
+	for i, row := range []string{"qwertyuiop", "asdfghjkl", "zxcvbnm"} {
+		first := []uint32{16, 30, 44}[i]
+		for j, c := range row {
+			keys = append(keys, xkbBaseKey{evdev: first + uint32(j), syms: []string{string(c), strings.ToUpper(string(c))}})
+		}
 	}
-	for c := '0'; c <= '9'; c++ {
-		keys = append(keys, xkbBaseKey{keysym: string(c)})
+	for i, pair := range [][2]string{
+		{"1", "exclam"}, {"2", "at"}, {"3", "numbersign"}, {"4", "dollar"}, {"5", "percent"},
+		{"6", "asciicircum"}, {"7", "ampersand"}, {"8", "asterisk"}, {"9", "parenleft"}, {"0", "parenright"},
+	} {
+		keys = append(keys, xkbBaseKey{evdev: uint32(2 + i), syms: pair[:]})
+	}
+	for _, k := range []struct {
+		evdev      uint32
+		low, upper string
+	}{
+		{41, "grave", "asciitilde"}, {12, "minus", "underscore"}, {13, "equal", "plus"},
+		{26, "bracketleft", "braceleft"}, {27, "bracketright", "braceright"}, {43, "backslash", "bar"},
+		{39, "semicolon", "colon"}, {40, "apostrophe", "quotedbl"},
+		{51, "comma", "less"}, {52, "period", "greater"}, {53, "slash", "question"},
+	} {
+		keys = append(keys, xkbBaseKey{evdev: k.evdev, syms: []string{k.low, k.upper}})
 	}
 	return keys
 }()
 
-// xkbTokenKeysym maps Dive key tokens (the same vocabulary as the macOS and Windows executors)
-// to base-layout keysyms.
+// usRunes maps each character the base layout types to its key and whether Shift is needed.
+var usRunes = func() map[rune]runeKey {
+	named := map[string]rune{
+		"exclam": '!', "at": '@', "numbersign": '#', "dollar": '$', "percent": '%', "asciicircum": '^',
+		"ampersand": '&', "asterisk": '*', "parenleft": '(', "parenright": ')',
+		"grave": '`', "asciitilde": '~', "minus": '-', "underscore": '_', "equal": '=', "plus": '+',
+		"bracketleft": '[', "braceleft": '{', "bracketright": ']', "braceright": '}', "backslash": '\\',
+		"bar": '|', "semicolon": ';', "colon": ':', "apostrophe": '\'', "quotedbl": '"', "comma": ',',
+		"less": '<', "period": '.', "greater": '>', "slash": '/', "question": '?',
+		"space": ' ', "Return": '\n', "Tab": '\t',
+	}
+	out := map[rune]runeKey{}
+	for _, k := range xkbBaseKeys {
+		for level, sym := range k.syms {
+			r, ok := named[sym]
+			if !ok && len(sym) == 1 {
+				r, ok = rune(sym[0]), true
+			}
+			if ok && k.mod == 0 {
+				out[r] = runeKey{kc: k.keycode(), shift: level == 1}
+			}
+		}
+	}
+	return out
+}()
+
+type runeKey struct {
+	kc    uint32
+	shift bool
+}
+
+// xkbTextKeycodes are the keycodes for characters outside the base layout. Chromium drops key
+// events whose evdev code it has no DomCode for, and derives keyCode from the DomCode when the
+// character is not a letter or digit, so these are real keys whose keyCode nothing acts on: F13-F24,
+// the keypad without Enter (keyCode 13 would submit forms), and the ISO and JIS extra keys.
+var xkbTextKeycodes = func() []uint32 {
+	evdev := []uint32{
+		183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, // F13-F24
+		55, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 98, 117, 121, 179, 180, // keypad
+		86, 89, 124, // 102nd (ISO <>), RO, YEN
+	}
+	out := make([]uint32, len(evdev))
+	for i, c := range evdev {
+		out[i] = c + evdevOffset
+	}
+	return out
+}()
+
+// xkbTokenKeysym maps key tokens to base-layout keysyms.
 var xkbTokenKeysym = map[string]string{
 	"backspace": "BackSpace", "tab": "Tab", "enter": "Return", "return": "Return",
 	"shift": "Shift_L", "lshift": "Shift_L", "shiftleft": "Shift_L", "rshift": "Shift_R", "shiftright": "Shift_R",
@@ -82,20 +177,21 @@ func init() {
 	}
 }
 
-// baseKeycode returns the fixed xkb keycode and modifier mask for a key token.
+// baseKeycode returns the xkb keycode and modifier mask for a key token: a name from
+// xkbTokenKeysym or a single character a US keyboard types without Shift ("a", "1", "/").
 func baseKeycode(token string) (keycode uint32, mod uint32, ok bool) {
 	t := strings.ToLower(strings.TrimSpace(token))
-	sym, found := xkbTokenKeysym[t]
-	if !found {
-		if len(t) == 1 && ((t[0] >= 'a' && t[0] <= 'z') || (t[0] >= '0' && t[0] <= '9')) {
-			sym = t
-		} else {
-			return 0, 0, false
+	if sym, found := xkbTokenKeysym[t]; found {
+		for _, k := range xkbBaseKeys {
+			if k.syms[0] == sym {
+				return k.keycode(), k.mod, true
+			}
 		}
+		return 0, 0, false
 	}
-	for i, k := range xkbBaseKeys {
-		if k.keysym == sym {
-			return uint32(xkbFirstKeycode + i), k.mod, true
+	if rs := []rune(t); len(rs) == 1 {
+		if k, found := usRunes[rs[0]]; found && !k.shift {
+			return k.kc, 0, true
 		}
 	}
 	return 0, 0, false
@@ -116,23 +212,13 @@ func textKeysymName(r rune) string {
 	return fmt.Sprintf("U%04X", r)
 }
 
-// baseRuneKeycode returns the base-layout keycode that types r unshifted, if there is one.
-func baseRuneKeycode(r rune) (uint32, bool) {
-	switch {
-	case r == '\n' || r == '\r':
-		kc, _, ok := baseKeycode("return")
-		return kc, ok
-	case r == '\t':
-		kc, _, ok := baseKeycode("tab")
-		return kc, ok
-	case r == ' ':
-		kc, _, ok := baseKeycode("space")
-		return kc, ok
-	case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-		kc, _, ok := baseKeycode(string(r))
-		return kc, ok
+// baseRuneKeycode returns the base-layout key that types r and whether it needs Shift.
+func baseRuneKeycode(r rune) (runeKey, bool) {
+	if r == '\r' {
+		r = '\n'
 	}
-	return 0, false
+	k, ok := usRunes[r]
+	return k, ok
 }
 
 // xkbKeymap is one uploadable keymap and the keycodes of the characters it carries.
@@ -142,13 +228,13 @@ type xkbKeymap struct {
 }
 
 // buildKeymaps lays out the base keys plus the distinct characters of text, splitting across as
-// many keymaps as the free keycodes require. Characters are assigned in first-use order.
+// many keymaps as the text keycodes require. Characters are assigned in first-use order.
 func buildKeymaps(text string) ([]xkbKeymap, error) {
 	var order []rune
 	seen := map[rune]bool{}
 	for _, r := range text {
 		if textKeysymName(r) == "" {
-			return nil, fmt.Errorf("executor: character %U cannot be typed", r)
+			return nil, fmt.Errorf("wayland: character %U cannot be typed", r)
 		}
 		if _, base := baseRuneKeycode(r); base {
 			continue
@@ -158,7 +244,7 @@ func buildKeymaps(text string) ([]xkbKeymap, error) {
 			order = append(order, r)
 		}
 	}
-	free := xkbLastKeycode - (xkbFirstKeycode + len(xkbBaseKeys)) + 1
+	free := len(xkbTextKeycodes)
 	var maps []xkbKeymap
 	for len(order) > 0 || len(maps) == 0 {
 		n := min(len(order), free)
@@ -169,30 +255,38 @@ func buildKeymaps(text string) ([]xkbKeymap, error) {
 }
 
 func renderKeymap(chars []rune) xkbKeymap {
-	var b strings.Builder
-	last := xkbFirstKeycode + len(xkbBaseKeys) + len(chars) - 1
-	b.WriteString("xkb_keymap {\n")
-	fmt.Fprintf(&b, "xkb_keycodes \"dive\" {\n minimum = %d;\n maximum = %d;\n", xkbFirstKeycode-1, max(last, xkbFirstKeycode))
-	for kc := xkbFirstKeycode; kc <= last; kc++ {
-		fmt.Fprintf(&b, " <K%d> = %d;\n", kc, kc)
+	type line struct {
+		kc   uint32
+		text string
 	}
-	b.WriteString("};\n")
-	b.WriteString("xkb_types \"dive\" { include \"complete\" };\n")
-	b.WriteString("xkb_compatibility \"dive\" { include \"complete\" };\n")
-	b.WriteString("xkb_symbols \"dive\" {\n")
-	mods := map[string][]string{}
-	for i, k := range xkbBaseKeys {
-		kc := xkbFirstKeycode + i
-		fmt.Fprintf(&b, " key <K%d> { [ %s ] };\n", kc, levels(k.keysym))
+	var lines []line
+	mods := map[string][]uint32{}
+	for _, k := range xkbBaseKeys {
+		lines = append(lines, line{k.keycode(), strings.Join(k.syms, ", ")})
 		if k.modMap != "" {
-			mods[k.modMap] = append(mods[k.modMap], fmt.Sprintf("<K%d>", kc))
+			mods[k.modMap] = append(mods[k.modMap], k.keycode())
 		}
 	}
 	km := xkbKeymap{chars: map[rune]uint32{}}
 	for i, r := range chars {
-		kc := xkbFirstKeycode + len(xkbBaseKeys) + i
-		fmt.Fprintf(&b, " key <K%d> { [ %s ] };\n", kc, textKeysymName(r))
-		km.chars[r] = uint32(kc)
+		kc := xkbTextKeycodes[i]
+		lines = append(lines, line{kc, textKeysymName(r)})
+		km.chars[r] = kc
+	}
+	sort.Slice(lines, func(i, j int) bool { return lines[i].kc < lines[j].kc })
+
+	var b strings.Builder
+	b.WriteString("xkb_keymap {\n")
+	fmt.Fprintf(&b, "xkb_keycodes \"fazai\" {\n minimum = %d;\n maximum = %d;\n", xkbFirstKeycode-1, xkbLastKeycode)
+	for _, l := range lines {
+		fmt.Fprintf(&b, " <K%d> = %d;\n", l.kc, l.kc)
+	}
+	b.WriteString("};\n")
+	b.WriteString("xkb_types \"fazai\" { include \"complete\" };\n")
+	b.WriteString("xkb_compatibility \"fazai\" { include \"complete\" };\n")
+	b.WriteString("xkb_symbols \"fazai\" {\n")
+	for _, l := range lines {
+		fmt.Fprintf(&b, " key <K%d> { [ %s ] };\n", l.kc, l.text)
 	}
 	names := make([]string, 0, len(mods))
 	for n := range mods {
@@ -200,22 +294,13 @@ func renderKeymap(chars []rune) xkbKeymap {
 	}
 	sort.Strings(names)
 	for _, n := range names {
-		fmt.Fprintf(&b, " modifier_map %s { %s };\n", n, strings.Join(mods[n], ", "))
+		var ks []string
+		for _, kc := range mods[n] {
+			ks = append(ks, fmt.Sprintf("<K%d>", kc))
+		}
+		fmt.Fprintf(&b, " modifier_map %s { %s };\n", n, strings.Join(ks, ", "))
 	}
 	b.WriteString("};\n};\n")
 	km.text = b.String()
 	return km
-}
-
-// levels gives a base key its shifted level, so a chord with Shift produces what an app expects
-// from a real keyboard: Shift+Tab is ISO_Left_Tab (GTK's backward focus move) and Shift+letter the
-// capital letter (shortcuts such as Ctrl+Shift+U match on it).
-func levels(sym string) string {
-	switch {
-	case sym == "Tab":
-		return "Tab, ISO_Left_Tab"
-	case len(sym) == 1 && sym[0] >= 'a' && sym[0] <= 'z':
-		return sym + ", " + strings.ToUpper(sym)
-	}
-	return sym
 }

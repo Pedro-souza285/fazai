@@ -69,6 +69,10 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 	if err := e.session(ctx); err != nil {
 		return err
 	}
+	if err := e.ensureInputMethod(); err != nil {
+		e.reset()
+		return err
+	}
 	deadline := time.Now().Add(2 * time.Minute)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -252,7 +256,10 @@ func (e *Input) Keys(ctx context.Context, keys []string) error {
 	})
 }
 
-// Type types text exactly, independent of the user's keyboard layout.
+// Type types text exactly, independent of the user's keyboard layout. When the focused field takes
+// input-method text it goes in that way, as an IME would send it: key events cannot carry
+// characters outside the BMP to Chromium (its KeyEvent holds one UTF-16 unit, so emoji vanish).
+// Newlines and tabs are always real Return and Tab presses, so "url\n" still submits.
 func (e *Input) Type(ctx context.Context, text string) error {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	maps, err := buildKeymaps(text)
@@ -267,7 +274,16 @@ func (e *Input) Type(ctx context.Context, text string) error {
 				}
 			}
 		}
-		_, err := e.typeText(ctx, text, maps)
+		rest, err := e.commitText(ctx, text)
+		if err != nil || rest == "" {
+			return err
+		}
+		if rest != text {
+			if maps, err = buildKeymaps(rest); err != nil {
+				return err
+			}
+		}
+		_, err = e.typeText(ctx, rest, maps)
 		return err
 	})
 }
@@ -319,31 +335,36 @@ func (e *Input) typeText(ctx context.Context, text string, maps []xkbKeymap) (in
 		if err := ctx.Err(); err != nil {
 			return typed, err
 		}
-		kc, ok := baseRuneKeycode(r)
+		if k, base := baseRuneKeycode(r); base {
+			if err := e.tap(k.kc, k.shift); err != nil {
+				return typed, err
+			}
+			typed++
+			if err := sleepContext(ctx, textKeyDelay); err != nil {
+				return typed, err
+			}
+			continue
+		}
+		kc, ok := maps[cur].chars[r]
 		if !ok {
-			if kc, ok = maps[cur].chars[r]; !ok {
-				for i, km := range maps {
-					if c, has := km.chars[r]; has {
-						if err := e.conn.Roundtrip(e.handleEvent); err != nil {
-							return typed, err
-						}
-						if err := e.uploadKeymap(km.text); err != nil {
-							return typed, err
-						}
-						cur, kc, ok = i, c, true
-						break
+			for i, km := range maps {
+				if c, has := km.chars[r]; has {
+					if err := e.conn.Roundtrip(e.handleEvent); err != nil {
+						return typed, err
 					}
+					if err := e.uploadKeymap(km.text); err != nil {
+						return typed, err
+					}
+					cur, kc, ok = i, c, true
+					break
 				}
 			}
 		}
 		if !ok {
 			return typed, fmt.Errorf("wayland: no keycode for %U", r)
 		}
-		if err := e.key(kc, true); err != nil {
+		if err := e.tap(kc, false); err != nil {
 			return typed, err
-		}
-		if err := e.key(kc, false); err != nil {
-			return typed + 1, err
 		}
 		typed++
 		if err := sleepContext(ctx, textKeyDelay); err != nil {
@@ -351,6 +372,26 @@ func (e *Input) typeText(ctx context.Context, text string, maps []xkbKeymap) (in
 		}
 	}
 	return typed, nil
+}
+
+// tap presses and releases one key, holding Shift around it when asked.
+func (e *Input) tap(kc uint32, shift bool) error {
+	shiftKC, _, _ := baseKeycode("shift")
+	if shift {
+		if err := e.baseKey(shiftKC, modShift, true); err != nil {
+			return err
+		}
+	}
+	if err := e.key(kc, true); err != nil {
+		return err
+	}
+	if err := e.key(kc, false); err != nil {
+		return err
+	}
+	if shift {
+		return e.baseKey(shiftKC, modShift, false)
+	}
+	return nil
 }
 
 func (e *Input) baseKeymap() string {

@@ -46,6 +46,8 @@ If dictation works but the words are wrong, set a **Language hint** in [Settings
 
 **The capsule doesn't take keyboard focus.** On niri, a capsule that was already open may need a click before it takes the keyboard. Esc and the buttons still work with the mouse.
 
+**Emoji go missing when fazai types in a browser.** fazai types text the way an input method does when the focused field supports it, which carries any character. If you run an input method of your own (fcitx5, IBus), the compositor gives it that role and fazai types with key presses instead, and Chromium-based apps (Chrome, Helium, Electron) drop emoji typed as keys. Ask Claude to paste the text instead.
+
 **Nothing happens after “Approval needed”.** The capsule is waiting for you: press Enter or **Allow**, or `fazai ctl approve`.
 
 ## Logs

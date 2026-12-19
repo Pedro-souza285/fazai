@@ -23,7 +23,8 @@ import (
 //   - pointer: zwlr_virtual_pointer_v1, one device per output (v2 create_virtual_pointer_with_output)
 //     so absolute positions are output-relative desktop logical coordinates, the same space the
 //     Linux observer reports;
-//   - keyboard: zwp_virtual_keyboard_v1 with Dive's own XKB keymap (linux_keymap.go);
+//   - keyboard: zwp_virtual_keyboard_v1 with fazai's own XKB keymap (keymap.go);
+//   - text: zwp_input_method_v2 when the focused field is active, keys otherwise (input_im.go);
 //   - focus_window: niri IPC, verified against the broker-authoritative target PID.
 //
 // Synthetic Wayland input never passes through evdev, so the evdev takeover watcher only ever
@@ -97,6 +98,9 @@ type Input struct {
 	anyPointer uint32               // v1 fallback: one pointer over the whole layout
 	keyboard   uint32
 	keymapText string
+	imManager  uint32       // zwp_input_method_manager_v2, 0 when the compositor has none
+	im         *inputMethod // held while fazai acts, released imHold after the last action
+	imTimer    *time.Timer
 	mods       uint32
 	start      time.Time
 
@@ -164,6 +168,7 @@ func (e *Input) reset() {
 	e.conn, e.registry, e.seat = nil, 0, 0
 	e.vpManager, e.vpVersion, e.vkManager, e.xdgManager = 0, 0, 0, 0
 	e.outputs, e.anyPointer, e.keyboard, e.keymapText, e.mods = nil, 0, 0, "", 0
+	e.imManager, e.im = 0, nil
 }
 
 func (e *Input) bind(name uint32, iface string, version uint32) (uint32, error) {
@@ -193,6 +198,8 @@ func (e *Input) handleEvent(m wire.Message) error {
 			e.vpManager, err = e.bind(name, iface, e.vpVersion)
 		case "zwp_virtual_keyboard_manager_v1":
 			e.vkManager, err = e.bind(name, iface, 1)
+		case "zwp_input_method_manager_v2":
+			e.imManager, err = e.bind(name, iface, 1)
 		case "zxdg_output_manager_v1":
 			e.xdgManager, err = e.bind(name, iface, min(version, 3))
 			for _, o := range e.outputs {
@@ -214,6 +221,8 @@ func (e *Input) handleEvent(m wire.Message) error {
 				_ = e.conn.Send(o.pointer, 8, nil) // destroy
 			}
 		}
+	case e.im != nil && m.Obj == e.im.obj:
+		e.handleInputMethodEvent(m)
 	default:
 		for _, o := range e.outputs {
 			if m.Obj != o.xdg {

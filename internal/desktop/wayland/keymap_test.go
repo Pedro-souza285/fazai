@@ -5,23 +5,62 @@ import (
 	"testing"
 )
 
-// Release-only recovery in another process (dive-supervisor) relies on these keycodes never moving.
-func TestBaseKeycodesAreStable(t *testing.T) {
+// Keys sit on their real evdev codes (+8 for xkb): apps such as Chromium name the physical key
+// from the code, and a space on any other code reaches web pages as some other key.
+func TestBaseKeycodesAreRealKeys(t *testing.T) {
 	for tok, want := range map[string]uint32{
-		"shift": 9, "rshift": 10, "ctrl": 11, "alt": 13, "cmd": 15, "super": 15,
-		"enter": 17, "tab": 18, "esc": 19, "backspace": 20, "delete": 21, "space": 22,
-		"left": 25, "pagedown": 32, "f1": 33, "f12": 44, "a": 45, "z": 70, "0": 71, "9": 80,
-		"A": 45, " Ctrl ": 11,
+		"shift": 42, "rshift": 54, "ctrl": 29, "alt": 56, "cmd": 125, "super": 125,
+		"enter": 28, "tab": 15, "esc": 1, "backspace": 14, "delete": 111, "space": 57,
+		"left": 105, "pagedown": 109, "f1": 59, "f10": 68, "f11": 87, "f12": 88,
+		"a": 30, "q": 16, "z": 44, "m": 50, "1": 2, "0": 11, "/": 53, "-": 12,
+		"A": 30, " Ctrl ": 29,
 	} {
-		if got, _, ok := baseKeycode(tok); !ok || got != want {
-			t.Errorf("baseKeycode(%q) = %d, %v; want %d", tok, got, ok, want)
+		if got, _, ok := baseKeycode(tok); !ok || got != want+evdevOffset {
+			t.Errorf("baseKeycode(%q) = %d, %v; want evdev %d", tok, got, ok, want)
 		}
 	}
-	if _, _, ok := baseKeycode("hyper"); ok {
-		t.Error("unknown token must be rejected")
+	for _, tok := range []string{"hyper", "!", "é"} {
+		if _, _, ok := baseKeycode(tok); ok {
+			t.Errorf("token %q must be rejected", tok)
+		}
 	}
 	if _, mod, _ := baseKeycode("ctrl"); mod != modControl {
 		t.Errorf("ctrl modifier mask %d", mod)
+	}
+}
+
+func TestBaseRunesUseShiftLikeAUSKeyboard(t *testing.T) {
+	for r, want := range map[rune]runeKey{
+		'a': {30 + evdevOffset, false}, 'A': {30 + evdevOffset, true}, ' ': {57 + evdevOffset, false},
+		'!': {2 + evdevOffset, true}, '"': {40 + evdevOffset, true}, '\'': {40 + evdevOffset, false},
+		'~': {41 + evdevOffset, true}, '\n': {28 + evdevOffset, false}, '\r': {28 + evdevOffset, false},
+	} {
+		if got, ok := baseRuneKeycode(r); !ok || got != want {
+			t.Errorf("baseRuneKeycode(%q) = %+v, %v; want %+v", r, got, ok, want)
+		}
+	}
+	if _, ok := baseRuneKeycode('é'); ok {
+		t.Error("é is not on a US keyboard")
+	}
+}
+
+func TestTextKeycodesAvoidBaseKeys(t *testing.T) {
+	base := map[uint32]bool{}
+	for _, k := range xkbBaseKeys {
+		if base[k.keycode()] {
+			t.Errorf("keycode %d used twice in the base layout", k.keycode())
+		}
+		base[k.keycode()] = true
+	}
+	seen := map[uint32]bool{}
+	for _, kc := range xkbTextKeycodes {
+		if base[kc] || seen[kc] || kc < xkbFirstKeycode || kc > xkbLastKeycode {
+			t.Errorf("text keycode %d collides or is out of range", kc)
+		}
+		seen[kc] = true
+	}
+	if seen[96+evdevOffset] {
+		t.Error("keypad Enter reaches pages as keyCode 13 and must not carry text")
 	}
 }
 
@@ -37,25 +76,29 @@ func TestTextKeysyms(t *testing.T) {
 }
 
 func TestBuildKeymapsSplitsAndReusesBaseKeys(t *testing.T) {
-	maps, err := buildKeymaps("hello world 123\n")
+	maps, err := buildKeymaps("Hello, World! 123 \"ok\"\n")
 	if err != nil || len(maps) != 1 || len(maps[0].chars) != 0 {
-		t.Fatalf("plain lowercase text should need only the base keymap: %d maps, %v", len(maps), err)
+		t.Fatalf("US keyboard text should need only the base keymap: %d maps, %v", len(maps), err)
 	}
 	var b strings.Builder
 	for r := rune(0x4e00); r < 0x4e00+400; r++ {
 		b.WriteRune(r)
 	}
 	maps, err = buildKeymaps(b.String())
-	if err != nil || len(maps) != 3 {
-		t.Fatalf("400 extra characters: %d keymaps, %v", len(maps), err)
+	if want := (400 + len(xkbTextKeycodes) - 1) / len(xkbTextKeycodes); err != nil || len(maps) != want {
+		t.Fatalf("400 extra characters: %d keymaps, %v; want %d", len(maps), err, want)
+	}
+	text := map[uint32]bool{}
+	for _, kc := range xkbTextKeycodes {
+		text[kc] = true
 	}
 	for _, km := range maps {
-		if !strings.Contains(km.text, "key <K9> { [ Shift_L ] };") || !strings.Contains(km.text, "modifier_map Control { <K11>, <K12> };") {
-			t.Fatal("every keymap must carry the fixed base layout")
+		if !strings.Contains(km.text, "key <K50> { [ Shift_L ] };") || !strings.Contains(km.text, "modifier_map Control { <K37>, <K105> };") {
+			t.Fatal("every keymap must carry the base layout")
 		}
 		for _, kc := range km.chars {
-			if kc < uint32(xkbFirstKeycode+len(xkbBaseKeys)) || kc > xkbLastKeycode {
-				t.Fatalf("text keycode %d outside the free range", kc)
+			if !text[kc] {
+				t.Fatalf("text keycode %d is not one of xkbTextKeycodes", kc)
 			}
 		}
 	}
@@ -63,7 +106,7 @@ func TestBuildKeymapsSplitsAndReusesBaseKeys(t *testing.T) {
 
 func TestBaseKeysHaveShiftLevels(t *testing.T) {
 	km := renderKeymap(nil).text
-	for _, want := range []string{"[ Tab, ISO_Left_Tab ]", "[ a, A ]", "[ u, U ]"} {
+	for _, want := range []string{"[ Tab, ISO_Left_Tab ]", "[ a, A ]", "[ u, U ]", "[ 1, exclam ]", "[ apostrophe, quotedbl ]"} {
 		if !strings.Contains(km, want) {
 			t.Errorf("keymap lacks %q", want)
 		}

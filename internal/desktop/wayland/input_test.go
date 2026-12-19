@@ -31,6 +31,9 @@ type fakeCompositor struct {
 	keymaps []string
 	vpVer   uint32
 	stall   atomic.Bool // stop answering wl_display.sync (a wedged compositor)
+	// imMode, when set, advertises zwp_input_method_manager_v2: "active" activates a new input
+	// method at once (a text field has focus), "idle" never does, "unavailable" refuses it.
+	imMode  string      // guarded by mu
 	hotplug atomic.Bool // announce hotplugOutput (global 9) before answering the next sync
 }
 
@@ -74,6 +77,12 @@ func (fc *fakeCompositor) log(format string, args ...any) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.events = append(fc.events, strings.TrimSpace(sprintf(format, args...)))
+}
+
+func (fc *fakeCompositor) setIMMode(mode string) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.imMode = mode
 }
 
 func (fc *fakeCompositor) Events() []string {
@@ -131,6 +140,15 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 					iface string
 					ver   uint32
 				}{{"wl_seat", 7}, {"zwlr_virtual_pointer_manager_v1", fc.vpVer}, {"zwp_virtual_keyboard_manager_v1", 1}, {"wl_output", 4}, {"wl_output", 4}, {"zxdg_output_manager_v1", 3}}
+				fc.mu.Lock()
+				imMode := fc.imMode
+				fc.mu.Unlock()
+				if imMode != "" {
+					globals = append(globals, struct {
+						iface string
+						ver   uint32
+					}{"zwp_input_method_manager_v2", 1})
+				}
 				for i, g := range globals {
 					send(reg, 0, (&wire.Args{}).U32(uint32(i+1)).Str(g.iface).U32(g.ver))
 				}
@@ -175,6 +193,31 @@ func (fc *fakeCompositor) serve(c *net.UnixConn) {
 				fc.ifaces[id] = "ptr"
 				fc.ptrOut[id] = -1
 				fc.mu.Unlock()
+			case iface == "zwp_input_method_manager_v2" && m.Opcode == 0: // get_input_method
+				_, id := r.U32(), r.U32()
+				fc.mu.Lock()
+				fc.ifaces[id] = "im"
+				fc.mu.Unlock()
+				fc.log("im create")
+				fc.mu.Lock()
+				imMode := fc.imMode
+				fc.mu.Unlock()
+				switch imMode {
+				case "active":
+					send(id, 0, nil) // activate
+					send(id, 5, nil) // done
+				case "unavailable":
+					send(id, 6, nil)
+				}
+			case iface == "im":
+				switch m.Opcode {
+				case imCommitString:
+					fc.log("im text %q", r.Str())
+				case imCommit:
+					fc.log("im commit %d", r.U32())
+				case imDestroy:
+					fc.log("im destroy")
+				}
 			case iface == "zwp_virtual_keyboard_manager_v1" && m.Opcode == 0:
 				_, id := r.U32(), r.U32()
 				fc.mu.Lock()
@@ -344,7 +387,7 @@ func TestLinuxExecutorTypesTextInOrderAcrossKeymaps(t *testing.T) {
 	for r := rune(0x4e00); r < 0x4e00+200; r++ {
 		b.WriteRune(r)
 	}
-	b.WriteString(" é\n")
+	b.WriteString(" é \"Hi!\" ~ok\n")
 	text := b.String()
 	if err := e.Type(context.Background(), text); err != nil {
 		t.Fatal(err)
@@ -356,17 +399,31 @@ func TestLinuxExecutorTypesTextInOrderAcrossKeymaps(t *testing.T) {
 		t.Fatalf("expected base + two text keymaps, got %d", len(keymaps))
 	}
 	// Replay the key presses through the keymaps actually uploaded and compare with the text.
-	cur := map[uint32]string{}
+	shiftKC, _, _ := baseKeycode("shift")
+	cur := map[uint32][]string{}
+	shifted := false
 	var typed []string
 	for _, ev := range fc.Events() {
+		var kc uint32
 		switch {
 		case ev == "keymap":
 			cur = keycodeSyms(keymaps[0])
 			keymaps = keymaps[1:]
+		case strings.HasPrefix(ev, "mods "):
+			var m uint32
+			_, _ = sscanf(ev, "mods %d", &m)
+			shifted = m&modShift != 0
 		case strings.HasPrefix(ev, "key ") && strings.HasSuffix(ev, " 1"):
-			var kc uint32
 			_, _ = sscanf(ev, "key %d 1", &kc)
-			typed = append(typed, cur[kc])
+			if kc == shiftKC {
+				continue
+			}
+			syms := cur[kc]
+			if shifted && len(syms) > 1 {
+				typed = append(typed, syms[1])
+			} else if len(syms) > 0 {
+				typed = append(typed, syms[0])
+			}
 		}
 	}
 	var want []string
@@ -378,27 +435,34 @@ func TestLinuxExecutorTypesTextInOrderAcrossKeymaps(t *testing.T) {
 	}
 }
 
-// keycodeSyms maps keycodes to keysym names from a rendered keymap.
-func keycodeSyms(km string) map[uint32]string {
-	out := map[uint32]string{}
+// keycodeSyms maps keycodes to their keysym names per level from a rendered keymap.
+func keycodeSyms(km string) map[uint32][]string {
+	out := map[uint32][]string{}
 	for _, line := range strings.Split(km, "\n") {
+		line = strings.TrimSpace(line)
 		var kc uint32
-		var sym string
-		if n, _ := sscanf(strings.TrimSpace(line), "key <K%d> { [ %s ] };", &kc, &sym); n == 2 {
-			out[kc] = strings.TrimSuffix(sym, ",") // level 1 of "[ a, A ]"
+		if n, _ := sscanf(line, "key <K%d>", &kc); n != 1 {
+			continue
 		}
+		i, j := strings.Index(line, "[ "), strings.Index(line, " ]")
+		if i < 0 || j < i {
+			continue
+		}
+		out[kc] = strings.Split(line[i+2:j], ", ")
 	}
 	return out
 }
 
 func symForTest(r rune) string {
-	switch {
-	case r == '\n':
-		return "Return"
-	case r == ' ':
-		return "space"
-	case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-		return string(r)
+	if k, ok := baseRuneKeycode(r); ok {
+		for _, bk := range xkbBaseKeys {
+			if bk.keycode() == k.kc {
+				if k.shift {
+					return bk.syms[1]
+				}
+				return bk.syms[0]
+			}
+		}
 	}
 	return textKeysymName(r)
 }
@@ -491,5 +555,77 @@ func TestHotpluggedOutputUsableOnNextAction(t *testing.T) {
 	fc.hotplug.Store(true)
 	if err := e.Click(context.Background(), desktop.Point{X: -100, Y: 50}, desktop.ButtonLeft, 1); err != nil {
 		t.Fatalf("click on the hotplugged output: %v", err)
+	}
+}
+
+func TestTypeCommitsTextThroughAnActiveInputMethod(t *testing.T) {
+	fc := startFakeCompositor(t, 2)
+	fc.setIMMode("active")
+	e := newTestExecutor()
+	if err := e.Type(context.Background(), "Olá 🚀🎙️\nsecond\tline"); err != nil {
+		t.Fatal(err)
+	}
+	enter, _, _ := baseKeycode("enter")
+	tab, _, _ := baseKeycode("tab")
+	got := filterEvents(fc.Events(), "im text", "im commit", "key ")
+	want := []string{
+		`im text "Olá 🚀🎙️"`, "im commit 1",
+		sprintf("key %d 1", enter), sprintf("key %d 0", enter),
+		`im text "second"`, "im commit 1",
+		sprintf("key %d 1", tab), sprintf("key %d 0", tab),
+		`im text "line"`, "im commit 1",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("input method typing\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestTypeFallsBackToKeysWithoutAnActiveField(t *testing.T) {
+	for _, mode := range []string{"idle", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			fc := startFakeCompositor(t, 2)
+			fc.setIMMode(mode)
+			e := newTestExecutor()
+			if err := e.Type(context.Background(), "ok"); err != nil {
+				t.Fatal(err)
+			}
+			if got := filterEvents(fc.Events(), "im text"); len(got) != 0 {
+				t.Fatalf("committed text without an active field: %v", got)
+			}
+			if got := filterEvents(fc.Events(), "key "); len(got) != 4 {
+				t.Fatalf("want two key taps, got %v", got)
+			}
+		})
+	}
+}
+
+func TestInputMethodIsHeldAcrossActions(t *testing.T) {
+	fc := startFakeCompositor(t, 2)
+	fc.setIMMode("active")
+	e := newTestExecutor()
+	for i := 0; i < 2; i++ {
+		if err := e.Type(context.Background(), "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := filterEvents(fc.Events(), "im create", "im destroy"); len(got) != 1 || got[0] != "im create" {
+		t.Fatalf("one input method for both actions, still held: %v", got)
+	}
+	e.releaseInputMethod()
+	if err := e.conn.Roundtrip(e.handleEvent); err != nil {
+		t.Fatal(err)
+	}
+	if got := filterEvents(fc.Events(), "im destroy"); len(got) != 1 {
+		t.Fatalf("release must destroy the input method: %v", fc.Events())
+	}
+}
+
+func TestChunkEndKeepsRunesWhole(t *testing.T) {
+	s := strings.Repeat("é", 10) // 2 bytes each
+	if n := chunkEnd(s, 5); n != 4 {
+		t.Fatalf("chunkEnd = %d, want 4", n)
+	}
+	if n := chunkEnd("abc", 10); n != 3 {
+		t.Fatalf("chunkEnd short = %d", n)
 	}
 }
