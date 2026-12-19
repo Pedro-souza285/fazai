@@ -183,7 +183,7 @@ func renderKeymap(chars []rune) xkbKeymap {
 	mods := map[string][]string{}
 	for i, k := range xkbBaseKeys {
 		kc := xkbFirstKeycode + i
-		fmt.Fprintf(&b, " key <K%d> { [ %s ] };\n", kc, k.keysym)
+		fmt.Fprintf(&b, " key <K%d> { [ %s ] };\n", kc, levels(k.keysym))
 		if k.modMap != "" {
 			mods[k.modMap] = append(mods[k.modMap], fmt.Sprintf("<K%d>", kc))
 		}
@@ -205,4 +205,17 @@ func renderKeymap(chars []rune) xkbKeymap {
 	b.WriteString("};\n};\n")
 	km.text = b.String()
 	return km
+}
+
+// levels gives a base key its shifted level, so a chord with Shift produces what an app expects
+// from a real keyboard: Shift+Tab is ISO_Left_Tab (GTK's backward focus move) and Shift+letter the
+// capital letter (shortcuts such as Ctrl+Shift+U match on it).
+func levels(sym string) string {
+	switch {
+	case sym == "Tab":
+		return "Tab, ISO_Left_Tab"
+	case len(sym) == 1 && sym[0] >= 'a' && sym[0] <= 'z':
+		return sym + ", " + strings.ToUpper(sym)
+	}
+	return sym
 }

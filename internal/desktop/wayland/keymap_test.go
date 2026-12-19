@@ -60,3 +60,12 @@ func TestBuildKeymapsSplitsAndReusesBaseKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseKeysHaveShiftLevels(t *testing.T) {
+	km := renderKeymap(nil).text
+	for _, want := range []string{"[ Tab, ISO_Left_Tab ]", "[ a, A ]", "[ u, U ]"} {
+		if !strings.Contains(km, want) {
+			t.Errorf("keymap lacks %q", want)
+		}
+	}
+}

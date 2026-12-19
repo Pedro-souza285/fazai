@@ -385,7 +385,7 @@ func keycodeSyms(km string) map[uint32]string {
 		var kc uint32
 		var sym string
 		if n, _ := sscanf(strings.TrimSpace(line), "key <K%d> { [ %s ] };", &kc, &sym); n == 2 {
-			out[kc] = sym
+			out[kc] = strings.TrimSuffix(sym, ",") // level 1 of "[ a, A ]"
 		}
 	}
 	return out
