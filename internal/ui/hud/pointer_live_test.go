@@ -8,7 +8,6 @@ import (
 
 	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
-	"github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -52,10 +51,12 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 		t.Fatal("the display has no seat")
 	}
 	seatCaps := func() gdk.SeatCapabilities { return gdk.BaseSeat(seat).Capabilities() }
-	waitHUD(l, "the seat to have keyboard and pointer", func() bool {
-		caps := seatCaps()
-		return caps.Has(gdk.SeatCapabilityKeyboard) && caps.Has(gdk.SeatCapabilityPointer)
-	}, func() string { return fmt.Sprintf("seat capabilities=%v", seatCaps()) })
+	waitHUDStage(l, "seat to have keyboard and pointer",
+		func() string { return fmt.Sprintf("seatCaps=%v", seatCaps()) },
+		func() bool {
+			caps := seatCaps()
+			return caps.Has(gdk.SeatCapabilityKeyboard) && caps.Has(gdk.SeatCapabilityPointer)
+		})
 
 	presses := 0
 	controller, handle := gtkPressCounter(h, &presses)
@@ -63,6 +64,10 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 		coreglib.BaseObject(controller).HandlerDisconnect(handle)
 		h.w.win.RemoveController(controller)
 	}()
+
+	diag := func(region layout.Rect, sx, sy int) string {
+		return hudPointerDiag(h, presses, seatCaps(), region, sx, sy)
+	}
 
 	island := layout.Scene{Shape: layout.Island, StateClass: "fazai-thinking", Label: "Thinking"}
 	l.show(island, nil)
@@ -74,14 +79,13 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	if h.placed.Rect != first {
 		t.Fatalf("HUD placement rect %+v, want the island input region %+v", h.placed.Rect, first)
 	}
-	requireHUDPick(t, h, first.X+first.W/2, first.Y+first.H/2, "island baseline",
-		hudPointerDiag(h, presses, seatCaps(), first, hudRegionPoint(t, h, first.X+first.W/2, first.Y+first.H/2), first.X+first.W/2, first.Y+first.H/2))
+	baseX, baseY := first.X+first.W/2, first.Y+first.H/2
+	islandPoint := hudRegionPoint(t, h, baseX, baseY)
 	islandScreen := hudScreenRect(t, h, first)
-	islandPoint := hudRegionPoint(t, h, first.X+first.W/2, first.Y+first.H/2)
+	requireHUDPick(t, h, baseX, baseY, "island baseline", diag(first, baseX, baseY))
+	t.Logf("HUD stage island baseline: %s", diag(first, baseX, baseY))
 	clickHUD(l, in, "HUD island baseline", islandPoint)
-	waitHUDPresses(l, &presses, 1, "HUD island baseline press", func() string {
-		return hudPointerDiag(h, presses, seatCaps(), first, islandPoint, first.X+first.W/2, first.Y+first.H/2)
-	})
+	expectHUDPresses(l, &presses, 1, "HUD island baseline press", diag(first, baseX, baseY))
 
 	panel := layout.Scene{Shape: layout.Panel, StateClass: "fazai-error", Label: "Error", Close: true,
 		Error: "The request failed and the error panel is open."}
@@ -96,16 +100,16 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 	panelScreen := hudScreenRect(t, h, panelRegion)
 	// Put the probe well inside the panel's right extension, clearly outside the old
 	// island on the desktop, then map it back to surface coordinates through placement.
-	probeScreenX := (int(islandScreen.X+islandScreen.W) + int(panelScreen.X+panelScreen.W)) / 2
-	probeScreenY := int(panelScreen.Y + panelScreen.H/2)
+	probeScreenX := (islandScreen.X + islandScreen.W + panelScreen.X + panelScreen.W) / 2
+	probeScreenY := panelScreen.Y + panelScreen.H/2
 	const probeInset = 16
-	if probeScreenX < int(panelScreen.X)+probeInset || probeScreenX >= int(panelScreen.X+panelScreen.W)-probeInset ||
-		probeScreenY < int(panelScreen.Y)+probeInset || probeScreenY >= int(panelScreen.Y+panelScreen.H)-probeInset {
-		t.Fatalf("panel probe (%d,%d) is not well inside panel screen rect %+v", probeScreenX, probeScreenY, panelScreen)
+	if probeScreenX < panelScreen.X+probeInset || probeScreenX >= panelScreen.X+panelScreen.W-probeInset ||
+		probeScreenY < panelScreen.Y+probeInset || probeScreenY >= panelScreen.Y+panelScreen.H-probeInset {
+		t.Fatalf("panel probe screen (%d,%d) is not well inside panel screen rect %+v", probeScreenX, probeScreenY, panelScreen)
 	}
-	if probeScreenX < int(islandScreen.X+islandScreen.W)+probeInset {
-		t.Fatalf("panel probe x %d is not clearly outside old island screen right %d (island %+v, panel %+v)",
-			probeScreenX, int(islandScreen.X+islandScreen.W), islandScreen, panelScreen)
+	if probeScreenX < islandScreen.X+islandScreen.W+probeInset {
+		t.Fatalf("panel probe screen x %d is not clearly outside old island screen right %d (island %+v, panel %+v)",
+			probeScreenX, islandScreen.X+islandScreen.W, islandScreen, panelScreen)
 	}
 	originX, originY := hudWindowOrigin(t, h)
 	probeX, probeY := probeScreenX-originX, probeScreenY-originY
@@ -114,26 +118,38 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 		t.Fatalf("probe surface (%d,%d) maps to %+v, want (%d,%d) (window origin %d,%d)",
 			probeX, probeY, probe, probeScreenX, probeScreenY, originX, originY)
 	}
-	probeDiag := func(region layout.Rect) string {
-		return hudPointerDiag(h, presses, seatCaps(), region, probe, probeX, probeY)
+	// The same surface point must be well inside the panel and well outside the old
+	// island's local bounds too.
+	if probeX < panelRegion.X+probeInset || probeX >= panelRegion.X+panelRegion.W-probeInset ||
+		probeY < panelRegion.Y+probeInset || probeY >= panelRegion.Y+panelRegion.H-probeInset {
+		t.Fatalf("probe surface (%d,%d) is not well inside panel region %+v", probeX, probeY, panelRegion)
 	}
-	pick := requireHUDPick(t, h, probeX, probeY, "panel probe before suppression", probeDiag(panelRegion))
-	t.Logf("panel probe surface=(%d,%d) on-screen=%+v panel=%+v island=%+v pick=%s; %s",
-		probeX, probeY, probe, panelScreen, islandScreen, hudWidgetTag(pick), probeDiag(panelRegion))
+	if probeX < first.X+first.W+probeInset {
+		t.Fatalf("probe surface x %d is not clearly outside island local right %d (first %+v)",
+			probeX, first.X+first.W, first)
+	}
+	panelDiag := diag(panelRegion, probeX, probeY)
+	pick := requireHUDPick(t, h, probeX, probeY, "panel probe before suppression", panelDiag)
+	t.Logf("HUD stage panel control: surface=(%d,%d) on-screen=%+v panelScreen=%+v islandScreen=%+v pick=%s; %s",
+		probeX, probeY, probe, panelScreen, islandScreen, hudWidgetTag(pick), panelDiag)
 
 	// Control: the exact same panel point must hit before any suppression.
 	clickHUD(l, in, "HUD panel control before suppression", probe)
-	waitHUDPresses(l, &presses, 2, "HUD panel pre-suppression control press", func() string {
-		return probeDiag(panelRegion)
-	})
+	expectHUDPresses(l, &presses, 2, "HUD panel pre-suppression control press", panelDiag)
 
 	// Return to the island so the old bounds are the island again before suppressing.
 	l.show(island, nil)
 	islandAgain := h.region
 	islandAgainScreen := hudScreenRect(t, h, islandAgain)
-	if probeScreenX < int(islandAgainScreen.X+islandAgainScreen.W)+probeInset {
-		t.Fatalf("after island remorph probe x %d is not clearly outside island screen right %d (island %+v)",
-			probeScreenX, int(islandAgainScreen.X+islandAgainScreen.W), islandAgainScreen)
+	t.Logf("HUD stage remorph island: region=%+v screen=%+v probe surface=(%d,%d) screen=(%d,%d); %s",
+		islandAgain, islandAgainScreen, probeX, probeY, probeScreenX, probeScreenY, diag(islandAgain, probeX, probeY))
+	if probeX < islandAgain.X+islandAgain.W+probeInset {
+		t.Fatalf("probe surface x %d is not clearly outside remorphed island local right %d (island %+v)",
+			probeX, islandAgain.X+islandAgain.W, islandAgain)
+	}
+	if probeScreenX < islandAgainScreen.X+islandAgainScreen.W+probeInset {
+		t.Fatalf("probe screen x %d is not clearly outside remorphed island screen right %d (island %+v)",
+			probeScreenX, islandAgainScreen.X+islandAgainScreen.W, islandAgainScreen)
 	}
 
 	inside := make(chan struct{})
@@ -152,7 +168,7 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 			}
 		})
 	}()
-	l.iterate("HUD PassThrough to enter fn", func() bool {
+	waitHUDStage(l, "PassThrough to enter fn", func() string { return diag(islandAgain, probeX, probeY) }, func() bool {
 		select {
 		case <-inside:
 			return true
@@ -170,35 +186,38 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 		t.Fatalf("HUD placement during suppression = %+v, want newest region %+v", h.placed.Rect, moved)
 	}
 	movedScreen := hudScreenRect(t, h, moved)
-	if probe.X < movedScreen.X+probeInset || probe.X >= movedScreen.X+movedScreen.W-probeInset ||
-		probe.Y < movedScreen.Y+probeInset || probe.Y >= movedScreen.Y+movedScreen.H-probeInset {
-		t.Fatalf("probe %+v is not well inside moved panel screen rect %+v; %s", probe, movedScreen, probeDiag(moved))
+	if probeScreenX < movedScreen.X+probeInset || probeScreenX >= movedScreen.X+movedScreen.W-probeInset ||
+		probeScreenY < movedScreen.Y+probeInset || probeScreenY >= movedScreen.Y+movedScreen.H-probeInset {
+		t.Fatalf("probe screen (%d,%d) is not well inside moved panel screen rect %+v; %s",
+			probeScreenX, probeScreenY, movedScreen, diag(moved, probeX, probeY))
 	}
-	requireHUDPick(t, h, probeX, probeY, "panel probe while suppressed", probeDiag(moved))
+	movedDiag := diag(moved, probeX, probeY)
+	requireHUDPick(t, h, probeX, probeY, "panel probe while suppressed", movedDiag)
+	t.Logf("HUD stage suppressed probe: %s", movedDiag)
 	clickHUD(l, in, "HUD suppressed panel probe", probe)
 	waitIdle(l, 250*time.Millisecond)
 	if presses != 2 {
-		t.Fatalf("HUD received %d presses while suppressed, want still 2; %s", presses, probeDiag(moved))
+		t.Fatalf("HUD received %d presses while suppressed, want still 2; %s", presses, movedDiag)
 	}
+	t.Logf("HUD stage restore release: %s", movedDiag)
 	close(release)
 	var passErr error
-	waitHUD(l, "HUD PassThrough to restore", func() bool {
+	waitHUDStage(l, "PassThrough to restore", func() string { return diag(h.region, probeX, probeY) }, func() bool {
 		select {
 		case passErr = <-pass:
 			return true
 		default:
 			return false
 		}
-	}, func() string { return probeDiag(h.region) })
-	if passErr != nil {
-		t.Fatalf("HUD pointer restoration: %v; %s", passErr, probeDiag(h.region))
-	}
-	requireHUDPick(t, h, probeX, probeY, "panel probe after restore", probeDiag(h.region))
-
-	clickHUD(l, in, "HUD restored panel probe", probe)
-	waitHUDPresses(l, &presses, 3, "HUD restored newest-region press", func() string {
-		return probeDiag(h.region)
 	})
+	if passErr != nil {
+		t.Fatalf("HUD pointer restoration: %v; %s", passErr, diag(h.region, probeX, probeY))
+	}
+	requireHUDPick(t, h, probeX, probeY, "panel probe after restore", diag(h.region, probeX, probeY))
+
+	t.Logf("HUD stage restored probe: %s", diag(h.region, probeX, probeY))
+	clickHUD(l, in, "HUD restored panel probe", probe)
+	expectHUDPresses(l, &presses, 3, "HUD restored newest-region press", diag(h.region, probeX, probeY))
 }
 
 func gtkPressCounter(h *HUD, presses *int) (*gtk.GestureClick, coreglib.SignalHandle) {
@@ -211,27 +230,22 @@ func gtkPressCounter(h *HUD, presses *int) (*gtk.GestureClick, coreglib.SignalHa
 	return press, handle
 }
 
-func waitHUD(l *liveHUD, what string, done func() bool, diag func() string) {
+// waitHUDStage logs the stage diagnostic and turns the existing live loop until done.
+func waitHUDStage(l *liveHUD, what string, diag func() string, done func() bool) {
 	l.t.Helper()
-	wake := coreglib.TimeoutAdd(20, func() bool { return true })
-	defer coreglib.SourceRemove(wake)
-	ctx := glib.MainContextDefault()
-	deadline := time.Now().Add(settleBudget)
-	for !done() {
-		if time.Now().After(deadline) {
-			d := ""
-			if diag != nil {
-				d = "; " + diag()
-			}
-			l.t.Fatalf("%s: not within %v%s", what, settleBudget, d)
-		}
-		ctx.Iteration(true)
-	}
+	d := diag()
+	l.t.Logf("HUD stage %s: %s", what, d)
+	l.iterate(what+"; "+d, done)
 }
 
-func waitHUDPresses(l *liveHUD, presses *int, want int, what string, diag func() string) {
+// expectHUDPresses waits through l.iterate for at least want presses with the diagnostic in
+// the timeout text, then asserts the count is exactly want.
+func expectHUDPresses(l *liveHUD, presses *int, want int, what, diag string) {
 	l.t.Helper()
-	waitHUD(l, what, func() bool { return *presses >= want }, diag)
+	l.iterate(fmt.Sprintf("%s (presses>=%d; %s)", what, want, diag), func() bool { return *presses >= want })
+	if *presses != want {
+		l.t.Fatalf("%s: %d presses, want exactly %d; %s", what, *presses, want, diag)
+	}
 }
 
 // requireHUDPlacement checks the capsule sits on the layout's focused output at its
@@ -259,33 +273,41 @@ func requireHUDPlacement(t *testing.T, h *HUD, env uitest.OutputEnv) {
 	}
 }
 
-// hudWindowOrigin maps the HUD window's top-left onto its monitor through Placement.On.
-func hudWindowOrigin(t *testing.T, h *HUD) (int, int) {
-	t.Helper()
+// hudOrigin maps the HUD window's top-left onto its monitor through Placement.On.
+func hudOrigin(h *HUD) (int, int, bool) {
 	p := h.placed
 	if p.Monitor == nil {
-		t.Fatal("the HUD capsule has no placed monitor")
+		return 0, 0, false
 	}
 	g := p.Monitor.Geometry()
 	if g == nil {
-		t.Fatal("the HUD's monitor has no geometry")
+		return 0, 0, false
 	}
 	on := p.On(g.Width(), g.Height())
 	if on.Empty() {
-		t.Fatalf("the HUD capsule %+v has no place on a %dx%d monitor", p.Rect, g.Width(), g.Height())
+		return 0, 0, false
 	}
-	return g.X() + on.X - p.Rect.X, g.Y() + on.Y - p.Rect.Y
+	return g.X() + on.X - p.Rect.X, g.Y() + on.Y - p.Rect.Y, true
 }
 
-// hudScreenRect maps a surface-local rectangle to desktop logical coordinates through the
-// placement, using monitor origin and Placement.On rather than guessing offsets.
-func hudScreenRect(t *testing.T, h *HUD, r layout.Rect) desktop.Rect {
+func hudWindowOrigin(t *testing.T, h *HUD) (int, int) {
+	t.Helper()
+	ox, oy, ok := hudOrigin(h)
+	if !ok {
+		t.Fatalf("the HUD capsule %+v has no place on its monitor", h.placed.Rect)
+	}
+	return ox, oy
+}
+
+// hudScreenRect maps a surface-local rectangle to integer desktop logical coordinates
+// through the placement, using monitor origin and Placement.On rather than guessing offsets.
+func hudScreenRect(t *testing.T, h *HUD, r layout.Rect) layout.Rect {
 	t.Helper()
 	if r.Empty() {
 		t.Fatalf("the HUD region %+v is empty", r)
 	}
 	ox, oy := hudWindowOrigin(t, h)
-	return desktop.Rect{X: float64(ox + r.X), Y: float64(oy + r.Y), W: float64(r.W), H: float64(r.H)}
+	return layout.Rect{X: ox + r.X, Y: oy + r.Y, W: r.W, H: r.H}
 }
 
 // hudRegionPoint maps a surface-local point (x,y) through the capsule's placement onto its
@@ -323,7 +345,7 @@ func hudWidgetTag(w gtk.Widgetter) string {
 	return fmt.Sprintf("%T native=%d", w, coreglib.BaseObject(w).Native())
 }
 
-func hudPointerDiag(h *HUD, presses int, caps gdk.SeatCapabilities, region layout.Rect, probe desktop.Point, sx, sy int) string {
+func hudPointerDiag(h *HUD, presses int, caps gdk.SeatCapabilities, region layout.Rect, sx, sy int) string {
 	p := h.placed
 	monitor := "none"
 	if p.Monitor != nil {
@@ -334,8 +356,15 @@ func hudPointerDiag(h *HUD, presses int, caps gdk.SeatCapabilities, region layou
 			monitor = p.Monitor.Connector() + " no-geometry"
 		}
 	}
-	return fmt.Sprintf("presses=%d probe surface=(%d,%d) on-screen=(%.1f,%.1f) region=%+v placedRect=%+v win=%dx%d placement={edge=%d winW=%d winH=%d rect=%+v monitor=%s} seatCaps=%v",
-		presses, sx, sy, probe.X, probe.Y, region, p.Rect, p.WinW, p.WinH, p.Edge, p.WinW, p.WinH, p.Rect, monitor, caps)
+	ox, oy, ok := hudOrigin(h)
+	if !ok {
+		return fmt.Sprintf("presses=%d surface=(%d,%d) no-origin region=%+v placedRect=%+v win=%dx%d placement={edge=%d winW=%d winH=%d rect=%+v monitor=%s} seatCaps=%v",
+			presses, sx, sy, region, p.Rect, p.WinW, p.WinH, p.Edge, p.WinW, p.WinH, p.Rect, monitor, caps)
+	}
+	return fmt.Sprintf("presses=%d surface=(%d,%d) on-screen=(%d,%d) region=%+v screen=%+v placedRect=%+v win=%dx%d placement={edge=%d winW=%d winH=%d rect=%+v monitor=%s} seatCaps=%v",
+		presses, sx, sy, ox+sx, oy+sy, region,
+		layout.Rect{X: ox + region.X, Y: oy + region.Y, W: region.W, H: region.H},
+		p.Rect, p.WinW, p.WinH, p.Edge, p.WinW, p.WinH, p.Rect, monitor, caps)
 }
 
 func clickHUD(l *liveHUD, in *wayland.Input, what string, p desktop.Point) {
