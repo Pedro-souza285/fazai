@@ -299,12 +299,15 @@ func (c *Coordinator) consumeSlotLocked(state *surfaceState, slot *ptrSlot, err 
 // pass-through participant. It runs on the UI main thread; removal is
 // idempotent. Replacing or removing the handler retires the surface's
 // outstanding applies: the new participant is authoritative, so stale dones
-// are inert and stale failures cannot poison a session. When suppression is
-// in effect a fresh handler receives the current intent before
-// SetPointerHandler returns — individually once the enrollment batch ran,
-// or through the batch itself while it is still outstanding — so a
-// participant joining mid-capture cannot stay clickable; while the session
-// barrier is still open the join extends it.
+// are inert and stale failures cannot poison a session. When suppression
+// is in effect a fresh handler receives the suppress intent — individually
+// before SetPointerHandler returns once the enrollment batch ran, or
+// deferred to the batch itself while the batch is still outstanding. In
+// that window nothing is invoked for the surface and PointerSuppressed
+// stays false until the batch push lands, so a canceled batch cannot
+// strand it in an empty region. Either way a participant joining
+// mid-capture cannot stay clickable, and while the session barrier is
+// still open the join extends it.
 func (s *Surface) SetPointerHandler(h PointerHandler) error {
 	if s == nil || s.coordinator == nil {
 		return nil
@@ -340,9 +343,14 @@ func (s *Surface) SetPointerHandler(h PointerHandler) error {
 	return nil
 }
 
-// PointerSuppressed reports the coordinator's current pass-through intent:
-// true while any PassThrough holds suppression. A surface that maps or
-// remaps reads it to come up already-suppressed.
+// PointerSuppressed reports this surface's own suppression state: true only
+// from an actual suppression push by the enrollment batch or a join until
+// the matching restore push. Before enrollment it is false even while a
+// session is acquiring — a surface that maps or remaps in that window comes
+// up normal and the batch itself covers it — and it is false again once the
+// restore was pushed, after the handler is removed, after unregister and
+// after Close. Reading it can never strand a surface in an empty region
+// behind a canceled or superseded batch.
 func (s *Surface) PointerSuppressed() bool {
 	if s == nil || s.coordinator == nil {
 		return false
@@ -350,5 +358,9 @@ func (s *Surface) PointerSuppressed() bool {
 	c := s.coordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closed && c.ptrActive > 0
+	if c.closed {
+		return false
+	}
+	state, ok := c.surfaces[s]
+	return ok && state.pointer != nil && state.ptrPushed
 }
