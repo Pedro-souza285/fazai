@@ -41,6 +41,9 @@ const (
 	ClassSegment     = "fz-segment"  // on a button: one segment of a segmented control
 	ClassFocus       = "fz-focus"    // a custom focusable box that shows the keyboard ring
 	ClassHairline    = "fz-hairline" // decorative separator
+	// ClassSelectable is selectable text that takes keyboard focus: its padding
+	// (SelectablePad) holds the inset ring; page code takes the padding off its margins.
+	ClassSelectable = "fz-selectable"
 )
 
 // fazai-window.css is the authored window stylesheet; see fazai-hud.css for the scheme.
@@ -155,6 +158,8 @@ func windowTokens() map[string]string {
 		"@fz_win_entry_pad_x":     px(Space8),
 
 		"@fz_win_disabled_opacity": strconv.FormatFloat(DisabledOpacity, 'f', -1, 64),
+
+		"@fz_win_selectable_pad": px(SelectablePad),
 
 		// Window controls: an IconSize icon padded to a TitleButton square.
 		"@fz_win_titlebutton_content": px(IconSize),

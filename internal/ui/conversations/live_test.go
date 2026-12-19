@@ -431,8 +431,17 @@ func (lt *live) loadFailureAndStaleReply() {
 		t.Fatalf("failure shows %q / %q", p.detail.statusTitle.Text(), p.detail.statusReason.Text())
 	}
 	lt.ctl.set(func(c *liveCtl) { delete(c.loadErr, "demo-0") })
+	// Try again hides while the transcript reloads: focus it had goes to the selected row.
+	if !p.detail.retry.GrabFocus() || !p.detail.retry.IsFocus() {
+		t.Fatal("could not start with focus on the transcript's Try again")
+	}
 	lt.click(p.detail.retry, "Try again")
+	lt.requireUsableFocus("after the transcript's Try again hid itself")
+	if !lt.row("demo-0").btn.IsFocus() {
+		t.Errorf("after the transcript's Try again hid itself, focus isn't on the selected row")
+	}
 	lt.until("the retried load", lt.detailReady("demo-0", -1))
+	lt.requireUsableFocus("after the retried transcript loaded")
 
 	gate := make(chan struct{})
 	lt.ctl.set(func(c *liveCtl) { c.loadGate[longID] = gate })
@@ -481,14 +490,21 @@ func (lt *live) deleteFlows() {
 	reason := "history: read-only file system"
 	lt.ctl.set(func(c *liveCtl) { c.deleteErr, c.deleteGate = errors.New(reason), gate })
 	lt.click(d.del, "Delete")
+	// G5: confirming from the keyboard's place (focus on the confirming Delete) must leave
+	// focus on a control the user can still use, while the call is out and after it fails.
+	if !d.confirmDel.GrabFocus() || !d.confirmDel.IsFocus() {
+		t.Fatal("could not start with focus on the confirming Delete")
+	}
 	lt.click(d.confirmDel, "confirm Delete")
 	if r := lt.row(oldID); r.meta.Text() != copybook.Text(copybook.ConversationsDeleting) || r.btn.Sensitive() ||
 		d.del.Label() != copybook.Text(copybook.ConversationsDeleting) || d.del.Sensitive() {
 		t.Fatal("a pending delete isn't shown on the row and the button")
 	}
+	lt.requireUsableFocus("G5: while the confirmed delete is out")
 	close(gate)
 	want := copybook.HistoryDeleteFailed(oldTitle, reason)
 	lt.until("the refusal notice", func() bool { return p.notices.event.Visible() && p.notices.eventMsg.Text() == want })
+	lt.requireUsableFocus("G5: after the delete was refused")
 	if !slices.ContainsFunc(p.view.Rows, func(r Row) bool { return r.ID == oldID && !r.Deleting }) {
 		t.Fatal("a refused delete lost the row")
 	}
@@ -518,6 +534,31 @@ func (lt *live) deleteFlows() {
 		t.Fatalf("a restored row took the selection: %s", p.view.SelectedID)
 	}
 	lt.click(p.notices.dismiss, "Dismiss")
+}
+
+// requireUsableFocus reports (without stopping the test) unless keyboard focus is on a
+// shown, enabled, focusable control inside the page: not nothing, not the sidebar, not a
+// row or button turned off by a pending delete.
+func (lt *live) requireUsableFocus(when string) {
+	lt.t.Helper()
+	r := lt.p.root.Root()
+	if r == nil {
+		lt.t.Errorf("%s: the page is not in a window", when)
+		return
+	}
+	f := r.Focus()
+	if f == nil {
+		lt.t.Errorf("%s: keyboard focus is on nothing", when)
+		return
+	}
+	w := gtk.BaseWidget(f)
+	switch {
+	case !lt.p.focusIn(lt.p.root):
+		lt.t.Errorf("%s: keyboard focus left the page for %T", when, f)
+	case !w.Mapped() || !w.IsSensitive() || !w.Focusable():
+		lt.t.Errorf("%s: keyboard focus is on %T (mapped %v, sensitive %v, focusable %v), which can't be used",
+			when, f, w.Mapped(), w.IsSensitive(), w.Focusable())
+	}
 }
 
 func (c *liveCtl) has(id string) bool {

@@ -122,7 +122,11 @@ func (l *listPane) showStatus(v View) {
 	setText(l.statusTitle, title)
 	setText(l.statusReason, reason)
 	l.statusReason.SetVisible(reason != "")
+	retried := l.retry.IsFocus()
 	l.retry.SetVisible(v.List == ListFailed)
+	if retried && !l.retry.Visible() {
+		l.p.focusUsable() // Try again hid itself while the list reloads
+	}
 	l.status.SetVisible(title != "")
 }
 
@@ -212,19 +216,18 @@ func (l *listPane) focusedRow() int {
 	return slices.IndexFunc(l.rows, func(r *rowWidget) bool { return r.btn.IsFocus() })
 }
 
-// focusSelected puts keyboard focus on the selected row, or the first one.
-func (l *listPane) focusSelected() {
+// focusSelected puts keyboard focus on the selected row, or the first enabled one (a row
+// whose delete is out is off), or Try again, and reports whether one took it.
+func (l *listPane) focusSelected() bool {
 	for _, r := range l.rows {
-		if r.id == l.p.view.SelectedID {
-			r.btn.GrabFocus()
-			return
+		if r.id == l.p.view.SelectedID && r.btn.Sensitive() {
+			return r.btn.GrabFocus()
 		}
 	}
-	if len(l.rows) > 0 {
-		l.rows[0].btn.GrabFocus()
-		return
+	for _, r := range l.rows {
+		if r.btn.Sensitive() {
+			return r.btn.GrabFocus()
+		}
 	}
-	if l.retry.Visible() {
-		l.retry.GrabFocus()
-	}
+	return l.retry.Visible() && l.retry.GrabFocus()
 }
