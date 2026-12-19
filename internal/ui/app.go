@@ -17,6 +17,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/gtkcss"
 	"github.com/nathabonfim59/fazai/internal/ui/hud"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/layershell"
@@ -292,11 +293,11 @@ func (a *App) runGTKLoop(
 			return
 		}
 
-		provider := gtk.NewCSSProvider()
-		provider.ConnectParsingError(func(_ *gtk.CSSSection, err error) {
-			slog.Warn("ui: hud css parsing error", "err", err)
-		})
-		provider.LoadFromString(style.HUDCSS())
+		// A parse error is logged, and the rules GTK could parse are still installed.
+		provider, cssErr := gtkcss.Load(style.HUDCSS())
+		if cssErr != nil {
+			slog.Warn("ui: hud css parsing error", "err", cssErr)
+		}
 		gtk.StyleContextAddProviderForDisplay(display, provider, gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 		cssDisplay = display
 		cssProvider = provider
