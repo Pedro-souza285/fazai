@@ -63,8 +63,9 @@ const usage = `usage: fazai [command]
   ctl approve|deny  answer the pending approval
   ctl new           start a new conversation
   ctl show [hud|window]
+  ctl yolo on|off|toggle  toggle approvals between yolo (ask for nothing) and the default
   ctl status        print the current state as JSON
-  mcp               MCP stdio server for Claude Code (fazai starts it)
-  doctor            check Hex, Claude Code, niri, input group, protocols
+  mcp               MCP stdio server for the selected agent (fazai starts it)
+  doctor            check Hex, the selected agent, niri, input group, protocols
   version
 `

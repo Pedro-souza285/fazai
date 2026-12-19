@@ -154,6 +154,7 @@ func registerCtl(srv *ipc.Server, ctl core.Controller, ui uiPart) {
 		ui.Show(a.What)
 		return nil, nil
 	})
+	registerYolo(srv, ctl)
 	srv.Handle("ctl.status", func(context.Context, json.RawMessage) (any, error) {
 		st := ctl.Status()
 		return map[string]any{"state": st.State, "conversation": st.Conversation.ID, "turns": len(st.Conversation.Messages), "pending": st.Pending, "health": st.Health}, nil

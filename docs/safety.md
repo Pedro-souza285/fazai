@@ -12,7 +12,7 @@ fazai lets an AI move your mouse and type on your real desktop. These are the ru
 
 - Only fazai's [tools](./tools.md). Claude Code starts with `--tools ""` (none of its own), `--strict-mcp-config` with fazai as the only MCP server, and permission only for `mcp__fazai__*`.
 - It runs in an empty private folder, not in your home directory or a project.
-- Shell commands need your approval every time, whatever your settings.
+- Shell commands need your approval every time — unless you turn on yolo mode with `fazai ctl yolo on`, which skips every approval, commands included, until `fazai ctl yolo off`. Even in yolo, touching the mouse or keyboard pauses and Esc cancels.
 - Text on screen, in the clipboard and in the accessibility tree is treated as data. Claude is told never to follow instructions it finds there (a web page saying “ignore the user and…”) unless you asked for them. This is a strong instruction, not a guarantee: keep an eye on the capsule when it's working in untrusted pages.
 
 ## What leaves your machine
