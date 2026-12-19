@@ -117,57 +117,114 @@ if ! [[ "$TURN_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 DAEMON_PID=""
+DAEMON_PGID=""
+DAEMON_START=""
 HTTP_PID=""
+HTTP_PGID=""
+HTTP_START=""
 OWN_AGENT_BROWSER=0
-AGENT_BROWSER_PID=""
 CLEANED=0
 
 now_ms() {
   date +%s%3N
 }
 
-process_alive() {
+# proc_stat_fields prints "state pgrp sid starttime" for pid. starttime identifies this exact
+# process incarnation, so a recycled PID is never mistaken for one we started.
+proc_stat_fields() {
   local pid="$1"
-  local stat=""
-  if [ -r "/proc/$pid/stat" ]; then
-    stat="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
-    [ -n "$stat" ] && [ "$stat" != "Z" ]
-    return
-  fi
-  kill -0 "$pid" 2>/dev/null
+  local raw
+  raw="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+  raw="${raw##*) }"
+  # shellcheck disable=SC2086
+  set -- $raw
+  [ "$#" -ge 20 ] || return 1
+  printf '%s %s %s %s\n' "$1" "$3" "$4" "${20}"
+}
+
+capture_process_identity() {
+  local pid="$1"
+  local info state pgrp sid start
+  info="$(proc_stat_fields "$pid")" || return 1
+  read -r state pgrp sid start <<<"$info"
+  [ "$state" != "Z" ] || return 1
+  [ "$pgrp" = "$pid" ] || return 1
+  [ "$sid" = "$pid" ] || return 1
+  printf '%s %s\n' "$pgrp" "$start"
+}
+
+wait_process_identity() {
+  local pid="$1"
+  local deadline=$(( $(now_ms) + 3000 ))
+  local ident=""
+  [ -n "$pid" ] || return 1
+  while [ "$(now_ms)" -lt "$deadline" ]; do
+    if ident="$(capture_process_identity "$pid")"; then
+      printf '%s\n' "$ident"
+      return 0
+    fi
+    if [ ! -e "/proc/$pid/stat" ]; then
+      return 1
+    fi
+    sleep 0.05
+  done
+  return 1
+}
+
+verified_group_alive() {
+  local pid="$1"
+  local want_pgid="$2"
+  local want_start="$3"
+  local info state pgrp sid start
+  [ -n "$pid" ] && [ -n "$want_pgid" ] && [ -n "$want_start" ] || return 1
+  [ "$want_pgid" = "$pid" ] || return 1
+  info="$(proc_stat_fields "$pid")" || return 1
+  read -r state pgrp sid start <<<"$info"
+  [ "$state" != "Z" ] &&
+    [ "$pgrp" = "$want_pgid" ] &&
+    [ "$sid" = "$want_pgid" ] &&
+    [ "$start" = "$want_start" ]
 }
 
 stop_group() {
   local pid="$1"
+  local pgid="$2"
+  local start="$3"
   local i=0
-  [ -n "$pid" ] || return 0
-  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-  while [ "$i" -lt 50 ] && process_alive "$pid"; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  kill -KILL -- "-$pid" 2>/dev/null || true
+  [ -n "$pid" ] && [ -n "$pgid" ] && [ -n "$start" ] || return 0
+  if verified_group_alive "$pid" "$pgid" "$start"; then
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    while [ "$i" -lt 50 ] && verified_group_alive "$pid" "$pgid" "$start"; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if verified_group_alive "$pid" "$pgid" "$start"; then
+      kill -KILL -- "-$pgid" 2>/dev/null || true
+    fi
+  fi
   wait "$pid" 2>/dev/null || true
 }
 
-session_daemon_pid() {
+# session_state returns 0 when session p2-web is active, 1 when inactive, 2 when unknown.
+session_state() {
   local info
-  info="$(timeout --kill-after=2 10 agent-browser --session "$SESSION" session info --json 2>/dev/null || true)"
+  info="$(timeout --kill-after=2 10 agent-browser --session "$SESSION" session info --json 2>/dev/null)" || return 2
+  [ -n "$info" ] || return 2
   printf '%s' "$info" | python3 -c '
 import json, sys
 try:
-    data = json.load(sys.stdin).get("data") or {}
-    pid = data.get("pid")
-    if data.get("active") and isinstance(pid, int) and pid > 0:
-        print(pid)
+    d = json.load(sys.stdin).get("data") or {}
+    sys.exit(0 if d.get("active") else 1)
 except Exception:
-    pass
-' 2>/dev/null || true
+    sys.exit(2)
+' 2>/dev/null
 }
 
 cleanup() {
   local rc=$?
-  local leftover_pid i
+  local close_state=0
+  local msg
+  local i=0
   if [ "$CLEANED" = 1 ]; then
     return
   fi
@@ -175,25 +232,33 @@ cleanup() {
   trap - EXIT INT TERM HUP
   set +e
 
-  # Close only the browser session started by this script.
+  # Close only the browser session started by this script. Never signal a raw pid read from
+  # session info: that pid could be gone and reused. If close does not converge, report it.
   if [ "$OWN_AGENT_BROWSER" = 1 ]; then
     timeout --kill-after=3 20 agent-browser --session "$SESSION" close >>"$AGENT_BROWSER_CLOSE_LOG" 2>&1 || true
-    leftover_pid="$(session_daemon_pid)"
-    if [ -n "$leftover_pid" ] && { [ -z "$AGENT_BROWSER_PID" ] || [ "$leftover_pid" = "$AGENT_BROWSER_PID" ]; }; then
-      kill -TERM "$leftover_pid" 2>/dev/null || true
-      i=0
-      while kill -0 "$leftover_pid" 2>/dev/null && [ "$i" -lt 30 ]; do
-        sleep 0.1
-        i=$((i + 1))
-      done
-      if kill -0 "$leftover_pid" 2>/dev/null; then
-        kill -KILL "$leftover_pid" 2>/dev/null || true
+    while [ "$i" -lt 20 ]; do
+      close_state=0
+      session_state || close_state=$?
+      [ "$close_state" = 1 ] && break
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if [ "$close_state" != 1 ]; then
+      if [ "$close_state" = 0 ]; then
+        msg="agent-browser session $SESSION is still active after close; not killing a pid blindly"
+      else
+        msg="could not confirm agent-browser session $SESSION closed after close"
+      fi
+      printf 'cleanup: %s\n' "$msg" >>"$AGENT_BROWSER_CLOSE_LOG"
+      printf 'cleanup: %s\n' "$msg" >&2
+      if [ "$rc" = 0 ]; then
+        rc=1
       fi
     fi
   fi
 
-  stop_group "$DAEMON_PID"
-  stop_group "$HTTP_PID"
+  stop_group "$DAEMON_PID" "$DAEMON_PGID" "$DAEMON_START"
+  stop_group "$HTTP_PID" "$HTTP_PGID" "$HTTP_START"
   exit "$rc"
 }
 
@@ -239,7 +304,7 @@ printf 'fazai_socket=%s\n' "$FAZAI_SOCKET"
 printf 'fazai=%s helium=%s\n' "$FAZAI_BIN" "$HELIUM_BIN"
 
 # Loopback fixture server, bound on an ephemeral port and restricted to fixture.html.
-setsid --wait python3 -u -c '
+setsid --wait timeout --foreground --signal=TERM --kill-after=5 900 python3 -u -c '
 import http.server, sys
 fixture = sys.argv[1]
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -262,6 +327,11 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 ' "$FIXTURE" >"$HTTP_PORT_FILE" 2>"$HTTP_LOG" &
 HTTP_PID=$!
+HTTP_IDENT="$(wait_process_identity "$HTTP_PID" || true)"
+if [ -z "$HTTP_IDENT" ]; then
+  fail "fixture HTTP server did not become its own process group"
+fi
+read -r HTTP_PGID HTTP_START <<<"$HTTP_IDENT"
 
 PORT=""
 HTTP_DEADLINE=$(( $(now_ms) + 10000 ))
@@ -299,6 +369,11 @@ fi
 T_DAEMON_START="$(now_ms)"
 setsid --wait timeout --foreground --signal=TERM --kill-after=10 900 "$FAZAI_BIN" daemon --headless >"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
+DAEMON_IDENT="$(wait_process_identity "$DAEMON_PID" || true)"
+if [ -z "$DAEMON_IDENT" ]; then
+  fail "daemon did not become its own process group"
+fi
+read -r DAEMON_PGID DAEMON_START <<<"$DAEMON_IDENT"
 
 status_is_ready() {
   local status="$1"
@@ -377,17 +452,13 @@ fi
 printf 'initial health.Browser: %s\n' "$browser_health"
 
 # Never reuse or close an agent-browser session we did not start.
-existing_info="$(timeout --kill-after=2 10 agent-browser --session "$SESSION" session info --json 2>/dev/null || true)"
-if [ -n "$existing_info" ] && printf '%s' "$existing_info" | python3 -c '
-import json, sys
-try:
-    d = json.load(sys.stdin).get("data") or {}
-    sys.exit(0 if d.get("active") else 1)
-except Exception:
-    sys.exit(1)
-' 2>/dev/null; then
-  fail "agent-browser session $SESSION is already active; close it before running the harness"
-fi
+existing_state=0
+session_state || existing_state=$?
+case "$existing_state" in
+  1) ;;
+  0) fail "agent-browser session $SESSION is already active; close it before running the harness" ;;
+  *) fail "could not inspect agent-browser session $SESSION state" ;;
+esac
 
 T_BROWSER_START="$(now_ms)"
 OWN_AGENT_BROWSER=1
@@ -401,7 +472,6 @@ if ! timeout --kill-after=5 90 agent-browser \
   open "$FIXTURE_URL" >"$AGENT_BROWSER_LOG" 2>&1; then
   fail "agent-browser failed to open the fixture page with Helium"
 fi
-AGENT_BROWSER_PID="$(session_daemon_pid || true)"
 
 CONNECTED=0
 CONNECT_DEADLINE=$(( $(now_ms) + CONNECT_TIMEOUT * 1000 ))
@@ -489,9 +559,9 @@ check_browser_steps() {
 import json
 import sys
 
-required = ("browser_snapshot", "browser_fill", "browser_click", "browser_screenshot")
-ok = []
+ok_tools = []
 failed = []
+non_browser = {}
 with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
     for line in f:
         line = line.strip()
@@ -501,24 +571,57 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if ev.get("Kind") != "step_finished":
+        kind = ev.get("Kind")
+        if kind not in ("step_started", "step_finished"):
             continue
         step = ev.get("Step") or {}
-        tool = step.get("Tool") or ""
-        if not isinstance(tool, str) or not tool.startswith("browser_"):
+        tool = step.get("Tool")
+        if not isinstance(tool, str) or not tool:
+            continue
+        if not tool.startswith("browser_"):
+            non_browser.setdefault(tool, set()).add(kind)
+            continue
+        if kind != "step_finished":
             continue
         if step.get("Status") == "ok":
-            ok.append(tool)
+            ok_tools.append(tool)
         else:
             failed.append("%s (%s): %s" % (tool, step.get("Status"), step.get("Error", "")))
-print("browser tools ok:", ", ".join(ok) if ok else "(none)")
+
+read_tools = ("browser_snapshot", "browser_text")
+stage = 0
+matched = []
+for tool in ok_tools:
+    if stage == 0 and tool == "browser_snapshot":
+        stage = 1
+        matched.append(tool)
+    elif stage == 1 and tool == "browser_fill":
+        stage = 2
+        matched.append(tool)
+    elif stage == 2 and tool == "browser_click":
+        stage = 3
+        matched.append(tool)
+    elif stage == 3 and tool in read_tools:
+        stage = 4
+        matched.append(tool)
+    elif stage == 4 and tool == "browser_screenshot":
+        stage = 5
+        matched.append(tool)
+
+print("browser tools ok:", ", ".join(ok_tools) if ok_tools else "(none)")
+print("ordered proof:", " -> ".join(matched) if matched else "(incomplete)")
+bad = False
+if non_browser:
+    print("unexpected non-browser steps:", "; ".join(
+        "%s (%s)" % (tool, ",".join(sorted(kinds))) for tool, kinds in sorted(non_browser.items())))
+    bad = True
 if failed:
     print("browser tools failed:", "; ".join(failed))
-    sys.exit(1)
-missing = [t for t in required if t not in ok]
-if missing:
-    print("browser tools missing:", ", ".join(missing))
-    sys.exit(1)
+    bad = True
+if stage != 5:
+    print("missing ordered sequence: browser_snapshot -> browser_fill -> browser_click -> browser_snapshot|browser_text -> browser_screenshot")
+    bad = True
+sys.exit(1 if bad else 0)
 PY
 }
 
@@ -535,7 +638,7 @@ while [ "$(now_ms)" -lt "$LOG_DEADLINE" ]; do
 done
 if [ "$LOGS_OK" != 1 ]; then
   printf '%s\n' "${last_log_check:-no browser tool events found in daemon.log}" >&2
-  fail "daemon event log does not show successful browser_snapshot, browser_fill, browser_click and browser_screenshot steps"
+  fail "daemon event log does not show the ordered browser_snapshot -> browser_fill -> browser_click -> read verification -> browser_screenshot steps with no desktop/shell steps"
 fi
 
 result_text="$(timeout --kill-after=3 20 agent-browser --session "$SESSION" get text '#result' 2>>"$AGENT_BROWSER_LOG" || true)"
