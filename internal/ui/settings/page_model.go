@@ -15,12 +15,14 @@ type state struct {
 	ctl     core.Controller
 	applied func(core.Settings)
 
-	form   *Form  // nil until the first open
-	failed string // the last refused save's error, kept while its drafts are: until a save, discard or a clean form
-	saved  bool   // the last save wrote (the header says Applied); any edit or reopen clears it
-	notice string // the latest EvNotice, whatever it is about, until dismissed
-	hex    string // Health.Hex: "" while Hex is fine
-	closed bool
+	form        *Form  // nil until the first open
+	failed      string // the last refused save's error, kept while its drafts are: until a save, discard or a clean form
+	saved       bool   // the last save wrote (the header says Applied); any edit or reopen clears it
+	notice      string // the latest EvNotice, whatever it is about, until dismissed
+	hex         string // Health.Hex: "" while Hex is fine
+	agentHealth string // Health.Claude: the saved agent's check ("" = fine); applies to no other agent
+	closed      bool
+	cat         catalog // model lists fetched on demand and the search query
 }
 
 // open hydrates the form on the first call and later rebases it on the controller's current
@@ -34,7 +36,8 @@ func (s *state) open() bool {
 	fresh := s.ctl.Settings()
 	if s.form == nil {
 		s.form = newForm(fresh)
-		s.hex = s.ctl.Status().Health.Hex
+		h := s.ctl.Status().Health
+		s.hex, s.agentHealth = h.Hex, h.Claude
 	} else {
 		s.form.rebase(fresh)
 	}
@@ -63,11 +66,20 @@ func (s *state) dropStaleFailure() {
 	}
 }
 
-// save writes the form once through Form.save, which owns validation (config.Validate) and
+// save rebases onto the controller's current settings before writing, so an external change
+// that arrived without (or before) EvSettings moves untouched fields while edited drafts
+// win. Then it writes once through Form.save, which owns validation (config.Validate) and
 // the controller call. A clean form writes nothing and says nothing. A refusal keeps every
 // draft and the error; success clears the error and, through Form.save, calls applied once.
 func (s *state) save() {
 	if !s.dirty() {
+		return
+	}
+	if s.ctl != nil {
+		s.form.rebase(s.ctl.Settings())
+	}
+	if !s.form.Dirty() {
+		s.dropStaleFailure()
 		return
 	}
 	if err := s.form.save(s.ctl, s.applied); err != nil {
@@ -100,33 +112,93 @@ func (s *state) apply(ev core.Event) bool {
 		s.notice = ev.Text
 		return true
 	case core.EvHealth:
-		if ev.Health == nil || ev.Health.Hex == s.hex {
+		if ev.Health == nil || (ev.Health.Hex == s.hex && ev.Health.Claude == s.agentHealth) {
 			return false
 		}
 		s.hex = ev.Health.Hex
+		s.agentHealth = ev.Health.Claude
+		return true
+	case core.EvModels:
+		return s.applyModels(ev.Models)
+	case core.EvSettings:
+		if s.ctl == nil || s.form == nil {
+			return false
+		}
+		s.form.rebase(s.ctl.Settings())
+		s.saved = false
+		s.dropStaleFailure()
 		return true
 	}
 	return false
 }
 
+// setAgent picks the draft agent; a real switch clears the draft model. It reports whether
+// anything in the selection changed.
+func (s *state) setAgent(a core.AgentKind) bool {
+	if s.closed || s.form == nil {
+		return false
+	}
+	beforeAgent, beforeModel := effectiveAgent(s.form.Agent), s.form.Model
+	s.form.SetAgent(a)
+	if effectiveAgent(s.form.Agent) == beforeAgent && s.form.Model == beforeModel {
+		return false
+	}
+	s.edited()
+	return true
+}
+
+// setModel picks a draft model ID ("" = CLI default) and reports whether it changed.
+func (s *state) setModel(id string) bool {
+	if s.closed || s.form == nil || s.form.Model == id {
+		return false
+	}
+	s.form.SetModel(id)
+	s.edited()
+	return true
+}
+
+// effortVisible reports whether the draft agent supports effort; OpenCode hides it.
+func (s *state) effortVisible() bool {
+	if s.closed || s.form == nil {
+		return false
+	}
+	return EffortSupported(s.form.Agent)
+}
+
+// savedAgent is the agent in the controller's current settings — the one Health.Claude
+// describes. Reading it fresh keeps it right even when an EvSettings was missed.
+func (s *state) savedAgent() core.AgentKind {
+	if s.closed || s.ctl == nil {
+		return ""
+	}
+	return effectiveAgent(s.ctl.Settings().Agent)
+}
+
 // dismiss hides the current notice.
 func (s *state) dismiss() { s.notice = "" }
 
-// close is permanent: the callback and controller are released and every later call is a
-// no-op.
+// close is permanent: the callback and controller are released, cached catalog state is
+// dropped, and every later call is a no-op.
 func (s *state) close() {
 	s.closed = true
 	s.ctl = nil
 	s.applied = nil
+	s.cat = catalog{}
 }
 
-// rebase moves the form onto a fresh snapshot. A field whose draft still equals the old
-// snapshot takes the fresh value; an edited one keeps the draft, so reopening never loses
-// work. Fields the form does not edit (SpeakReplies) come from the fresh snapshot.
+// rebase moves the form onto a fresh snapshot. Agent and Model are one selection: if both
+// drafts still equal the old snapshot's selection they both take the fresh selection; if
+// either was edited the draft selection stays together, so a model never pairs with the
+// wrong agent. Other fields whose draft still equals the old snapshot take the fresh value;
+// edited ones keep the draft. Fields the form does not edit (SpeakReplies) come from the
+// fresh snapshot.
 func (f *Form) rebase(fresh core.Settings) {
 	old := f.base
-	if f.Model == old.Model {
+	if effectiveAgent(f.Agent) == effectiveAgent(old.Agent) && f.Model == old.Model {
+		f.Agent = effectiveAgent(fresh.Agent)
 		f.Model = fresh.Model
+	} else {
+		f.Agent = effectiveAgent(f.Agent)
 	}
 	if f.Effort == old.Effort {
 		f.Effort = fresh.Effort
