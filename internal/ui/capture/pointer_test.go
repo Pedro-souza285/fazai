@@ -1,0 +1,803 @@
+package capture
+
+// Behavioral tests for pointer pass-through coordination (phase 2 M1b).
+// Proposed API under test:
+//
+//	type PointerHandler func(ignore bool, done func(error))
+//	func (s *Surface) SetPointerHandler(h PointerHandler) error
+//	func (s *Surface) PointerSuppressed() bool
+//	func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) error
+//
+// Contract exercised here: one dispatched suppress pass and one dispatched
+// restore pass per session on the UI main thread; each apply carries a done
+// the participant calls exactly once; fn runs only after every participant
+// acknowledges; the last release waits for restore acknowledgments;
+// concurrent and nested callers share one session; stale or late dones are
+// consumed without mutating state; unregistration resolves outstanding
+// applies; suppression is independent of HideForCapture visibility.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func startPass(c *Coordinator, ctx context.Context, fn func() error) <-chan error {
+	result := make(chan error, 1)
+	go func() { result <- c.PassThrough(ctx, fn) }()
+	return result
+}
+
+func receivePass(t *testing.T, result <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for PassThrough")
+		return nil
+	}
+}
+
+// fakePointer is a pass-through participant whose applies the test
+// acknowledges explicitly, one by one.
+type fakePointer struct {
+	mu      sync.Mutex
+	applies []bool
+	dones   []func(error)
+}
+
+func (p *fakePointer) handler(ignore bool, done func(error)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.applies = append(p.applies, ignore)
+	p.dones = append(p.dones, done)
+}
+
+func (p *fakePointer) applied() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]bool(nil), p.applies...)
+}
+
+// complete resolves the apply at index i once.
+func (p *fakePointer) complete(t *testing.T, i int, err error) {
+	t.Helper()
+	p.mu.Lock()
+	if i >= len(p.dones) {
+		p.mu.Unlock()
+		t.Fatalf("no apply %d, have %d", i, len(p.dones))
+	}
+	done := p.dones[i]
+	p.mu.Unlock()
+	done(err)
+}
+
+func setPointer(t *testing.T, s *Surface, h PointerHandler) {
+	t.Helper()
+	if err := s.SetPointerHandler(h); err != nil {
+		t.Fatalf("SetPointerHandler: %v", err)
+	}
+}
+
+func waitApplies(t *testing.T, p *fakePointer, n int) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for len(p.applied()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d applies, have %v", n, p.applied())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestPassThroughSuppressesWaitsForAcksAndRestores(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+
+	p1, p2 := &fakePointer{}, &fakePointer{}
+	s1 := registerTestSurface(t, c, func(bool) {})
+	s2 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s1, p1.handler)
+	setPointer(t, s2, p2.handler)
+
+	fnRan := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnRan)
+		return nil
+	})
+	loop.runNext(t) // one suppress pass reaches every participant
+	if got := p1.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("participant 1 applies = %v, want [true]", got)
+	}
+	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("participant 2 applies = %v, want [true]", got)
+	}
+	select {
+	case <-fnRan:
+		t.Fatal("fn ran before the first acknowledgment")
+	default:
+	}
+	p1.complete(t, 0, nil)
+	select {
+	case <-fnRan:
+		t.Fatal("fn ran before the last acknowledgment")
+	default:
+	}
+	p2.complete(t, 0, nil)
+	waitSignal(t, fnRan, "capture fn")
+
+	loop.runNext(t) // one restore pass on final release
+	if got := p1.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("participant 1 applies = %v, want [true false]", got)
+	}
+	if got := p2.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("participant 2 applies = %v, want [true false]", got)
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("PassThrough returned before restore acknowledgments: %v", err)
+	default:
+	}
+	p1.complete(t, 1, nil)
+	select {
+	case err := <-result:
+		t.Fatalf("PassThrough returned before the last restore acknowledgment: %v", err)
+	default:
+	}
+	p2.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
+
+func TestPassThroughPrecanceled(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	err := c.PassThrough(ctx, func() error { called = true; return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if called {
+		t.Fatal("fn called for a canceled PassThrough")
+	}
+	if len(loop.queue) != 0 {
+		t.Fatal("a canceled PassThrough dispatched to the main loop")
+	}
+	if got := p.applied(); len(got) != 0 {
+		t.Fatalf("participant applied for a canceled PassThrough: %v", got)
+	}
+}
+
+func TestPassThroughCancelWhileWaiting(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	called := false
+	result := startPass(c, ctx, func() error { called = true; return nil })
+	loop.runNext(t) // suppress pass
+	if got := p.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("applies = %v, want [true]", got)
+	}
+	cancel()
+	if err := receivePass(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if called {
+		t.Fatal("fn called after cancellation")
+	}
+}
+
+func TestPassThroughQueuedSuppressAfterCancel(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	called := false
+	result := startPass(c, ctx, func() error { called = true; return nil })
+	suppress := loop.pop(t)
+	cancel()
+	if err := receivePass(t, result); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+
+	// A canceled session must not suppress later when its stale callback
+	// reaches the main loop.
+	loop.run(suppress)
+	loop.runAll()
+	if called {
+		t.Fatal("fn called after cancellation")
+	}
+	if got := p.applied(); len(got) != 0 {
+		t.Fatalf("stale suppress applied to a participant: %v", got)
+	}
+}
+
+func TestPassThroughOverlappingWaitersShareSession(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	firstFnRan := make(chan struct{})
+	firstRelease := make(chan struct{})
+	first := startPass(c, context.Background(), func() error {
+		close(firstFnRan)
+		<-firstRelease
+		return nil
+	})
+	loop.runNext(t) // the shared suppress pass
+	p.complete(t, 0, nil)
+	waitSignal(t, firstFnRan, "first fn")
+
+	secondFnRan := make(chan struct{})
+	second := startPass(c, context.Background(), func() error {
+		close(secondFnRan)
+		return nil
+	})
+	waitSignal(t, secondFnRan, "second fn")
+	if got := p.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("second waiter reapplied suppression: %v", got)
+	}
+	if err := receivePass(t, second); err != nil {
+		t.Fatalf("second PassThrough: %v", err)
+	}
+	// A non-final release must not restore.
+	if got := p.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("non-final release restored: %v", got)
+	}
+	if len(loop.queue) != 0 {
+		t.Fatal("a non-final release dispatched a restore")
+	}
+
+	close(firstRelease)
+	loop.runNext(t) // the final release restores once
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+	p.complete(t, 1, nil)
+	if err := receivePass(t, first); err != nil {
+		t.Fatalf("first PassThrough: %v", err)
+	}
+}
+
+func TestPassThroughNestedSharesSession(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	innerApplies := make(chan int, 2)
+	result := startPass(c, context.Background(), func() error {
+		if err := c.PassThrough(context.Background(), func() error {
+			innerApplies <- len(p.applied())
+			return nil
+		}); err != nil {
+			return fmt.Errorf("nested PassThrough: %w", err)
+		}
+		innerApplies <- len(p.applied())
+		return nil
+	})
+	loop.runNext(t)
+	p.complete(t, 0, nil)
+	if got := <-innerApplies; got != 1 {
+		t.Fatalf("nested fn saw %d applies, want 1", got)
+	}
+	if got := <-innerApplies; got != 1 {
+		t.Fatalf("nested release changed applies: %d", got)
+	}
+	loop.runNext(t) // only the outermost release restores
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+}
+
+func TestPassThroughFailedCallbackNeverCallsFn(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	ok, failing := &fakePointer{}, &fakePointer{}
+	s1 := registerTestSurface(t, c, func(bool) {})
+	s2 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s1, ok.handler)
+	setPointer(t, s2, failing.handler)
+	errBoom := errors.New("region update failed")
+
+	var firstCalled, secondCalled atomic.Bool
+	first := startPass(c, context.Background(), func() error {
+		firstCalled.Store(true)
+		return nil
+	})
+	second := startPass(c, context.Background(), func() error {
+		secondCalled.Store(true)
+		return nil
+	})
+	loop.runNext(t) // the shared suppress pass
+	ok.complete(t, 0, nil)
+	failing.complete(t, 0, errBoom)
+
+	// The failure is shared by every waiter; the last release still restores
+	// the participant that did suppress.
+	loop.runNext(t) // restore pass
+	if got := ok.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("succeeded participant applies = %v, want [true false]", got)
+	}
+	if got := failing.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("failed participant applies = %v, want [true]", got)
+	}
+	ok.complete(t, 1, nil)
+	if err := receivePass(t, first); !errors.Is(err, errBoom) {
+		t.Fatalf("first PassThrough error = %v, want %v", err, errBoom)
+	}
+	if err := receivePass(t, second); !errors.Is(err, errBoom) {
+		t.Fatalf("second PassThrough error = %v, want %v", err, errBoom)
+	}
+	if firstCalled.Load() || secondCalled.Load() {
+		t.Fatal("fn ran after a failed acquisition")
+	}
+}
+
+func TestPassThroughFnErrorRestoresAndPropagates(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+	fnErr := errors.New("the action failed")
+
+	result := startPass(c, context.Background(), func() error { return fnErr })
+	loop.runNext(t)
+	p.complete(t, 0, nil)
+	loop.runNext(t) // restore even on fn error
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); !errors.Is(err, fnErr) {
+		t.Fatalf("error = %v, want fn error", err)
+	}
+}
+
+func TestPassThroughStaleAcknowledgment(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	old, current := &fakePointer{}, &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, old.handler)
+
+	fnRan := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnRan)
+		return nil
+	})
+	loop.runNext(t) // suppress pass reaches the old handler
+	if got := old.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("old applies = %v, want [true]", got)
+	}
+
+	// Replacing the participant mid-apply re-pushes the intent to the new
+	// handler and makes the outstanding apply stale.
+	setPointer(t, s, current.handler)
+	if got := current.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("current applies = %v, want [true]", got)
+	}
+
+	// A stale done is consumed without finishing the session or mutating
+	// state.
+	old.complete(t, 0, nil)
+	select {
+	case <-fnRan:
+		t.Fatal("fn ran on a stale acknowledgment")
+	default:
+	}
+	current.complete(t, 0, nil)
+	waitSignal(t, fnRan, "capture fn")
+
+	loop.runNext(t) // restore pass reaches the current handler only
+	if got := current.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("current applies = %v, want [true false]", got)
+	}
+	if got := old.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("old applies = %v, want [true]", got)
+	}
+	current.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
+
+func TestPassThroughLateRegistration(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p1 := &fakePointer{}
+	s1 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s1, p1.handler)
+
+	fnStarted := make(chan struct{})
+	releaseFn := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnStarted)
+		<-releaseFn
+		return nil
+	})
+	loop.runNext(t) // suppress pass covers only the first participant
+
+	// A participant registering while the barrier is open joins it.
+	p2 := &fakePointer{}
+	s2 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s2, p2.handler)
+	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("late participant applies = %v, want [true]", got)
+	}
+	p1.complete(t, 0, nil)
+	select {
+	case <-fnStarted:
+		t.Fatal("fn ran before a late-registered participant acknowledged")
+	default:
+	}
+	p2.complete(t, 0, nil)
+	waitSignal(t, fnStarted, "capture fn")
+
+	// A participant registering after the barrier is suppressed at once
+	// without blocking the running call.
+	p3 := &fakePointer{}
+	s3 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s3, p3.handler)
+	if got := p3.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("post-barrier participant applies = %v, want [true]", got)
+	}
+	p3.complete(t, 0, nil)
+	close(releaseFn)
+
+	loop.runNext(t) // final restore reaches every suppressed participant
+	for i, p := range []*fakePointer{p1, p2, p3} {
+		if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+			t.Fatalf("participant %d applies = %v, want [true false]", i, got)
+		}
+	}
+	p1.complete(t, 1, nil)
+	p2.complete(t, 1, nil)
+	p3.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
+
+func TestPassThroughUnregisterConsumesPendingApply(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p1, p2 := &fakePointer{}, &fakePointer{}
+	s1 := registerTestSurface(t, c, func(bool) {})
+	s2 := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s1, p1.handler)
+	setPointer(t, s2, p2.handler)
+
+	fnRan := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnRan)
+		return nil
+	})
+	loop.runNext(t)
+
+	// Tearing a surface down mid-apply consumes its outstanding
+	// acknowledgment so the session cannot hang on a dead participant.
+	s2.Unregister()
+	p1.complete(t, 0, nil)
+	waitSignal(t, fnRan, "capture fn")
+	// A done arriving after unregister is an inert no-op.
+	p2.complete(t, 0, nil)
+
+	loop.runNext(t) // restore reaches only the live participant
+	if got := p1.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("live participant applies = %v, want [true false]", got)
+	}
+	if got := p2.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("unregistered participant applies = %v, want [true]", got)
+	}
+	p1.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+}
+
+func TestPassThroughIndependentOfHideForCapture(t *testing.T) {
+	loop := newManualLoop()
+	var syncCalls atomic.Int32
+	c := newTestCoordinator(t, loop.dispatch, func() { syncCalls.Add(1) })
+	vis := &fakeSurface{}
+	s := registerTestSurface(t, c, vis.setVisible)
+	s.SetVisible(true)
+	loop.runAll()
+	vis.clearHistory()
+
+	p := &fakePointer{}
+	setPointer(t, s, p.handler)
+
+	passFnRan := make(chan struct{})
+	releasePassFn := make(chan struct{})
+	passResult := startPass(c, context.Background(), func() error {
+		close(passFnRan)
+		<-releasePassFn
+		return nil
+	})
+	hideFnRan := make(chan struct{})
+	hideResult := startHide(c, context.Background(), func() error {
+		close(hideFnRan)
+		return nil
+	})
+	loop.runNext(t) // pointer suppress pass, queued first
+	if got := p.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("pointer applies = %v, want [true]", got)
+	}
+	loop.runNext(t) // hide batch: unmap + compositor sync
+	waitSignal(t, hideFnRan, "hide fn")
+	loop.runNext(t) // hide release restores visibility
+	if err := receivePass(t, hideResult); err != nil {
+		t.Fatalf("HideForCapture: %v", err)
+	}
+	if got := vis.history(); !slices.Equal(got, []bool{false, true}) {
+		t.Fatalf("visibility changes = %v, want [false true]", got)
+	}
+	// Pointer suppression is untouched and still waits for its own acks.
+	if got := p.applied(); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("pointer applies = %v, want [true]", got)
+	}
+	select {
+	case <-passFnRan:
+		t.Fatal("pointer fn ran without acknowledgment")
+	default:
+	}
+
+	p.complete(t, 0, nil)
+	waitSignal(t, passFnRan, "pass fn")
+	close(releasePassFn)
+	loop.runNext(t) // pointer restore
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("pointer applies = %v, want [true false]", got)
+	}
+	p.complete(t, 1, nil)
+	if err := receivePass(t, passResult); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := syncCalls.Load(); got != 1 {
+		t.Fatalf("sync calls = %d, want 1: pass-through never needs a compositor sync", got)
+	}
+}
+
+func TestPassThroughShutdown(t *testing.T) {
+	t.Run("before start", func(t *testing.T) {
+		c := newTestCoordinator(t, inlineDispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+		c.Close()
+		c.Close()
+		called := false
+		err := c.PassThrough(context.Background(), func() error { called = true; return nil })
+		if !errors.Is(err, ErrShutdown) {
+			t.Fatalf("error = %v, want ErrShutdown", err)
+		}
+		if called {
+			t.Fatal("fn called after shutdown")
+		}
+		if err := s.SetPointerHandler(p.handler); !errors.Is(err, ErrShutdown) {
+			t.Fatalf("SetPointerHandler error = %v, want ErrShutdown", err)
+		}
+		if s.PointerSuppressed() {
+			t.Fatal("suppressed after Close")
+		}
+	})
+
+	t.Run("queued suppress", func(t *testing.T) {
+		loop := newManualLoop()
+		c := newTestCoordinator(t, loop.dispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+		called := false
+		result := startPass(c, context.Background(), func() error { called = true; return nil })
+		suppress := loop.pop(t)
+		c.Close()
+		if err := receivePass(t, result); !errors.Is(err, ErrShutdown) {
+			t.Fatalf("error = %v, want ErrShutdown", err)
+		}
+		loop.run(suppress)
+		loop.runAll()
+		if called {
+			t.Fatal("fn called after shutdown")
+		}
+		if got := p.applied(); len(got) != 0 {
+			t.Fatalf("stale suppress applied after shutdown: %v", got)
+		}
+	})
+
+	t.Run("waiting for acks", func(t *testing.T) {
+		c := newTestCoordinator(t, inlineDispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+		called := false
+		result := startPass(c, context.Background(), func() error { called = true; return nil })
+		waitApplies(t, p, 1)
+		c.Close()
+		if err := receivePass(t, result); !errors.Is(err, ErrShutdown) {
+			t.Fatalf("error = %v, want ErrShutdown", err)
+		}
+		if called {
+			t.Fatal("fn called after shutdown")
+		}
+		p.complete(t, 0, nil) // a done after shutdown is inert
+	})
+
+	t.Run("during fn", func(t *testing.T) {
+		c := newTestCoordinator(t, inlineDispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+		fnStarted := make(chan struct{})
+		allowReturn := make(chan struct{})
+		result := startPass(c, context.Background(), func() error {
+			close(fnStarted)
+			<-allowReturn
+			return nil
+		})
+		waitApplies(t, p, 1)
+		p.complete(t, 0, nil)
+		waitSignal(t, fnStarted, "capture fn")
+		c.Close()
+		close(allowReturn)
+		if err := receivePass(t, result); !errors.Is(err, ErrShutdown) {
+			t.Fatalf("error = %v, want ErrShutdown", err)
+		}
+	})
+}
+
+func TestPointerSuppressed(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+	if s.PointerSuppressed() {
+		t.Fatal("suppressed with no active PassThrough")
+	}
+
+	suppressedInFn := make(chan bool, 1)
+	result := startPass(c, context.Background(), func() error {
+		suppressedInFn <- s.PointerSuppressed()
+		return nil
+	})
+	loop.runNext(t)
+	if !s.PointerSuppressed() {
+		t.Fatal("not suppressed while PassThrough was acquiring")
+	}
+	p.complete(t, 0, nil)
+	if !<-suppressedInFn {
+		t.Fatal("PointerSuppressed false inside fn")
+	}
+	loop.runNext(t)
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if s.PointerSuppressed() {
+		t.Fatal("still suppressed after final release")
+	}
+}
+
+func TestSetPointerHandlerRemoval(t *testing.T) {
+	c := newTestCoordinator(t, inlineDispatch, func() {})
+	s := registerTestSurface(t, c, func(bool) {})
+	if err := s.SetPointerHandler(nil); err != nil {
+		t.Fatalf("removing an unset handler: %v", err)
+	}
+	p := &fakePointer{}
+	setPointer(t, s, p.handler)
+	setPointer(t, s, nil)
+	setPointer(t, s, nil) // removal is idempotent
+	if err := c.PassThrough(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := p.applied(); len(got) != 0 {
+		t.Fatalf("removed handler received applies: %v", got)
+	}
+
+	s.Unregister()
+	if err := s.SetPointerHandler(p.handler); err != nil {
+		t.Fatalf("SetPointerHandler on an unregistered surface: %v", err)
+	}
+
+	s2 := registerTestSurface(t, c, func(bool) {})
+	c.Close()
+	if err := s2.SetPointerHandler(p.handler); !errors.Is(err, ErrShutdown) {
+		t.Fatalf("SetPointerHandler after Close = %v, want ErrShutdown", err)
+	}
+}
+
+func TestPassThroughSkipsNonParticipants(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	registerTestSurface(t, c, func(bool) {}) // no pointer handler
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	fnRan := make(chan struct{})
+	result := startPass(c, context.Background(), func() error {
+		close(fnRan)
+		return nil
+	})
+	loop.runNext(t) // suppress pass: only the participant is invoked
+	p.complete(t, 0, nil)
+	waitSignal(t, fnRan, "capture fn")
+	loop.runNext(t)
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+}
+
+func TestPassThroughSynchronousAcknowledgment(t *testing.T) {
+	// A participant that confirms inside the apply must not deadlock.
+	p := &fakePointer{}
+	sync := func(ignore bool, done func(error)) {
+		p.handler(ignore, done)
+		done(nil)
+	}
+	c := newTestCoordinator(t, inlineDispatch, func() {})
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, sync)
+	if err := c.PassThrough(context.Background(), func() error { return nil }); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+}
+
+func TestPassThroughNilFn(t *testing.T) {
+	loop := newManualLoop()
+	c := newTestCoordinator(t, loop.dispatch, func() {})
+	p := &fakePointer{}
+	s := registerTestSurface(t, c, func(bool) {})
+	setPointer(t, s, p.handler)
+
+	result := startPass(c, context.Background(), nil)
+	loop.runNext(t)
+	p.complete(t, 0, nil)
+	loop.runNext(t) // restore runs even without fn
+	p.complete(t, 1, nil)
+	if err := receivePass(t, result); err != nil {
+		t.Fatalf("PassThrough: %v", err)
+	}
+	if got := p.applied(); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("applies = %v, want [true false]", got)
+	}
+}
