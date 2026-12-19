@@ -123,7 +123,7 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 		Store:       store,
 		CheckHealth: daemonChecker().Run,
 		Voice:       orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
-		NewAgent:    orchestrator.Claude,
+		NewAgent:    orchestrator.StartAgent,
 		Agent:       agent.Options{Socket: ipc.SocketPath()},
 		Watcher:     takeover.New(),
 	})

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
 // followUpPrefix starts the agent-only message sent on Resume; the original request follows.
@@ -83,17 +84,18 @@ type session struct {
 	revoked    bool
 	ids        map[string]idState
 	live       map[string]*call
-	active     *turn         // the turn whose Claude Turn is running now
-	last       chan struct{} // closed when the latest Turn on this process returned
-	model      string        // what the process was started with
+	active     *turn          // the turn whose Claude Turn is running now
+	last       chan struct{}  // closed when the latest Turn on this process returned
+	kind       core.AgentKind // normalized; empty settings and "claude" share a process
+	model      string         // what the process was started with
 	effort     string
 }
 
 // closeAgent stops a process off the lock; a failure is reported without its diagnostics.
-func (c *Controller) closeAgent(a AgentSession) {
+func (c *Controller) closeAgent(a AgentSession, kind core.AgentKind) {
 	if err := a.Close(); err != nil {
 		c.mu.Lock()
-		c.problemLocked("Claude didn't shut down cleanly")
+		c.problemLocked(agentDisplayName(kind) + " didn't shut down cleanly")
 		c.mu.Unlock()
 	}
 }
@@ -297,7 +299,7 @@ func (c *Controller) revokeLocked() {
 	}
 	s.live = nil
 	if a := s.agent; a != nil {
-		c.spawnLocked(func() { c.closeAgent(a) })
+		c.spawnLocked(func() { c.closeAgent(a, s.kind) })
 	}
 }
 
@@ -320,7 +322,11 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 		if err != nil {
 			c.mu.Lock()
 			if !errors.Is(err, errStale) && c.currentLocked(tr) && tr.sub == sub && !tr.paused {
-				c.failLocked(tr, "Couldn't start Claude: "+err.Error())
+				kind := c.settings.Agent
+				if s != nil {
+					kind = s.kind
+				}
+				c.failLocked(tr, "Couldn't start "+agentDisplayName(kind)+": "+err.Error())
 			}
 			c.mu.Unlock()
 			return
@@ -385,22 +391,24 @@ func (c *Controller) sessionFor(tr *turn, hist int) (*session, error) {
 		c.mu.Unlock()
 		return nil, errStale
 	}
+	kind := agent.NormalizeKind(c.settings.Agent)
 	if s := c.sess; s != nil && s.agent != nil && !s.agent.Spent() &&
-		s.model == c.settings.Model && s.effort == c.settings.Effort {
+		s.kind == kind && s.model == c.settings.Model && s.effort == c.settings.Effort {
 		c.mu.Unlock()
 		return s, nil
 	}
-	// No process, a dead one, or the model/effort changed: replace it (text-only continuity).
+	// No process, a dead one, or the agent/model/effort changed: replace it (text-only continuity).
 	c.revokeLocked()
 	done := make(chan struct{})
 	close(done)
 	s := &session{capability: newCapability(), ids: map[string]idState{}, live: map[string]*call{}, last: done,
-		model: c.settings.Model, effort: c.settings.Effort}
+		kind: kind, model: c.settings.Model, effort: c.settings.Effort}
 	c.sess = s
 	c.deps.Tools.Reset() // a new process has seen no screenshot
 	opts := c.deps.Agent
 	opts.SessionCapability = s.capability
-	opts.Model, opts.Effort = s.model, s.effort
+	opts.Kind, opts.Model, opts.Effort = s.kind, s.model, s.effort
+	opts.PromptSuffix = tools.BrowserGuidance(false)
 	opts.Continuity = c.continuityLocked(hist)
 	opts.OnInit = func(in agent.Init) error { return c.onInit(s, in) }
 	c.mu.Unlock()
@@ -417,12 +425,12 @@ func (c *Controller) sessionFor(tr *turn, hist int) (*session, error) {
 			c.sess = nil
 		}
 		s.revoked = true
-		return nil, err
+		return s, err
 	}
 	if c.sess != s || s.revoked || c.closed {
 		// Revoked while starting: close it here, on this tracked worker.
 		c.mu.Unlock()
-		c.closeAgent(a)
+		c.closeAgent(a, s.kind)
 		c.mu.Lock()
 		return nil, errStale
 	}
@@ -451,7 +459,7 @@ func (c *Controller) onInit(s *session, in agent.Init) error {
 		return errors.New("orchestrator: session is no longer current")
 	}
 	if len(in.Tools) == 0 {
-		return errors.New("orchestrator: Claude reported no fazai tools")
+		return fmt.Errorf("orchestrator: %s reported no fazai tools", agentDisplayName(s.kind))
 	}
 	for _, t := range in.Tools {
 		if name, ok := strings.CutPrefix(t, "mcp__fazai__"); !ok || name == "" {
@@ -559,25 +567,46 @@ func (c *Controller) subEnded(tr *turn, sub *subturn, s *session, res agent.Resu
 	if tr.paused {
 		return // the turn stays paused until Resume or Cancel
 	}
+	kind := c.settings.Agent
+	if s != nil {
+		kind = s.kind
+	}
 	switch {
 	case err != nil:
-		c.failLocked(tr, agentErrText(err))
+		c.failLocked(tr, agentErrText(kind, err))
 	case res.Cancelled:
-		c.failLocked(tr, "Claude stopped before finishing")
+		c.failLocked(tr, agentDisplayName(kind)+" stopped before finishing")
 	default:
 		c.doneLocked(tr)
 	}
 }
 
-func agentErrText(err error) string {
+// agentDisplayName is the user-facing CLI name. Claude keeps its long-standing capitalized
+// messages; the other kinds are named by their CLI command.
+func agentDisplayName(kind core.AgentKind) string {
+	kind = agent.NormalizeKind(kind)
+	if kind == core.AgentClaude {
+		return "Claude"
+	}
+	return string(kind)
+}
+
+func agentErrText(kind core.AgentKind, err error) string {
 	var te *agent.TurnError
+	name := agentDisplayName(kind)
 	switch {
 	case errors.As(err, &te):
-		return te.Error()
+		if agent.NormalizeKind(kind) == core.AgentClaude {
+			return te.Error()
+		}
+		if te.Message == "" {
+			return name + " failed (" + te.Subtype + ")"
+		}
+		return name + " failed: " + te.Message
 	case errors.Is(err, agent.ErrClosed):
-		return "Claude stopped unexpectedly"
+		return name + " stopped unexpectedly"
 	}
-	return "Claude failed: " + err.Error()
+	return name + " failed: " + err.Error()
 }
 
 // Resume continues a paused turn: once the interrupted calls, the input release and the

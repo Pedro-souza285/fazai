@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 const (
@@ -131,6 +133,10 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 func newSession(ctx context.Context, opts Options) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	opts.Kind = NormalizeKind(opts.Kind)
+	if opts.Kind != core.AgentClaude {
+		return nil, fmt.Errorf("agent: %s isn't supported by the Claude backend", opts.Kind)
 	}
 	if err := opts.validate(); err != nil {
 		return nil, err
