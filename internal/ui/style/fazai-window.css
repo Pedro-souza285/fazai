@@ -429,6 +429,19 @@
   outline-offset: 2px;
 }
 
+/* Selectable text that takes focus (Setup's commands and fixes). The padding holds an
+ * inset ring and a 2px gap, so the ring never crosses the text or its selection, and stays
+ * inside the label's box, which a scroller scrolls into view whole. Page code takes the
+ * padding off the label's margins, so the text stays put. */
+.fazai-window label.fz-selectable {
+  padding: @fz_win_selectable_pad;
+}
+
+.fazai-window label.fz-selectable:focus-visible {
+  outline: 2px solid @fazai_window_focus;
+  outline-offset: -2px;
+}
+
 /* ---- Keyboard focus ---- */
 
 /* Inset, so scrolled and clipped containers never cut the ring. .fz-focus is for custom

@@ -259,16 +259,23 @@ func wrapped(text, class string) *gtk.Label {
 
 // mono is selectable code: the user can copy any part of it by hand.
 func mono(text string) *gtk.Label {
-	l := wrapped(text, style.ClassMono)
+	return selectable(wrapped(text, style.ClassMono))
+}
+
+// selectable makes l selectable text that takes keyboard focus. Its padding
+// (style.SelectablePad) holds the focus ring; callers take it off l's margins, so the text
+// sits where it would without it.
+func selectable(l *gtk.Label) *gtk.Label {
 	l.SetSelectable(true)
+	l.AddCSSClass(style.ClassSelectable)
 	return l
 }
 
 func codeCard(code *gtk.Label) *gtk.Box {
-	code.SetMarginStart(style.RowInset)
-	code.SetMarginEnd(style.RowInset)
-	code.SetMarginTop(style.Space12)
-	code.SetMarginBottom(style.Space12)
+	code.SetMarginStart(style.RowInset - style.SelectablePad)
+	code.SetMarginEnd(style.RowInset - style.SelectablePad)
+	code.SetMarginTop(style.Space12 - style.SelectablePad)
+	code.SetMarginBottom(style.Space12 - style.SelectablePad)
 	card := gtk.NewBox(gtk.OrientationVertical, 0)
 	card.AddCSSClass(style.ClassCard)
 	card.Append(code)
@@ -297,11 +304,10 @@ func newCheckRow() *checkRow {
 	r.tag = label(copybook.Text(copybook.SetupOptional), style.ClassMeta)
 	r.tag.SetVAlign(gtk.AlignCenter)
 	r.tag.SetVisible(false)
-	r.detail = wrapped("", style.ClassDescription)
-	r.detail.SetSelectable(true)
+	r.detail = selectable(wrapped("", style.ClassDescription))
 	r.detail.SetVisible(false)
-	// The detail lines up under the title, past the mark column.
-	r.detail.SetMarginStart(style.IconSize + markGap)
+	// The detail's text lines up under the title, past the mark column.
+	r.detail.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
 
 	// The mark centers on the title line, so marks stay aligned in one column whether or
 	// not a row shows its fix below.
@@ -313,7 +319,8 @@ func newCheckRow() *checkRow {
 
 	r.box = gtk.NewBox(gtk.OrientationVertical, 0)
 	r.box.AddCSSClass(style.ClassRow)
-	inner := gtk.NewBox(gtk.OrientationVertical, style.Space2)
+	// The detail's padding (SelectablePad) stands in for the Space2 gap under the title.
+	inner := gtk.NewBox(gtk.OrientationVertical, 0)
 	inner.SetVAlign(gtk.AlignCenter)
 	inner.SetVExpand(true)
 	inner.Append(line)

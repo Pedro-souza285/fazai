@@ -194,7 +194,11 @@ func (d *detailPane) showStatus(v View) {
 	setText(d.statusTitle, title)
 	setText(d.statusReason, reason)
 	d.statusReason.SetVisible(reason != "")
+	retried := d.retry.IsFocus()
 	d.retry.SetVisible(det.State == DetailFailed)
+	if retried && !d.retry.Visible() {
+		d.p.focusUsable() // Try again hid itself while the transcript reloads
+	}
 	d.status.SetVisible(title != "")
 }
 
@@ -277,7 +281,7 @@ func (d *detailPane) confirmDelete() {
 	if p.layout == layoutCompact {
 		p.back.GrabFocus()
 	} else {
-		p.list.focusSelected()
+		p.focusUsable() // the selected row is off until the delete answers
 	}
 }
 

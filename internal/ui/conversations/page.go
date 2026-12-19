@@ -272,6 +272,18 @@ func (p *Page) pageKey(keyval uint, state gdk.ModifierType) bool {
 	return false
 }
 
+// focusUsable puts keyboard focus on a control the user can use now, after the one that had
+// it was hidden or turned off: an enabled row (the selected one first), Back on a compact
+// transcript, else New conversation.
+func (p *Page) focusUsable() {
+	switch {
+	case p.list.root.Visible() && p.list.focusSelected():
+	case p.back.Visible() && p.back.GrabFocus():
+	default:
+		p.newConv.GrabFocus()
+	}
+}
+
 // focusIn reports whether keyboard focus is w or inside it.
 func (p *Page) focusIn(w gtk.Widgetter) bool {
 	r := p.root.Root()
@@ -308,11 +320,13 @@ func wrapLabel(text string, classes ...string) *gtk.Label {
 }
 
 // textLabel is wrapping text the user can select with the pointer; it stays out of the Tab
-// order so a long transcript isn't a hundred stops.
+// order so a long transcript isn't a hundred stops. It can't take focus at all: selectable
+// text that is only not focusable would still stop Tab dead in front of the controls after
+// it.
 func textLabel(text string, classes ...string) *gtk.Label {
 	l := wrapLabel(text, classes...)
 	l.SetSelectable(true)
-	l.SetFocusable(false)
+	l.SetCanFocus(false)
 	return l
 }
 

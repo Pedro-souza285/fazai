@@ -19,6 +19,8 @@ const (
 	RowInset      = Space16 // inside cards and the capsule text rail
 	SectionGap    = Space24
 	LabelGap      = Space8
+	// SelectablePad pads a focusable selectable label: a 2px inset ring and a 2px gap to the text.
+	SelectablePad = Space4
 	HeaderH       = 56 // window pane header
 	RowH          = 44
 	RowHDescribed = 60 // a row with a title and a description
