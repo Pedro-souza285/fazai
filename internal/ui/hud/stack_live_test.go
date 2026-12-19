@@ -35,6 +35,8 @@ func (l *liveHUD) iterate(what string, done func() bool) {
 func (l *liveHUD) checkRaise() {
 	l.t.Helper()
 	h := l.h
+	l.show(layout.Present(hudmodel.View{Visible: true, EntryOpen: true}), nil)
+	// Counted from here, so a capsule the show had to map first is not mistaken for Raise's.
 	win := coreglib.BaseObject(h.w.win)
 	maps, tracked := 0, 0
 	sig := h.w.win.ConnectMap(func() { maps++ })
@@ -42,7 +44,6 @@ func (l *liveHUD) checkRaise() {
 	h.Track(func(Placement) {}, func() { tracked++ })
 	defer h.Track(func(Placement) {}, func() {})
 
-	l.show(layout.Present(hudmodel.View{Visible: true, EntryOpen: true}), nil)
 	const text = "open the mail"
 	h.w.entry.SetText(text)
 	h.w.win.SetFocus(h.w.entry)

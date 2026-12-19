@@ -98,6 +98,7 @@ type HUD struct {
 	unplaced int
 	watched  *gdk.Monitor
 	watch    coreglib.SignalHandle
+	resized  coreglib.SignalHandle // watched's geometry notify
 }
 
 // New builds the capsule, hidden, as a layer surface on the overlay layer at edge ("top"
