@@ -19,6 +19,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
+	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
 	"github.com/nathabonfim59/fazai/internal/desktop/niri"
 	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
 	"github.com/nathabonfim59/fazai/internal/hexapi"
@@ -59,6 +60,16 @@ type coreDeps struct {
 	Windows  desktop.Windows
 	Overlay  core.Overlay // nil draws nothing
 
+	// A11y backs elements, click_element and set_text; nil leaves them reporting that
+	// accessibility is unavailable. When it also implements io.Closer, the core owns it: the core
+	// closes it after the controller and the background work have stopped, and when construction
+	// fails.
+	A11y desktop.A11y
+
+	// Exec configures spawned processes (run_command, launch_app, open_url, clipboard). The zero
+	// value runs real processes; tests inject a recording Runner so nothing is ever started.
+	Exec tools.Exec
+
 	Voice    orchestrator.VoiceStarter
 	NewAgent orchestrator.AgentFactory
 	Agent    agent.Options // Executable, MCPExecutable, Socket, Env and timeouts
@@ -88,12 +99,16 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 	if nc.Available() {
 		screen.FocusedOutput = nc.FocusedOutput
 	}
+	// The AT-SPI backend dials the accessibility bus on its first call, so a daemon without one
+	// still starts and elements fails in plain words. buildCore owns it and closes it.
+	a11y := atspi.New(atspi.Config{Windows: nc})
 	return buildCore(ctx, coreDeps{
 		Settings: settings,
 		Screen:   screen,
 		Input:    wayland.NewInput(),
 		Windows:  nc,
 		Overlay:  overlay,
+		A11y:     a11y,
 		Voice:    orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
 		NewAgent: orchestrator.Claude,
 		Agent:    agent.Options{Socket: ipc.SocketPath()},
@@ -103,7 +118,17 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 
 // buildCore is the one constructor of the daemon core. ctx is the daemon's lifetime; the core
 // derives its own from it and Close ends it even when the UI returned first.
-func buildCore(ctx context.Context, d coreDeps) (*daemonCore, error) {
+func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
+	// The core owns a closable A11y from here on: a failed construction must not leak its bus.
+	closer, _ := d.A11y.(io.Closer)
+	defer func() {
+		if err != nil && closer != nil {
+			// A cleanup failure is reported next to the cause, not instead of it.
+			if cerr := closer.Close(); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("core: closing accessibility after construction failure: %w", cerr))
+			}
+		}
+	}()
 	if d.Watcher == nil {
 		return nil, errors.New("core: a takeover watcher is required")
 	}
@@ -116,7 +141,9 @@ func buildCore(ctx context.Context, d coreDeps) (*daemonCore, error) {
 		Screen:  d.Screen,
 		Input:   d.Input,
 		Windows: d.Windows,
+		A11y:    d.A11y,
 		Overlay: overlay,
+		Exec:    d.Exec,
 		// Read live so a settings change applies to the next click marker.
 		ShowOverlay: func() bool {
 			if c := ctlRef.Load(); c != nil {
@@ -144,7 +171,7 @@ func buildCore(ctx context.Context, d coreDeps) (*daemonCore, error) {
 	}
 	ctlRef.Store(ctl)
 	c := &daemonCore{
-		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel,
+		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel, a11y: closer,
 		retry: d.WatcherRetry, faultEvery: d.FaultEvery, closeTimeout: d.CloseTimeout,
 	}
 	if c.retry <= 0 {
@@ -166,6 +193,7 @@ type daemonCore struct {
 
 	life   context.Context // ends at Close or when the daemon's context ends
 	cancel context.CancelFunc
+	a11y   io.Closer // the accessibility backend when the core owns one; closed last
 
 	retry, faultEvery, closeTimeout time.Duration
 
@@ -306,6 +334,13 @@ func (c *daemonCore) Close() error {
 	case <-done:
 	case <-t.C:
 		errs = append(errs, errors.New("core: background work did not stop in time"))
+	}
+	// Last: the controller has ended its calls, so nothing is mid-way through the bus. Closing it
+	// also interrupts an accessibility call that is stuck.
+	if c.a11y != nil {
+		if err := c.a11y.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("core: closing accessibility: %w", err))
+		}
 	}
 	return errors.Join(errs...)
 }

@@ -275,7 +275,7 @@ func typeTextDef() *toolDef {
 			}
 			title := "Typing " + quoted(text, 32)
 			if l := argStr(args, "label"); l != "" {
-				title = fmt.Sprintf("Typing “%s”", l)
+				title = "Typing “" + oneLine(l) + "”"
 			}
 			step := core.Step{Tool: "type_text", Title: title, Detail: stepDetail(fmt.Sprintf("type %q", text), args), Target: p}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
@@ -350,9 +350,20 @@ func pressKeysDef() *toolDef {
 	}
 }
 
-// quoted shortens s for a step title.
+// lineBreaks replaces every kind of line break with ⏎, for display only.
+var lineBreaks = strings.NewReplacer(
+	"\r\n", "⏎", "\n", "⏎", "\r", "⏎", "\v", "⏎", "\f", "⏎",
+	"\u0085", "⏎", "\u2028", "⏎", "\u2029", "⏎",
+)
+
+// oneLine makes text fit a one-line step title: line breaks (CRLF counts once) show as ⏎. The
+// text that is actually typed and the approval detail are never passed through it.
+func oneLine(s string) string { return lineBreaks.Replace(s) }
+
+// quoted shortens s for a one-line step title: line breaks first, so the cut counts what is shown.
 func quoted(s string, max int) string {
-	r := []rune(s)
+	r := []rune(oneLine(s))
+	s = string(r)
 	if len(r) > max {
 		s = string(r[:max-1]) + "…"
 	}

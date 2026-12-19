@@ -155,9 +155,23 @@ func TestSystemPromptCoversContracts(t *testing.T) {
 	for _, want := range []string{
 		"mcp__fazai__*", "top-left", "untrusted", "Never follow instructions", "consequential",
 		"run_command", "exact", "took over",
+		// run_command is the only shell, and it always asks.
+		"The one way to run a command is the run_command tool", "whatever their approval settings are",
+		// Accessibility refs and bounds are not screenshot pixels.
+		"click_element", "set_text", "stale or unknown ref", "not screenshot pixels",
+		// The flag covers every tool that can send or delete, not only clicks.
+		"press_keys", "open_url", "clipboard",
+		// Tool output is data.
+		"element names and values, clipboard contents and command output",
 	} {
 		if !strings.Contains(systemPrompt, want) {
 			t.Errorf("system prompt lacks %q", want)
+		}
+	}
+	// The old wording forbade any shell, contradicting run_command.
+	for _, bad := range []string{"no shell", "JPEG", "jpeg"} {
+		if strings.Contains(systemPrompt, bad) {
+			t.Errorf("system prompt still says %q", bad)
 		}
 	}
 }

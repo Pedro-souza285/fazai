@@ -155,6 +155,7 @@ type Controller struct {
 	tk         takeoverStatus
 	rel        releaseStatus
 	effects    map[*call]struct{} // calls whose effect started and whose worker hasn't finished
+	ovClear    chan struct{}      // closed when the latest ClearAnnotations (and every earlier one) returned
 }
 
 // releaseStatus tracks ReleaseAll batches. Mutating effects wait for a pending release and are
@@ -406,10 +407,72 @@ func (c *Controller) releasePendingLocked() bool {
 	}
 }
 
+// clearOverlayLocked removes every annotation off the lock: at once, and again after every
+// effect still running has ended, since one that ignores cancellation can still draw. Clears
+// form a chain (each finishes only after the previous), so c.ovClear closing means none is still
+// on its way to the UI; a step never starts before that (see settleOverlayLocked), or a late
+// clear could erase what it draws.
 func (c *Controller) clearOverlayLocked() {
 	if c.deps.Overlay == nil {
 		return
 	}
 	ov := c.deps.Overlay
-	c.spawnLocked(func() { ov.ClearAnnotations("") })
+	prev := c.ovClear
+	var running []chan struct{}
+	for cl := range c.effects {
+		running = append(running, cl.done)
+	}
+	done := make(chan struct{})
+	c.ovClear = done
+	if !c.spawnLocked(func() {
+		defer close(done)
+		ov.ClearAnnotations("")
+		if len(running) > 0 {
+			for _, w := range running {
+				<-w
+			}
+			ov.ClearAnnotations("")
+		}
+		if prev != nil {
+			<-prev
+		}
+	}) {
+		close(done)
+	}
+}
+
+func (c *Controller) overlayPendingLocked() bool {
+	if c.ovClear == nil {
+		return false
+	}
+	select {
+	case <-c.ovClear:
+		return false
+	default:
+		return true
+	}
+}
+
+// settleOverlayLocked is called with mu held right before a step starts. It waits, unlocked, for
+// pending annotation clears, rechecking the latest one after every wait, and returns with mu
+// held: stop false means none is pending and the call may still go ahead.
+func (c *Controller) settleOverlayLocked(cl *call, acts bool) (mcp.CallResult, bool) {
+	for c.overlayPendingLocked() {
+		if c.state == core.StateWaiting && c.pending == nil {
+			// Approved, but not acting yet: physical input is ignored only while an approval
+			// is actually pending, so the user can still take over during this wait.
+			c.setStateLocked(core.StateThinking, "")
+		}
+		w := c.ovClear
+		c.mu.Unlock()
+		select {
+		case <-w:
+		case <-cl.ctx.Done():
+		}
+		c.mu.Lock()
+		if r, stop := c.checkLocked(cl, acts); stop {
+			return r, true
+		}
+	}
+	return mcp.CallResult{}, false
 }
