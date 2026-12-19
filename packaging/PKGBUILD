@@ -1,0 +1,58 @@
+# Maintainer: nathabonfim59
+# fazai builds from git: there are no tagged releases yet.
+pkgname=fazai-git
+pkgver=r0.g0000000
+pkgrel=1
+pkgdesc="Voice computer-use assistant for Wayland (niri first): dictate with Hex, Claude Code acts on your screen"
+arch=('x86_64' 'aarch64')
+url="https://github.com/nathabonfim59/fazai"
+license=('Apache-2.0')
+depends=('gtk4' 'gtk4-layer-shell')
+makedepends=('go' 'git' 'pkgconf')
+# Hex (dictation) and the claude CLI (your Claude Code subscription) are not
+# Arch packages; install and log in to both separately before using fazai.
+optdepends=(
+  'wl-clipboard: clipboard get/set tools (wl-copy, wl-paste)'
+  'xdg-utils: opening URLs in the browser (xdg-open)'
+  'gtk3: launching .desktop apps via gtk-launch'
+  'at-spi2-core: accessibility tree tools (AT-SPI bus)'
+  'inter-font: recommended HUD font (falls back to system sans)'
+)
+provides=('fazai')
+conflicts=('fazai')
+source=('fazai::git+https://github.com/nathabonfim59/fazai.git')
+sha256sums=('SKIP')
+
+pkgver() {
+  cd fazai
+  if git describe --long --tags >/dev/null 2>&1; then
+    git describe --long --tags | sed 's/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf 'r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  fi
+}
+
+build() {
+  cd fazai
+  export CGO_CPPFLAGS="$CPPFLAGS"
+  export CGO_CFLAGS="$CFLAGS"
+  export CGO_CXXFLAGS="$CXXFLAGS"
+  export CGO_LDFLAGS="$LDFLAGS"
+  go build -buildmode=pie -trimpath -mod=readonly -modcacherw \
+    -ldflags "-linkmode=external -s -w -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" \
+    -o "$srcdir/fazai-bin" ./cmd/fazai
+}
+
+check() {
+  cd fazai
+  # Unit tests run against fakes only: no display, compositor, Hex or claude needed.
+  go test ./...
+}
+
+package() {
+  install -Dm755 "$srcdir/fazai-bin" "$pkgdir/usr/bin/fazai"
+  install -Dm644 "$srcdir/fazai/packaging/fazai.service" "$pkgdir/usr/lib/systemd/user/fazai.service"
+  install -Dm644 "$srcdir/fazai/packaging/fazai.desktop" "$pkgdir/usr/share/applications/fazai.desktop"
+  install -Dm644 "$srcdir/fazai/packaging/niri-binds.kdl" "$pkgdir/usr/share/doc/fazai/niri-binds.kdl"
+  install -Dm644 "$srcdir/fazai/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

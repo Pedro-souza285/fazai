@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
 	"github.com/nathabonfim59/fazai/internal/desktop/niri"
 	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
+	"github.com/nathabonfim59/fazai/internal/health"
 	"github.com/nathabonfim59/fazai/internal/hexapi"
 	"github.com/nathabonfim59/fazai/internal/ipc"
 	"github.com/nathabonfim59/fazai/internal/mcp"
@@ -70,6 +72,14 @@ type coreDeps struct {
 	// value runs real processes; tests inject a recording Runner so nothing is ever started.
 	Exec tools.Exec
 
+	// Store persists settings and history (nil: memory only). The controller reads the saved
+	// history once while it is built and writes only from its own background worker.
+	Store orchestrator.Store
+	// CheckHealth runs the setup probes for Run's first check and every Recheck (nil: Health
+	// follows only the live watcher and input release). Tests inject a fake: the real probes run
+	// commands and dial sockets.
+	CheckHealth func(ctx context.Context) health.Report
+
 	Voice    orchestrator.VoiceStarter
 	NewAgent orchestrator.AgentFactory
 	Agent    agent.Options // Executable, MCPExecutable, Socket, Env and timeouts
@@ -83,8 +93,9 @@ type coreDeps struct {
 }
 
 // newCore builds the production core: real Wayland screen and input, niri windows, Hex, Claude
-// Code and the evdev watcher. Nothing is started or opened here; the first screenshot or dictation
-// reports a missing compositor protocol or Hex in plain words.
+// Code, the evdev watcher, the XDG settings and history store and the setup probes. Nothing is
+// started or opened here (the saved history is read); the first screenshot or dictation reports a
+// missing compositor protocol or Hex in plain words, and the probes run once Run starts.
 func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePart, error) {
 	store, err := config.New(config.Dirs{})
 	if err != nil {
@@ -103,17 +114,31 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 	// still starts and elements fails in plain words. buildCore owns it and closes it.
 	a11y := atspi.New(atspi.Config{Windows: nc})
 	return buildCore(ctx, coreDeps{
-		Settings: settings,
-		Screen:   screen,
-		Input:    wayland.NewInput(),
-		Windows:  nc,
-		Overlay:  overlay,
-		A11y:     a11y,
-		Voice:    orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
-		NewAgent: orchestrator.Claude,
-		Agent:    agent.Options{Socket: ipc.SocketPath()},
-		Watcher:  takeover.New(),
+		Settings:    settings,
+		Screen:      screen,
+		Input:       wayland.NewInput(),
+		Windows:     nc,
+		Overlay:     overlay,
+		A11y:        a11y,
+		Store:       store,
+		CheckHealth: daemonChecker().Run,
+		Voice:       orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
+		NewAgent:    orchestrator.Claude,
+		Agent:       agent.Options{Socket: ipc.SocketPath()},
+		Watcher:     takeover.New(),
 	})
+}
+
+// daemonChecker is doctor's probe set without takeover: the daemon's own watcher reports that
+// live, and a probe would open the input devices a second time. The accessibility probe dials a
+// connection of its own, separate from the backend the tools use.
+func daemonChecker() *health.Checker {
+	return &health.Checker{Probes: []health.Probe{
+		health.ClaudeProbe(health.ClaudeOptions{}),
+		health.HexProbe(health.HexOptions{}),
+		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
+		health.A11yProbe(dialA11y),
+	}}
 }
 
 // buildCore is the one constructor of the daemon core. ctx is the daemon's lifetime; the core
@@ -157,17 +182,23 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 	}
 	life, cancel := context.WithCancel(ctx)
 	ctl, err := orchestrator.New(life, orchestrator.Dependencies{
-		NewAgent:   d.NewAgent,
-		Agent:      d.Agent,
-		StartVoice: d.Voice,
-		Tools:      reg,
-		Input:      d.Input,
-		Overlay:    overlay,
-		Timing:     d.Timing,
+		NewAgent:    d.NewAgent,
+		Agent:       d.Agent,
+		StartVoice:  d.Voice,
+		Tools:       reg,
+		Input:       d.Input,
+		Overlay:     overlay,
+		Store:       d.Store,
+		CheckHealth: d.CheckHealth,
+		Timing:      d.Timing,
 	}, d.Settings)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("core: %w", err)
+	}
+	if lerr := ctl.LoadErr(); lerr != nil {
+		// The UI hears it from Run's notice and Conversations; the log keeps the file names.
+		slog.Warn("history: some saved conversations couldn't be read", "err", lerr)
 	}
 	ctlRef.Store(ctl)
 	c := &daemonCore{
