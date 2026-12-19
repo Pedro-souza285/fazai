@@ -250,16 +250,13 @@ func (h *HUD) apply(s layout.Scene) {
 	h.drawn = s
 	h.w.show(drawn, s)
 
-	reduced := reducedMotion()
-	h.pose.Reduced = reduced
-	h.field.SetReduced(reduced)
 	h.field.SetMode(s.Field)
 	// Fresh means gone; a capsule shown again mid-fade morphs from where it is.
 	fresh := h.pose.Gone()
 	if fresh {
 		h.tint.Jump(s.Accent)
 	} else {
-		h.tint.Set(s.Accent, reduced)
+		h.tint.Set(s.Accent, h.pose.Reduced)
 	}
 
 	h.resize(drawn, fresh)
@@ -411,14 +408,4 @@ func (h *HUD) cancelTimeout() {
 		coreglib.SourceRemove(h.timeout)
 		h.timeout = 0
 	}
-}
-
-// reducedMotion follows the desktop's animation setting.
-func reducedMotion() bool {
-	settings := gtk.SettingsGetDefault()
-	if settings == nil {
-		return false
-	}
-	on, ok := settings.ObjectProperty("gtk-enable-animations").(bool)
-	return ok && !on
 }

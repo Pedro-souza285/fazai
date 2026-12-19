@@ -2,7 +2,7 @@
 # Live UI capture harness for Boat CI. Run it through the container so host
 # flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-capture.sh [all|smoke|tests|widgets|both]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-capture.sh [all|smoke|tests|widgets|both|hud-states|hud-panels|hud-controls|hud-perf]
 #
 # It boots one private headless sway (software renderer, no input devices,
 # one scale-2 output), focuses that output, starts bin/fazai --demo, drives
@@ -15,6 +15,14 @@
 # real HUD's geometry), TestOverflows and TestReplyHeights in the same private session,
 # printing internal/ui/hud coverage. `both` runs `tests` and `widgets` followed by the `--demo` scenes
 # and ctl flows under one private sway to save Boat starts.
+#
+# The B-M4 review modes each run one internal/ui/hud live test, uninstrumented,
+# in a process of its own (GTK is per process): `hud-states` TestLiveHUDStates
+# and `hud-panels` TestLiveHUDPanels capture the HUD scenes the demo flow does
+# not reach; `hud-controls` TestLiveHUDControls breaks each scene and the
+# counters' inputs and needs their checks to fail; `hud-perf` TestLiveHUDPerf
+# is the one frame-timing and hidden-quiet measurement run. Run hud-controls
+# before hud-perf.
 #
 # Fixed scene order in `all`/`both` mode (each builds on the previous state):
 #   hud-idle       daemon up, HUD hidden
@@ -55,10 +63,10 @@ if [[ -z ${FAZAI_SCENE_BOUND:-} ]]; then
 fi
 mode=${1:-all}
 case "$mode" in
-	all|smoke|tests|widgets|both) ;;
-	*) die "usage: live-capture.sh [all|smoke|tests|widgets|both]" ;;
+	all|smoke|tests|widgets|both|hud-states|hud-panels|hud-controls|hud-perf) ;;
+	*) die "usage: live-capture.sh [all|smoke|tests|widgets|both|hud-states|hud-panels|hud-controls|hud-perf]" ;;
 esac
-(($# <= 1)) || die "usage: live-capture.sh [all|smoke|tests|widgets|both]"
+(($# <= 1)) || die "usage: live-capture.sh [all|smoke|tests|widgets|both|hud-states|hud-panels|hud-controls|hud-perf]"
 
 cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 BIN=${FAZAI_BIN:-bin/fazai}
@@ -100,6 +108,17 @@ fi
 widgets_bin="$work/hud.test"
 if [[ $mode == widgets || $mode == both ]]; then
 	go test -c -cover -coverpkg=./internal/ui/hud -o "$widgets_bin" ./internal/ui/hud
+fi
+review_bin="$work/hud-review.test"
+review_test=""
+case "$mode" in
+	hud-states) review_test=TestLiveHUDStates ;;
+	hud-panels) review_test=TestLiveHUDPanels ;;
+	hud-controls) review_test=TestLiveHUDControls ;;
+	hud-perf) review_test=TestLiveHUDPerf ;;
+esac
+if [[ -n $review_test ]]; then
+	go test -c -o "$review_bin" ./internal/ui/hud
 fi
 
 # The distro sway binary carries cap_sys_nice which containers refuse to exec;
@@ -215,6 +234,27 @@ sleep 0.5 # let the output finish configuring before anything maps
 
 capture smoke
 if [[ $mode == smoke ]]; then exit 0; fi
+
+if [[ -n $review_test ]]; then
+	review_log="$work/review.log"
+	review_status=0
+	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 GSK_RENDERER=cairo \
+		"$review_bin" -test.v -test.count=1 -test.timeout=120s \
+		-test.run "^${review_test}\$" >"$review_log" 2>&1 || review_status=$?
+	cat "$review_log"
+	# Verdicts go to stdout, the fd the PNG blocks above went to: a stderr line can land
+	# inside a base64 line still draining from the pipe.
+	if ((review_status != 0)); then
+		echo "live-capture: $review_test failed (exit $review_status)"
+		exit 1
+	fi
+	if ! grep -q "^--- PASS: $review_test " "$review_log"; then
+		echo "live-capture: $review_test did not run and pass"
+		exit 1
+	fi
+	echo "live-capture: $mode done"
+	exit 0
+fi
 
 if [[ $mode == tests || $mode == both ]]; then
 	test_caps="$work/test-captures"

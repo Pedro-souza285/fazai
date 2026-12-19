@@ -21,6 +21,10 @@
 #   canvas         ./internal/ui/canvas        ^TestLiveCanvas$
 #   overlay        ./internal/ui               ^TestLiveOverlay$
 #   window         ./internal/ui               ^TestLiveWindow$
+#   interaction    ./internal/ui               ^TestLiveInteraction$ (real keys and
+#                  pointer through a virtual keyboard and pointer, warmed before the
+#                  window maps; keyboard and focus of the window and its pages)
+#   ime            ./internal/ui/hud           ^TestLiveIME$ (at least 2 PNGs)
 #   shell          ./internal/ui/window        ^TestLiveShell$ (the window shell with fake
 #                  pages; at least 4 PNGs)
 #   conversations  ./internal/ui/conversations ^TestLiveConversations$
@@ -70,9 +74,9 @@ if [[ -z ${FAZAI_OUTPUTS_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1500s "$dir/live-outputs.sh" "$@"
 fi
 mode=${1:-both}
-usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]"
+usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both]"
 case "$mode" in
-	smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both) ;;
+	smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both) ;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -415,6 +419,15 @@ case "$mode" in
 		build_test window ./internal/ui \
 			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
 		run_test window ./internal/ui TestLiveWindow 1
+		;;
+	interaction)
+		build_test interaction ./internal/ui \
+			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
+		run_test interaction ./internal/ui TestLiveInteraction 1
+		;;
+	ime)
+		build_test ime ./internal/ui/hud ./internal/ui/hud
+		run_test ime ./internal/ui/hud TestLiveIME 2
 		;;
 	shell)
 		build_test shell ./internal/ui/window ./internal/ui/window

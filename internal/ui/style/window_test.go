@@ -331,7 +331,7 @@ func TestWindowClassNamesMatchStylesheet(t *testing.T) {
 		ClassSidebar, ClassNav, ClassPanel, ClassHeader, ClassHeadline, ClassDisplay, ClassBody,
 		ClassTitle, ClassStrong, ClassRowTitle, ClassDescription, ClassMeta, ClassMono, ClassMuted,
 		ClassTabular, ClassCard, ClassRow, ClassSelected, ClassPrimary, ClassSegment, ClassFocus,
-		ClassHairline,
+		ClassHairline, ClassSelectable,
 	}
 	classRe := regexp.MustCompile(`\.(fz-[a-z-]+)`)
 	used := map[string]bool{}
@@ -680,6 +680,9 @@ func TestWindowFocusRings(t *testing.T) {
 			{".fazai-window .fz-focus:focus-visible", "-2px"},
 			{".fazai-window entry:focus-within", "-2px"},
 			{".fazai-window switch:focus-visible", "2px"},
+			// Selectable labels that take focus (Setup's commands and fixes): inset, inside
+			// their padding.
+			{".fazai-window label.fz-selectable:focus-visible", "-2px"},
 		} {
 			if got := mustDecl(t, rules, c.sel, "outline"); got != "2px solid @fazai_window_focus" {
 				t.Errorf("%s: %s outline %q, want a 2px solid focus ring", th.name, c.sel, got)
@@ -690,6 +693,18 @@ func TestWindowFocusRings(t *testing.T) {
 			if got := declColor(t, th.light, rules, c.sel, "outline"); got != focus {
 				t.Errorf("%s: %s ring is %s, want the focus token", th.name, c.sel, got.Hex())
 			}
+		}
+		// The selectable label's padding holds the 2px ring and a 2px gap on every side, so
+		// the ring never reaches the text or its selection.
+		if p := boxPadding(t, mustDecl(t, rules, ".fazai-window label.fz-selectable", "padding")); p != [4]int{SelectablePad, SelectablePad, SelectablePad, SelectablePad} {
+			t.Errorf("%s: selectable label padding %v, want %d on every side", th.name, p, SelectablePad)
+		}
+		if SelectablePad < 2+2 {
+			t.Errorf("SelectablePad %d leaves no gap between a 2px inset ring and the text", SelectablePad)
+		}
+		// No ring on every label: only selectable text that takes focus shows one.
+		if _, ok := decl(rules, ".fazai-window label:focus-visible", "outline"); ok {
+			t.Errorf("%s: a ring on every focused label; scope it to .fz-selectable", th.name)
 		}
 		if got := mustDecl(t, rules, ".fazai-window entry:focus-within", "border-color"); got != "@fazai_window_focus" {
 			t.Errorf("%s: focused entry border %q", th.name, got)

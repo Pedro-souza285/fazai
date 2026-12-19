@@ -35,11 +35,13 @@ var (
 
 // hudSurface is the subset of *hud.HUD driven by the daemon host on the GTK main thread.
 // The overlay tracks it to stay stacked below it. SetEdge moves it after a saved settings
-// change and does nothing when the edge is unchanged.
+// change and does nothing when the edge is unchanged. SetReduced passes on the desktop's
+// reduced-motion setting from the host's one watch.
 type hudSurface interface {
 	hudTracker
 	Refresh()
 	SetEdge(edge string)
+	SetReduced(on bool)
 	Close()
 }
 
@@ -76,6 +78,11 @@ type App struct {
 	model *hudmodel.Model
 	hud   hudSurface
 	win   mainWindow
+
+	// reduced is the desktop's reduced-motion setting, seeded by the GTK loop before
+	// activation and kept by its one watch, which unwatchAnimations disconnects. Main thread.
+	reduced           bool
+	unwatchAnimations func()
 }
 
 // NewApp constructs a GTK UI host with a stable Overlay ready before Run. It
@@ -218,6 +225,8 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		// The overlay host must exist before buffered Annotate and Pulse calls drain.
 		a.surfaces.attach(a.canvases, status.Settings.ShowOverlay)
 		a.surfaces.bindHUD(h)
+		// Motion is settled before the first frame of the HUD or a ring.
+		a.pushReduced()
 
 		// Render the initial seeded state (hidden at idle, visible if active or waiting).
 		a.hud.Refresh()
@@ -320,6 +329,9 @@ func (a *App) runGTKLoop(
 		cssDisplay = display
 		cssProvider = provider
 		a.gtkApp = gtkApp
+		// One watch, connected before the HUD exists: the seed is read once and every later
+		// change arrives on this thread. Shutdown disconnects it, on every exit path.
+		a.reduced, a.unwatchAnimations = watchAnimations(gtk.SettingsGetDefault(), a.setReduced)
 
 		err := onActivate(func(model *hudmodel.Model, edge string) (hudSurface, error) {
 			return hud.New(gtkApp, a.surfaces.Coordinator(), model, edge)
@@ -333,6 +345,8 @@ func (a *App) runGTKLoop(
 
 	gtkApp.ConnectShutdown(func() {
 		shutDown.Store(true)
+		// Before the HUD and the overlay go, so a late change reaches neither.
+		a.stopAnimations()
 		onShutdown()
 		if cssProvider != nil && cssDisplay != nil {
 			gtk.StyleContextRemoveProviderForDisplay(cssDisplay, cssProvider)
@@ -363,6 +377,7 @@ func (a *App) runGTKLoop(
 
 	exitCode := gtkApp.Run(nil)
 	shutDown.Store(true)
+	a.stopAnimations() // in case GTK returned without its shutdown signal
 	close(watchDone)
 	watchWG.Wait()
 

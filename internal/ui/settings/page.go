@@ -441,6 +441,11 @@ func setText(e *gtk.Entry, v string) {
 // the Setup link carries the Hex status.
 func (p *Page) render() {
 	dirty := p.st.dirty()
+	// A focused control that turns off or hides would leave the window with no focus, and
+	// the next Tab would start over in the sidebar: focus moves to the form first.
+	if (!dirty && (p.save.IsFocus() || p.discard.IsFocus())) || (p.st.notice == "" && p.dismiss.IsFocus()) {
+		p.content.ChildFocus(gtk.DirTabForward)
+	}
 	p.save.SetSensitive(dirty)
 	p.discard.SetSensitive(dirty)
 	p.status.SetVisible(p.st.saved)

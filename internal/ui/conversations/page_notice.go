@@ -10,6 +10,7 @@ import (
 // notices are the inline messages under the header: what happened to a delete (until
 // dismissed) and a partial list (for as long as the list is partial). Never a popup.
 type notices struct {
+	p    *Page
 	root *gtk.Box
 
 	event    *gtk.Box // a delete failed or an entry came back
@@ -25,7 +26,7 @@ type notices struct {
 const noticeLines = 3
 
 func newNotices(p *Page) *notices {
-	n := &notices{root: gtk.NewBox(gtk.OrientationVertical, style.Space8)}
+	n := &notices{p: p, root: gtk.NewBox(gtk.OrientationVertical, style.Space8)}
 	n.root.SetMarginStart(style.Gutter)
 	n.root.SetMarginEnd(style.Gutter)
 	n.root.SetMarginBottom(style.Space12)
@@ -73,7 +74,11 @@ func noticeCard() (card, col *gtk.Box) {
 
 func (n *notices) show(v View) {
 	setText(n.eventMsg, v.Notice)
+	dismissed := n.dismiss.IsFocus()
 	n.event.SetVisible(v.Notice != "")
+	if dismissed && !n.event.Visible() {
+		n.p.focusUsable() // Dismiss went with its notice
+	}
 
 	title, reason := listNotice(v)
 	setText(n.partialTitle, title)
