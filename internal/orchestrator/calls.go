@@ -262,6 +262,15 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 		}
 		// awaitApproval rechecked everything and returns with mu held.
 	}
+	// An annotation clear from an ended or paused turn must reach the UI before this step can
+	// draw (a pulse, an annotation) or it would erase it.
+	if r, stop := c.settleOverlayLocked(cl, acts); stop {
+		if c.state == core.StateWaiting {
+			c.setStateLocked(core.StateThinking, "")
+		}
+		c.mu.Unlock()
+		return r
+	}
 	// mu is held from the last check to the step start; Run follows right after, and any later
 	// stop reaches it through cl.ctx.
 	step.Status = core.StepRunning
