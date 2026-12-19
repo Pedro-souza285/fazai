@@ -81,18 +81,13 @@ func TestLiveParticipantCommitBarrier(t *testing.T) {
 
 	win.Present()
 	waitParticipant(t, "the test window to map", func() bool { return participantMapped(win) })
-
-	first := runParticipantPass(t, coord, func(context.Context) error { return nil })
-	if first.err != nil {
-		t.Fatalf("mapped suppression/restoration: %v", first.err)
-	}
-	if !first.ran {
-		t.Fatal("PassThrough did not run fn after suppression was acknowledged")
+	if participant.layoutHandle != 0 {
+		t.Fatal("layout hook installed at baseline before any suppression")
 	}
 
 	inside := make(chan struct{})
 	release := make(chan struct{})
-	remap := startParticipantPass(coord, func(ctx context.Context) error {
+	first := startParticipantPass(coord, func(ctx context.Context) error {
 		close(inside)
 		select {
 		case <-release:
@@ -109,17 +104,57 @@ func TestLiveParticipantCommitBarrier(t *testing.T) {
 			return false
 		}
 	})
+	if participant.layoutHandle == 0 {
+		t.Fatal("layout hook absent while suppression is pushed")
+	}
+	close(release)
+	gotFirst := waitParticipantPass(t, first)
+	if gotFirst.err != nil {
+		t.Fatalf("mapped suppression/restoration: %v", gotFirst.err)
+	}
+	if !gotFirst.ran {
+		t.Fatal("PassThrough did not run fn after suppression was acknowledged")
+	}
+	if participant.layoutHandle != 0 {
+		t.Fatal("layout hook survived restoration")
+	}
+
+	remapInside := make(chan struct{})
+	remapRelease := make(chan struct{})
+	remap := startParticipantPass(coord, func(ctx context.Context) error {
+		close(remapInside)
+		select {
+		case <-remapRelease:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	waitParticipant(t, "PassThrough to enter fn", func() bool {
+		select {
+		case <-remapInside:
+			return true
+		default:
+			return false
+		}
+	})
 	win.SetVisible(false)
 	waitParticipant(t, "the test window to unmap", func() bool { return !win.Mapped() })
 	win.Present()
 	waitParticipant(t, "the test window to remap", func() bool { return participantMapped(win) })
-	close(release)
+	if participant.layoutHandle == 0 {
+		t.Fatal("layout hook not reinstalled on a suppressed remap")
+	}
+	close(remapRelease)
 	got := waitParticipantPass(t, remap)
 	if got.err != nil {
 		t.Fatalf("restoration after a suppressed remap: %v", got.err)
 	}
 	if !got.ran {
 		t.Fatal("remap PassThrough did not run fn")
+	}
+	if participant.layoutHandle != 0 {
+		t.Fatal("layout hook survived restoration after a suppressed remap")
 	}
 }
 
@@ -672,11 +707,6 @@ func startParticipantPass(coord *capture.Coordinator, fn func(context.Context) e
 		out <- participantPass{err: err, ran: ran}
 	}()
 	return out
-}
-
-func runParticipantPass(t *testing.T, coord *capture.Coordinator, fn func(context.Context) error) participantPass {
-	t.Helper()
-	return waitParticipantPass(t, startParticipantPass(coord, fn))
 }
 
 func waitParticipantPass(t *testing.T, ch <-chan participantPass) participantPass {
