@@ -493,6 +493,39 @@ func testLiveSettingsPicker(t *testing.T) {
 	}
 	requireModelPressed(t, p, "vision-02")
 	p.st.form.Model = "vision-02"
+
+	// Paint reads cached widget values only: cached picker data that diverges without an
+	// event-time row sync must not be reconciled by a repaint. Row widgets, their list order
+	// and the cached page label stay untouched until the event path syncs them.
+	listBefore := modelListChildren(p)
+	rowsBefore := append([]*modelPickerRow(nil), p.picker.rows...)
+	labelBefore := p.picker.pageLabel.Text()
+	p.picker.page = 1
+	p.render()
+	if got := modelListChildren(p); len(got) != len(listBefore) {
+		t.Errorf("a pure repaint changed the model list children %d→%d", len(listBefore), len(got))
+	} else {
+		for i := range listBefore {
+			if got[i] != listBefore[i] {
+				t.Errorf("a pure repaint rebuilt model list child %d", i)
+				break
+			}
+		}
+	}
+	if len(p.picker.rows) != len(rowsBefore) {
+		t.Errorf("a pure repaint changed picker rows %d→%d", len(rowsBefore), len(p.picker.rows))
+	} else {
+		for i := range rowsBefore {
+			if p.picker.rows[i] != rowsBefore[i] {
+				t.Errorf("a pure repaint replaced picker row widget %d", i)
+				break
+			}
+		}
+	}
+	if got := p.picker.pageLabel.Text(); got != labelBefore {
+		t.Errorf("a pure repaint rewrote the page label %q, want cached %q", got, labelBefore)
+	}
+	p.picker.page = 0
 	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Claude: "Claude Code isn't logged in"}})
 	requireRequests(t, ctl, core.AgentClaude)
 
@@ -579,6 +612,9 @@ func testLiveSettingsPicker(t *testing.T) {
 		t.Error("Home did not focus the first row")
 	}
 	firstRow, secondRow := p.picker.rows[0], p.picker.rows[1]
+	keysView := p.picker.view
+	keysLabel := p.picker.pageLabel.Text()
+	keysRows := modelListChildren(p)
 	if !pickerDispatchKey(t, p, gdk.KEY_Down, 0) {
 		t.Fatal("within-page Down was not handled")
 	}
@@ -589,6 +625,19 @@ func testLiveSettingsPicker(t *testing.T) {
 	if p.picker.rows[0] != firstRow || p.picker.rows[1] != secondRow || !secondRow.btn.IsFocus() {
 		t.Error("within-page Down moved more than focus")
 	}
+	if !reflect.DeepEqual(p.picker.view, keysView) || p.picker.pageLabel.Text() != keysLabel {
+		t.Error("within-page Down rewrote cached view or page label")
+	}
+	if got := modelListChildren(p); len(got) != len(keysRows) {
+		t.Errorf("within-page Down changed list children %d→%d", len(keysRows), len(got))
+	} else {
+		for i := range keysRows {
+			if got[i] != keysRows[i] {
+				t.Errorf("within-page Down recreated list child %d", i)
+				break
+			}
+		}
+	}
 	if !pickerDispatchKey(t, p, gdk.KEY_Up, 0) {
 		t.Fatal("within-page Up was not handled")
 	}
@@ -598,6 +647,9 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireRowCount(t, p, pickerPageSize)
 	if p.picker.rows[0] != firstRow || p.picker.rows[1] != secondRow || !firstRow.btn.IsFocus() {
 		t.Error("within-page Up moved more than focus")
+	}
+	if !reflect.DeepEqual(p.picker.view, keysView) || p.picker.pageLabel.Text() != keysLabel {
+		t.Error("within-page Up rewrote cached view or page label")
 	}
 	if !pickerDispatchKey(t, p, gdk.KEY_Page_Down, 0) {
 		t.Fatal("Page Down was not handled")
@@ -912,6 +964,15 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireRowCount(t, p, 1)
 	requireModelPressed(t, p, "gpt-vision")
 	requireRequests(t, ctl, core.AgentClaude, core.AgentCodex, core.AgentCodex, core.AgentOpenCode)
+}
+
+// modelListChildren lists the model list's direct children in widget-tree order.
+func modelListChildren(p *Page) []gtk.Widgetter {
+	var out []gtk.Widgetter
+	for c := p.picker.list.FirstChild(); c != nil; c = gtk.BaseWidget(c).NextSibling() {
+		out = append(out, c)
+	}
+	return out
 }
 
 // requireRequests asserts the exact model requests made, in order: repaints and cached
