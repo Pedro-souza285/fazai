@@ -158,6 +158,7 @@ func (pk *modelPicker) newRow(id, title, meta, hint string) *modelPickerRow {
 			pk.syncSelection()
 			return
 		}
+		pk.host.refresh()
 		pk.host.render()
 	})
 	return r
@@ -202,14 +203,14 @@ func (pk *modelPicker) onSearch() {
 		return
 	}
 	if pk.host.st.setModelQuery(pk.search.Text()) {
-		pk.page = 0
+		pk.host.refresh()
 		pk.host.render()
 	}
 }
 
 func (pk *modelPicker) onRetry() {
 	if pk.host.st.retryModels(pk.view.Agent) {
-		pk.page = 0
+		pk.host.refresh()
 		pk.host.render()
 	}
 }
@@ -272,6 +273,7 @@ func (pk *modelPicker) refresh(v CatalogView) {
 			pk.page = 0
 		}
 		pk.noteText, pk.noteShown = pickerSelectionNote(v, page >= 0)
+		pk.page = pickerSlice(len(v.Matches), pk.page).page
 	}
 	pk.setupText = pickerSetupStatus(v)
 	pk.catalogText = pickerCatalogStatus(v)

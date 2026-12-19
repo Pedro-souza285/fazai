@@ -48,6 +48,7 @@ type Page struct {
 	agent, effort, approvals, edge *choice
 	takeover, overlay              *gtk.Switch
 	picker                         *modelPicker
+	effortShown                    bool // cached by refresh: the effort row is visible
 	effortRow                      *gtk.Box
 	effortSep                      *gtk.Box
 	setup                          *gtk.Button
@@ -79,21 +80,27 @@ func (p *Page) Open() {
 	p.content.SetSensitive(true)
 	p.load()
 	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
 // Apply shows the events the page cares about: every EvNotice in the notice strip, health
 // for the setup line, model-list answers and external settings rebases. Anything else is
-// ignored without work. Only an external settings change can switch the draft agent, so
-// only it asks for a missing catalog here.
+// ignored without work. Only the events that change the picker's view refresh it; a notice
+// repaint uses the cached state.
 func (p *Page) Apply(ev core.Event) {
-	if p.st.apply(ev) {
-		if ev.Kind == core.EvSettings {
-			p.load()
-			p.requestModelsForDraft()
-		}
-		p.render()
+	if !p.st.apply(ev) {
+		return
 	}
+	switch ev.Kind {
+	case core.EvSettings:
+		p.load()
+		p.requestModelsForDraft()
+		p.refresh()
+	case core.EvModels, core.EvHealth:
+		p.refresh()
+	}
+	p.render()
 }
 
 // Close releases the callbacks for good; the widgets stop responding.
@@ -300,6 +307,7 @@ func (p *Page) newEntry(title, hint, placeholder copybook.Key, chars int, set fu
 		}
 		set(p.st.form, e.Text())
 		p.st.edited()
+		p.refresh()
 		p.render()
 	})
 	e.ConnectActivate(p.onSave) // Enter in a field saves, like the Save button
@@ -316,6 +324,7 @@ func (p *Page) newSwitch(title, hint copybook.Key, set func(*Form, bool)) *gtk.S
 		}
 		set(p.st.form, s.Active())
 		p.st.edited()
+		p.refresh()
 		p.render()
 	})
 	return s
@@ -380,6 +389,7 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 			}
 			set(p.st.form, value)
 			p.st.edited()
+			p.refresh()
 			p.render()
 		})
 		c.box.Append(b)
@@ -427,6 +437,7 @@ func (p *Page) onSave() {
 	// into every widget without counting as an edit, so the echo has nothing left to fix.
 	p.load()
 	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
@@ -434,11 +445,13 @@ func (p *Page) onDiscard() {
 	p.st.discard()
 	p.load()
 	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
 func (p *Page) onDismiss() {
 	p.st.dismiss()
+	p.refresh()
 	p.render()
 }
 
@@ -482,16 +495,10 @@ func setText(e *gtk.Entry, v string) {
 	}
 }
 
-// render shows the state's feedback: Save and Discard follow the dirty form, the header
-// says Applied after a write, the failure line and the notice show while they hold text, and
-// the Setup link carries the Hex status.
+// render applies widget values from cached state only. It never changes the form, the
+// picker's cached view/page or focus: event and action handlers call refresh first.
 func (p *Page) render() {
 	dirty := p.st.dirty()
-	// A focused control that turns off or hides would leave the window with no focus, and
-	// the next Tab would start over in the sidebar: focus moves to the form first.
-	if (!dirty && (p.save.IsFocus() || p.discard.IsFocus())) || (p.st.notice == "" && p.dismiss.IsFocus()) {
-		p.content.ChildFocus(gtk.DirTabForward)
-	}
 	p.save.SetSensitive(dirty)
 	p.discard.SetSensitive(dirty)
 	p.status.SetVisible(p.st.saved)
@@ -511,6 +518,33 @@ func (p *Page) render() {
 		describe(p.setup, copybook.Text(copybook.SettingsSetupLink), hint)
 	}
 	p.renderAgent()
+}
+
+// refresh is the event-time state step: it moves the draft view into the picker cache and
+// caches effort visibility, then hands focus off controls an action just disabled, hid or
+// cleared. render paints the cached values.
+func (p *Page) refresh() {
+	if p.st.closed || p.picker == nil {
+		return
+	}
+	if agent := p.st.agent(); agent == "" {
+		p.picker.refresh(CatalogView{})
+	} else {
+		p.picker.refresh(p.st.catalogView(agent))
+	}
+	p.effortShown = p.st.effortVisible()
+	if !p.effortShown {
+		for _, b := range p.effort.buttons {
+			if b.IsFocus() && len(p.agent.buttons) > 0 {
+				p.agent.buttons[0].GrabFocus()
+				break
+			}
+		}
+	}
+	dirty := p.st.dirty()
+	if (!dirty && (p.save.IsFocus() || p.discard.IsFocus())) || (p.st.notice == "" && p.dismiss.IsFocus()) {
+		p.content.ChildFocus(gtk.DirTabForward)
+	}
 }
 
 // requestModelsForDraft asks for the draft agent's catalog when nothing is in flight and
@@ -543,35 +577,15 @@ func (p *Page) syncAgentSearch() {
 	setText(p.picker.search, p.st.catalogView(agent).Query)
 }
 
-// renderAgent draws the draft agent and its catalog from cached state only. It never asks
-// the controller for a list: Open, agent edits, external settings, discard and save do.
-// The effort row is hidden for agents without effort, but its value stays in the form and
-// returns when the agent does.
+// renderAgent paints the picker from its cached view and the cached effort visibility. It
+// reads no form state and changes neither view/page nor focus.
 func (p *Page) renderAgent() {
 	if p.picker == nil {
 		return
 	}
-	agent := p.st.agent()
-	if agent == "" {
-		p.picker.refresh(CatalogView{})
-		p.picker.apply()
-		setShown(p.effortRow, false)
-		setShown(p.effortSep, false)
-		return
-	}
-	p.picker.refresh(p.st.catalogView(agent))
 	p.picker.apply()
-	effort := p.st.effortVisible()
-	if !effort {
-		for _, b := range p.effort.buttons {
-			if b.IsFocus() && len(p.agent.buttons) > 0 {
-				p.agent.buttons[0].GrabFocus()
-				break
-			}
-		}
-	}
-	setShown(p.effortRow, effort)
-	setShown(p.effortSep, effort)
+	setShown(p.effortRow, p.effortShown)
+	setShown(p.effortSep, p.effortShown)
 }
 
 // ---- small widgets ----
