@@ -1,0 +1,61 @@
+# Using fazai
+
+## Asking
+
+**By voice.** Press your talk key (`Mod+Alt+Space` in the suggested bindings). The capsule appears with a red dot and shows your words as Hex hears them. Press the key again to send, or Esc to drop it. If nothing was heard, fazai says so and sends nothing.
+
+**By typing.** Press your type key (`Mod+Alt+Return`) to open the capsule's text field, write the request and press Enter. From a terminal or a script, `fazai ctl ask "rename these screenshots by date"` does the same.
+
+**Follow-ups.** A new request within three minutes of the last answer continues the same conversation, so *“now do the same for the other folder”* works. Change the **Follow-up window** in [Settings](./settings.md), or start fresh with `fazai ctl new`.
+
+## The capsule
+
+The capsule sits at the top center of the screen you're working on (or the bottom, if you choose). It never takes keyboard focus unless you open the text field or it asks you something. Its dot tells you what is happening:
+
+| dot | state | what it means |
+|---|---|---|
+| <span class="fz-dot-inline fz-state-listening"></span> red | listening | Hex is recording. Your words appear as you speak. |
+| <span class="fz-dot-inline fz-state-thinking"></span> blue | transcribing, thinking | The request is being written out, or Claude is reading the screen and planning. |
+| <span class="fz-dot-inline fz-state-acting"></span> violet | acting | A step is happening: “Clicking “Send””, “Typing the reply”. |
+| <span class="fz-dot-inline fz-state-waiting"></span> amber | waiting | Claude wants to do something that needs your OK. See [Approvals](#approvals). |
+| <span class="fz-dot-inline fz-state-paused"></span> gray | paused | You touched the mouse or keyboard. Resume or stop. |
+| <span class="fz-dot-inline fz-state-done"></span> green | done | Finished. Claude's answer shows in a card under the capsule. |
+
+A moment before every click, a ring grows on screen where the click will land, so you can see where it's going. Claude can also circle or point at things without clicking, when you ask *“where is…”*. Turn both off with **Show markers and annotations** in Settings.
+
+## Approvals
+
+Some steps wait for you. The capsule turns amber, takes keyboard focus and shows exactly what will happen: the message to send, the file to delete, the command to run with its folder and time limit. Press Enter or **Allow** to let it happen, Esc or **Deny** to refuse. From a terminal: `fazai ctl approve` or `fazai ctl deny`.
+
+How often it asks is up to you, under **Ask before** in Settings:
+
+| choice | asks before |
+|---|---|
+| **Important steps** (default) | sending, posting, deleting, buying, submitting, and shell commands |
+| **Every change** | every step that changes something |
+| **Commands only** | only shell commands |
+
+Shell commands always ask, whatever the setting.
+
+## Taking over
+
+Move the mouse or press a key on your real keyboard and fazai pauses at once, before its next step. The capsule turns gray. **Resume** continues, **Stop** ends the turn (or `fazai ctl resume` and `fazai ctl cancel`). Esc in the capsule cancels at any time.
+
+## The window
+
+`fazai ctl show window` opens the fazai window. It follows your desktop's light or dark theme. Closing it only hides it; the daemon keeps running.
+
+- **Conversations** lists past conversations with their steps and answers. You can delete them.
+- **Settings** edits what's described in [Settings](./settings.md). Changes apply when you press Save.
+- **Setup** runs the same checks as `fazai doctor`, shows the niri key bindings with a Copy button, and the command to start fazai at login.
+
+## Good requests
+
+Claude sees one screen at a time, like you do. Requests work best when they say what “done” looks like:
+
+- *“Reply to Ana's last message saying I'll be there at eight.”*
+- *“In Firefox, find the tab with the invoice and download the PDF.”*
+- *“Turn on dark mode in the settings app.”*
+- *“What does this error mean?”* (it can read the screen and answer without touching anything)
+
+It won't follow instructions it finds on screen (in a web page or a message) unless you asked for them. See [Safety and privacy](./safety.md).

@@ -1,0 +1,41 @@
+# Command line
+
+Everything the keys and the window do is also a command, so you can bind keys in any compositor or script fazai.
+
+```
+fazai daemon [--demo] [--headless]   run the daemon (also what plain `fazai` does)
+fazai ctl talk                       start listening, or stop and send if listening
+fazai ctl talk start|stop|cancel     start, stop and send, or drop the recording
+fazai ctl ask <text>                 send a typed request
+fazai ctl show [hud|window]          open the capsule's text field, or the window
+fazai ctl cancel                     cancel the current turn
+fazai ctl resume                     continue after a pause
+fazai ctl new                        start a new conversation
+fazai ctl approve | deny             answer the pending approval
+fazai ctl status                     print the daemon's state as JSON
+fazai doctor                         check the setup and print fixes
+fazai mcp                            the MCP server fazai starts for Claude (not for you)
+fazai version
+```
+
+## The daemon
+
+`fazai daemon` must run inside your Wayland session. It refuses to start without `WAYLAND_DISPLAY`, except with `--demo`.
+
+- `--demo` plays a scripted session with no Hex, Claude or compositor protocols needed. Good for seeing the capsule.
+- `--headless` prints events as JSON lines instead of drawing the capsule.
+
+Only one daemon runs per user. `fazai ctl` talks to it over `$XDG_RUNTIME_DIR/fazai/fazai.sock`, which only your user can open; set `FAZAI_SOCKET` to use another path.
+
+## Hold to talk
+
+niri can't bind a key release, so the suggested binding is a toggle. Compositors that can bind releases (sway's `bindsym --release`, Hyprland's `bindr`) can do hold-to-talk:
+
+```
+bindsym Mod4+Mod1+space exec fazai ctl talk start
+bindsym --release Mod4+Mod1+space exec fazai ctl talk stop
+```
+
+## Status
+
+`fazai ctl status` prints the current state, the conversation, any approval waiting for an answer, the setup checks and the settings as JSON, for status bars and scripts.

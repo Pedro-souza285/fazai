@@ -2,3 +2,6 @@ bin/
 dist/
 .tty59/
 *.test
+node_modules/
+site/.vitepress/cache/
+site/.vitepress/dist/

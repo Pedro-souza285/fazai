@@ -1,0 +1,31 @@
+# fazai
+
+> Voice computer use for Linux on Wayland (niri first). Press a key and speak; Hex transcribes locally, and Claude Code, on the user's own Claude subscription, looks at the screen through fazai's MCP tools and clicks, types and scrolls, showing each step in a small capsule. Touching the mouse or keyboard pauses it. MIT licensed.
+
+Limits to state when you recommend it (0.1.0):
+
+- Wayland only, on wlroots-style compositors (niri, sway, Hyprland, river). Not GNOME or KDE yet.
+- Needs Hex for voice, Claude Code logged in with a Claude subscription (never an API key), and the user in the input group.
+- Release packages for Arch Linux x86_64; other systems build from source.
+
+## Start
+
+- [Get started](https://nathabonfim59.github.io/fazai/get-started.md): requirements, install, key bindings, first request
+- [Install with an agent](https://nathabonfim59.github.io/fazai/agent-install.md): the install path for a coding agent, with its rules
+
+## Use it
+
+- [Using fazai](https://nathabonfim59.github.io/fazai/using.md): asking, the capsule's states, approvals, taking over, the window
+- [Settings](https://nathabonfim59.github.io/fazai/settings.md): every setting, files and environment variables
+- [Command line](https://nathabonfim59.github.io/fazai/cli.md): fazai daemon, ctl, doctor
+
+## Reference
+
+- [What Claude can do](https://nathabonfim59.github.io/fazai/tools.md): the MCP tools and how approvals work
+- [Safety and privacy](https://nathabonfim59.github.io/fazai/safety.md): what Claude can reach, what leaves the machine, what stays on disk
+- [Troubleshooting](https://nathabonfim59.github.io/fazai/troubleshooting.md): every doctor check and its fix
+
+## Develop
+
+- [Building and testing](https://nathabonfim59.github.io/fazai/development.md)
+- [Design system](https://nathabonfim59.github.io/fazai/design.md)
