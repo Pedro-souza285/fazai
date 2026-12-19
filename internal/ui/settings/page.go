@@ -422,6 +422,10 @@ func (c *choice) render() {
 
 func (p *Page) onSave() {
 	p.st.save()
+	// A save rebases untouched fields onto the controller's current settings before an
+	// EvSettings echo arrives; load mirrors the form (including kept drafts on failure) back
+	// into every widget without counting as an edit, so the echo has nothing left to fix.
+	p.load()
 	p.requestModelsForDraft()
 	p.render()
 }
@@ -450,6 +454,9 @@ func (p *Page) onSetup() {
 // load sets every control from the form without counting as an edit. Entry text is only
 // replaced when it differs, so a reopen keeps the cursor of an unchanged draft.
 func (p *Page) load() {
+	if p.st.closed {
+		return
+	}
 	f := p.st.form
 	if f == nil {
 		return
@@ -546,12 +553,14 @@ func (p *Page) renderAgent() {
 	}
 	agent := p.st.agent()
 	if agent == "" {
-		p.picker.render(CatalogView{})
+		p.picker.refresh(CatalogView{})
+		p.picker.apply()
 		setShown(p.effortRow, false)
 		setShown(p.effortSep, false)
 		return
 	}
-	p.picker.render(p.st.catalogView(agent))
+	p.picker.refresh(p.st.catalogView(agent))
+	p.picker.apply()
 	effort := p.st.effortVisible()
 	if !effort {
 		for _, b := range p.effort.buttons {

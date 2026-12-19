@@ -818,19 +818,20 @@ func testLiveSettingsPicker(t *testing.T) {
 	requireModelPressed(t, p, provider)
 	p.root.SetMarginEnd(0)
 
-	// An external settings change can reach the controller before its EvSettings event.
-	// Save rebases untouched fields from it while keeping the edited Language draft, then
-	// resyncs the widgets so the later echo has nothing left to fix.
+	// An external settings change can reach the controller while another field is edited
+	// and before its EvSettings event. Save rebases untouched fields from it while keeping
+	// the edited Language draft, then resyncs the widgets so the later echo has nothing to
+	// fix.
+	p.language.SetText("en-US")
+	if !p.save.Sensitive() {
+		t.Fatal("editing Language did not make the form dirty")
+	}
 	ext := ctl.Controller.Settings()
 	ext.Agent = core.AgentCodex
 	ext.Model = "gpt-vision"
 	ext.Approvals = core.ApproveEverything
 	if err := ctl.Controller.UpdateSettings(ext); err != nil {
 		t.Fatal(err)
-	}
-	p.language.SetText("en-US")
-	if !p.save.Sensitive() {
-		t.Fatal("editing Language did not make the form dirty")
 	}
 	updates = ctl.updates
 	activate(t, w, "save over the external change", p.save)
@@ -848,7 +849,7 @@ func testLiveSettingsPicker(t *testing.T) {
 	if got := p.language.Text(); got != "en-US" {
 		t.Errorf("edited Language widget %q, want en-US", got)
 	}
-	if p.effortRow.Visible() != true || p.effortSep.Visible() != true {
+	if !p.effortRow.Visible() || !p.effortSep.Visible() {
 		t.Error("rebasing to Codex did not show the effort row")
 	}
 	requireRowCount(t, p, 1)

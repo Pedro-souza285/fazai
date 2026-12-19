@@ -93,28 +93,18 @@ func pickerCatalogStatus(v CatalogView) string {
 // pickerSelectionNote explains the one non-obvious selection state. A missing ID is a
 // problem only after a successful list proves it absent (state's SelectedUnavailable); an ID
 // filtered out by search stays selected and is only hidden. Loading and failed lists say
-// nothing about either. The match check is skipped when the filter kept every model and is
-// otherwise a single scan of the filtered slice.
-func pickerSelectionNote(v CatalogView) (string, bool) {
+// nothing about either. selectedListed is the single match lookup already made for paging.
+func pickerSelectionNote(v CatalogView, selectedListed bool) (string, bool) {
 	if v.Loading || v.Err != "" || !v.Loaded || v.DefaultSelected || v.Selected == "" {
 		return "", false
 	}
 	if v.SelectedUnavailable {
 		return copybook.SettingsModelUnavailable(v.Selected), true
 	}
-	if len(v.Matches) != len(v.Models) && !modelListHas(v.Matches, v.Selected) {
+	if !selectedListed {
 		return copybook.Text(copybook.SettingsModelHiddenBySearch), true
 	}
 	return "", false
-}
-
-func modelListHas(models []core.ModelInfo, id string) bool {
-	for _, m := range models {
-		if m.ID == id {
-			return true
-		}
-	}
-	return false
 }
 
 // pickerKey is a key the picker handles itself. Modified chords stay unknown so GTK keeps

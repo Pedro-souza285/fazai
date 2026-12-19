@@ -49,14 +49,15 @@ type modelPicker struct {
 	pageLabel     *gtk.Label
 	pager         *gtk.Box
 
-	page       int
-	view       CatalogView
-	lastAgent  core.AgentKind
-	lastSel    string
-	lastLoaded bool
-	lastErr    string
-	lastModels int
-	lastQuery  string
+	page int
+	view CatalogView
+
+	setupText   string
+	catalogText string
+	retryShown  bool
+	noteText    string
+	noteShown   bool
+	matchShown  bool
 }
 
 func newModelPicker(page *Page) *modelPicker {
@@ -125,7 +126,8 @@ func newModelPicker(page *Page) *modelPicker {
 	pager.Append(pk.next)
 	pk.box.Append(pager)
 
-	pk.render(CatalogView{})
+	pk.refresh(CatalogView{})
+	pk.apply()
 	return pk
 }
 
@@ -220,60 +222,75 @@ func (pk *modelPicker) onNext() {
 	pk.turnPage(1, pk.next)
 }
 
-// turnPage moves one page. If the activated boundary button is now insensitive while it has
-// focus, focus lands on the first row instead of vanishing with the button.
+// turnPage moves one page. The button's focus is recorded before apply changes its
+// sensitivity; if the activated boundary button becomes insensitive while focused, focus
+// lands on the first row instead of vanishing with the button.
 func (pk *modelPicker) turnPage(delta int, button *gtk.Button) {
+	hadFocus := button.IsFocus()
 	s := pickerSlice(len(pk.view.Matches), pk.page)
 	page := s.page + delta
 	if page < 0 || page >= s.pages {
 		return
 	}
 	pk.page = page
-	pk.render(pk.view)
-	if !button.Sensitive() && button.IsFocus() {
+	pk.apply()
+	if !button.Sensitive() && hadFocus {
 		pk.focusFirstRow()
 	}
 }
 
-// render draws view. Paging and selection are derived only when the agent, selection or
-// catalog changed, or when the query reset paging; a plain repaint and the user's own paging
-// keep page as they are. Row widgets stay in place while the page's IDs are unchanged.
-func (pk *modelPicker) render(v CatalogView) {
+// refresh is the event-time state step. It compares v with the cached view using that prior
+// view, derives paging and the selection note from one match lookup only when the agent,
+// selection, catalog or filter changed, and caches every status string. It never touches
+// widgets, so unrelated events reuse the derived state without rescanning.
+func (pk *modelPicker) refresh(v CatalogView) {
+	old := pk.view
 	pk.view = v
-	agentChanged := v.Agent != pk.lastAgent
-	selectionChanged := v.Selected != pk.lastSel
-	catalogChanged := v.Loaded != pk.lastLoaded || v.Err != pk.lastErr || len(v.Models) != pk.lastModels
-	queryChanged := v.Query != pk.lastQuery
-	switch {
-	case agentChanged:
-		pk.page = 0
-		if page := pickerSelectionPage(v.Matches, v.Selected); page >= 0 {
-			pk.page = page
+	agentChanged := v.Agent != old.Agent
+	selectedChanged := v.Selected != old.Selected
+	modelsReplaced := len(v.Models) != len(old.Models) ||
+		(len(v.Models) > 0 && &v.Models[0] != &old.Models[0])
+	catalogChanged := v.Loaded != old.Loaded || v.Loading != old.Loading || v.Err != old.Err ||
+		v.SelectedUnavailable != old.SelectedUnavailable || modelsReplaced
+	matchesReplaced := len(v.Matches) != len(old.Matches) ||
+		(len(v.Matches) > 0 && &v.Matches[0] != &old.Matches[0])
+	filterChanged := v.Query != old.Query || matchesReplaced
+
+	if agentChanged || selectedChanged || catalogChanged || filterChanged {
+		page := pickerSelectionPage(v.Matches, v.Selected)
+		switch {
+		case agentChanged:
+			pk.page = 0
+			if page >= 0 {
+				pk.page = page
+			}
+		case selectedChanged || catalogChanged:
+			if page >= 0 {
+				pk.page = page
+			}
+		case filterChanged:
+			pk.page = 0
 		}
-	case selectionChanged || catalogChanged:
-		if page := pickerSelectionPage(v.Matches, v.Selected); page >= 0 {
-			pk.page = page
-		}
-	case queryChanged:
-		pk.page = 0
+		pk.noteText, pk.noteShown = pickerSelectionNote(v, page >= 0)
 	}
-	pk.lastAgent = v.Agent
-	pk.lastSel = v.Selected
-	pk.lastLoaded = v.Loaded
-	pk.lastErr = v.Err
-	pk.lastModels = len(v.Models)
-	pk.lastQuery = v.Query
+	pk.setupText = pickerSetupStatus(v)
+	pk.catalogText = pickerCatalogStatus(v)
+	pk.retryShown = v.Loaded && v.Err != "" && !v.Loading
+	pk.matchShown = v.Query != "" && v.Loaded && v.Err == "" && len(v.Models) > 0 && len(v.Matches) == 0
+}
 
+// apply writes the cached view state to widgets. It never changes the cached view, page or
+// focus; callers that change focus do so explicitly after apply.
+func (pk *modelPicker) apply() {
+	v := pk.view
 	s := pickerSlice(len(v.Matches), pk.page)
-	pk.page = s.page
 
-	setLabelText(pk.setupStatus, pickerSetupStatus(v))
-	setLabelText(pk.catalogStatus, pickerCatalogStatus(v))
-	setShown(pk.retry, v.Loaded && v.Err != "" && !v.Loading)
-	note, show := pickerSelectionNote(v)
-	setLabelText(pk.selectionNote, note)
-	setShown(pk.selectionNote, show)
-	setShown(pk.matchNote, v.Query != "" && v.Loaded && v.Err == "" && len(v.Models) > 0 && len(v.Matches) == 0)
+	setLabelText(pk.setupStatus, pk.setupText)
+	setLabelText(pk.catalogStatus, pk.catalogText)
+	setShown(pk.retry, pk.retryShown)
+	setLabelText(pk.selectionNote, pk.noteText)
+	setShown(pk.selectionNote, pk.noteShown)
+	setShown(pk.matchNote, pk.matchShown)
 
 	pk.renderRows(v, s)
 	pk.syncSelection()
@@ -282,9 +299,6 @@ func (pk *modelPicker) render(v CatalogView) {
 	setSensitive(pk.prev, s.page > 0)
 	setSensitive(pk.next, s.page+1 < s.pages)
 	setShown(pk.pager, s.pages > 1)
-	if s.pages <= 1 && (pk.prev.IsFocus() || pk.next.IsFocus()) {
-		pk.focusFirstRow()
-	}
 }
 
 // renderRows reuses the existing row widgets when the page still holds the same IDs and
@@ -422,8 +436,11 @@ func (pk *modelPicker) key(keyval uint, mods gdk.ModifierType) bool {
 		}
 	}
 
+	pageChanged := page != pk.page
 	pk.page = page
-	pk.render(pk.view)
+	if pageChanged {
+		pk.apply()
+	}
 	if focusDefault {
 		pk.defaultRow.btn.GrabFocus()
 		return true

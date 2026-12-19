@@ -161,7 +161,8 @@ func TestPickerSelectionNote(t *testing.T) {
 		{"still loading", CatalogView{Loading: true, Selected: "missing"}, ""},
 		{"failed catalog", CatalogView{Loaded: true, Err: "missing CLI", Selected: "missing"}, ""},
 	} {
-		if got, shown := pickerSelectionNote(tc.view); got != tc.want || shown != (tc.want != "") {
+		listed := pickerSelectionPage(tc.view.Matches, tc.view.Selected) >= 0
+		if got, shown := pickerSelectionNote(tc.view, listed); got != tc.want || shown != (tc.want != "") {
 			t.Errorf("%s: pickerSelectionNote() = %q, %v; want %q, %v", tc.name, got, shown, tc.want, tc.want != "")
 		}
 	}
