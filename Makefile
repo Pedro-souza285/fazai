@@ -1,6 +1,6 @@
 GO ?= go
 PKGS := ./...
-RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/...
+RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/... ./internal/desktop/atspi/... ./internal/health/... ./internal/desktop/wayland/...
 
 .PHONY: check fmt vet test race build run-demo
 
@@ -16,7 +16,10 @@ test:
 	$(GO) test -count=1 $(PKGS)
 
 race:
-	@pk=$$($(GO) list $(RACE_PKGS) 2>/dev/null); if [ -n "$$pk" ]; then CGO_ENABLED=1 $(GO) test -race -count=1 $$pk; fi
+	@pats=""; for p in $(RACE_PKGS); do if [ -d "$${p%/...}" ]; then pats="$$pats $$p"; fi; done; \
+	pk=$$($(GO) list $$pats) || exit 1; \
+	if [ -z "$$pk" ]; then echo "race: no packages"; exit 1; fi; \
+	CGO_ENABLED=1 $(GO) test -race -count=1 $$pk
 
 build:
 	$(GO) build -trimpath -ldflags "-s -w -X main.version=$$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o bin/fazai ./cmd/fazai

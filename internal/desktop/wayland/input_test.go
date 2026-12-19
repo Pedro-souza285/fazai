@@ -215,6 +215,7 @@ func sprintf(format string, args ...any) string {
 func newTestExecutor() *Input {
 	e := NewInput()
 	e.StepDelay = time.Microsecond
+	e.GlobalPointer = false // tests pick the pointer path explicitly, whatever NIRI_SOCKET says
 	return e
 }
 
@@ -441,5 +442,25 @@ func TestCancelWakesBlockedCompositorIO(t *testing.T) {
 	}
 	if got := filterEvents(fc.Events()[before:], "key "); len(got) != 0 {
 		t.Fatalf("keys sent after cancel: %v", got)
+	}
+}
+
+// Under niri the global (v1) pointer is used even when v2 is offered: niri mirrors output-bound
+// absolute motion on transformed outputs.
+func TestGlobalPointerUsesBoundingBox(t *testing.T) {
+	fc := startFakeCompositor(t, 2)
+	e := newTestExecutor()
+	e.GlobalPointer = true
+	if err := e.Move(context.Background(), desktop.Point{X: 10, Y: 10}); err != nil {
+		t.Fatal(err)
+	}
+	abs := filterEvents(fc.Events(), "abs ")
+	if len(abs) == 0 {
+		t.Fatal("no motion sent")
+	}
+	for _, ev := range abs {
+		if !strings.HasPrefix(ev, "abs out=-1 ") {
+			t.Fatalf("motion through an output-bound pointer under GlobalPointer: %v", abs)
+		}
 	}
 }
