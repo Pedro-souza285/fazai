@@ -249,6 +249,78 @@ func TestAgentSwitchRecovery(t *testing.T) {
 	}
 }
 
+// TestFirstOpenFromUpdatedStatus pins the first Open after an agent change has landed in
+// Status: the snapshot already carries the new agent and the backend's nonempty checking
+// reason, which replaces the old agent's name and health verbatim until the next report.
+func TestFirstOpenFromUpdatedStatus(t *testing.T) {
+	const (
+		old      = "claude isn't logged in. Run claude and log in."
+		checking = "Checking whether Codex is logged in…"
+	)
+	// A page built before the switch showed the old agent's health.
+	if r := setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentClaude},
+		Health:   core.Health{Claude: old},
+	}).View().Rows[setup.CheckClaude]; r.Title != copybook.AgentName(core.AgentClaude) || r.Detail != old {
+		t.Fatalf("old model row = %+v, want %q with the old failure", r, copybook.AgentName(core.AgentClaude))
+	}
+
+	// First Open after the switch seeds from the updated Status: new name, checking reason
+	// verbatim, and no stale failure from the old agent.
+	m := setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentCodex},
+		Health:   core.Health{Claude: checking},
+	})
+	v := m.View()
+	r := v.Rows[setup.CheckClaude]
+	if r.Title != copybook.AgentName(core.AgentCodex) {
+		t.Errorf("first open title %q, want %q", r.Title, copybook.AgentName(core.AgentCodex))
+	}
+	if r.Detail != checking || r.OK {
+		t.Errorf("first open row = %+v, want the literal checking reason %q", r, checking)
+	}
+	if r.Detail == old {
+		t.Error("the old agent's health survived the updated Status")
+	}
+	if v.Checking || v.Healthy || v.Problems != 1 || v.DoctorNote != copybook.SetupDoctorNote {
+		t.Errorf("first open view: Checking=%v Healthy=%v Problems=%d DoctorNote=%q; want the reason counted as a problem",
+			v.Checking, v.Healthy, v.Problems, v.DoctorNote)
+	}
+
+	// The probe's answer replaces the checking reason verbatim, and a later healthy report
+	// expires it.
+	failed := core.Health{Claude: "codex isn't logged in. Run codex login."}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &failed})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if r.Title != copybook.AgentName(core.AgentCodex) || r.Detail != failed.Claude || r.OK || v.Problems != 1 {
+		t.Errorf("after codex report row = %+v Problems=%d, want the failure under Codex", r, v.Problems)
+	}
+	healthy := core.Health{}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &healthy})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if !r.OK || r.Detail != "" || r.Pending || r.Title != copybook.AgentName(core.AgentCodex) {
+		t.Errorf("after healthy report row = %+v, want a working Codex row with the reason expired", r)
+	}
+	if !v.Healthy || v.Checking || v.Problems != 0 || v.DoctorNote != "" {
+		t.Errorf("after healthy report: Healthy=%v Checking=%v Problems=%d DoctorNote=%q; want healthy with no notes",
+			v.Healthy, v.Checking, v.Problems, v.DoctorNote)
+	}
+
+	// A healthy report can also arrive directly while the checking reason is shown.
+	m = setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentOpenCode},
+		Health:   core.Health{Claude: checking},
+	})
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &healthy})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if !r.OK || r.Detail != "" || r.Pending || r.Title != copybook.AgentName(core.AgentOpenCode) || !v.Healthy {
+		t.Errorf("checking reason did not expire on a healthy report: row = %+v Healthy=%v", r, v.Healthy)
+	}
+}
+
 // TestAgentUnchanged: the same agent — including "" and "claude", one kind — changes
 // nothing, so no settings write can stale a report it doesn't touch.
 func TestAgentUnchanged(t *testing.T) {
