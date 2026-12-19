@@ -8,6 +8,7 @@ pkgdesc="Voice computer-use assistant for Wayland (niri first): dictate with Hex
 arch=('x86_64' 'aarch64')
 url="https://github.com/nathabonfim59/fazai"
 license=('Apache-2.0')
+options=('!debug')
 depends=('gtk4' 'gtk4-layer-shell')
 makedepends=('go' 'pkgconf')
 # Hex (dictation) and the claude CLI (your Claude Code subscription) are not
