@@ -148,6 +148,7 @@ func TestLiveSettings(t *testing.T) {
 	requireText(t, c, p, "named model option", optionRow.title, style.Dark.Base)
 	requireButton(t, c, p, "disabled Save", p.save, false) // clean: both disabled
 	requireButton(t, c, p, "disabled Discard", p.discard, false)
+	requireMarkContrast(t, c, p, p.picker.defaultRow, style.Dark.Selected)
 	// Fitting the agent selector and the effort row in one 500-tall scene is impossible once
 	// the model list shows rows; scroll to the effort segment and prove it in its own frame.
 	scrollIntoView(t, w, p, effortChoice)
@@ -456,7 +457,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	requireRequests(t, ctl, core.AgentClaude)
 	requireRowCount(t, p, pickerPageSize)
 	requirePickerViewportShowsOption(t, w, p)
-	requireModelPressed(t, p, "")
+	requireNoModelPressed(t, p) // missing-model selects no visible row
 	requireSelectionSlots(t, w, p)
 	if p.picker.rows[0].id != "vision-00" {
 		t.Fatalf("first page starts at %q, want vision-00", p.picker.rows[0].id)
@@ -485,11 +486,9 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Errorf("model list is %d tall, want at most %d", h, pickerListMaxH)
 	}
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
-	requireInside(t, p, "dark default row", p.picker.defaultRow.btn, p.scroll, p.picker.scroll)
 	c := w.Capture("settings-picker-dark")
 	requireText(t, c, p, "picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
-	requireMarkContrast(t, c, p, p.picker.defaultRow, style.Dark.Selected)
 
 	// A catalog that shrinks while the selection has no listed ID still clamps paging into
 	// the new page range instead of keeping a stale page index.
