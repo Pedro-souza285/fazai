@@ -80,6 +80,7 @@ func TestLiveSettings(t *testing.T) {
 	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
 	applyModels(p, core.AgentClaude, "", claudeModels()...)
 	w.Settle()
+	requireRowCount(t, p, len(claudeModels()))
 
 	// The returned models are not hidden behind a collapsed scroll viewport: the default
 	// model and a complete named option are visible before any scrolling.
