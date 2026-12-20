@@ -93,6 +93,9 @@ func (a *App) applySettings(s core.Settings) {
 	}
 	if change.yoloChanged {
 		a.model.SetYolo(change.yolo)
+		if a.tray != nil {
+			a.tray.setYolo(change.yolo)
+		}
 	}
 }
 

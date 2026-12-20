@@ -54,7 +54,7 @@ const (
 	// Approvals group: when fazai asks before acting, and whether it may act unwatched.
 	SettingsGroupApprovals   Key = "Approvals"
 	SettingsApprovals        Key = "Ask before"
-	SettingsApprovalsHint    Key = "Fazai asks before running shell commands in every mode except Yolo."
+	SettingsApprovalsHint    Key = "Shell commands always ask first, except in Yolo."
 	SettingsApproveImportant Key = "Important steps"
 	SettingsApproveEvery     Key = "Every change"
 	SettingsApproveCommands  Key = "Commands only"

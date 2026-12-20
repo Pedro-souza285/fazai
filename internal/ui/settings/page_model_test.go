@@ -462,7 +462,7 @@ func TestSettingsCopy(t *testing.T) {
 	if got := copybook.Text(copybook.SettingsApproveCommands); got != "Commands only" {
 		t.Errorf("commands-only approval choice %q, want Commands only", got)
 	}
-	if got := copybook.Text(copybook.SettingsApprovalsHint); got != "Fazai asks before running shell commands in every mode except Yolo." {
+	if got := copybook.Text(copybook.SettingsApprovalsHint); got != "Shell commands always ask first, except in Yolo." {
 		t.Errorf("approvals hint %q, want the shell-command rule", got)
 	}
 	if got := copybook.Text(copybook.SettingsApproveYolo); got != "Yolo" {

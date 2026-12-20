@@ -2,15 +2,15 @@
 # Live niri harness for the click-through overlay (B-M2 2c) on Boat CI. Run it
 # through the container so host flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window|pointer]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window|pointer|tray]
 #
 # niri has no headless backend, so the session nests it as a winit window under a
 # private Xvfb (one output), with its own /tmp/fazai-live.*/xdg runtime: nothing
 # of the user's desktop is reachable and no display or IPC variable is
 # inherited. It then runs ./internal/ui inside the private session:
 # ^TestLiveNiriOverlay$ (the default overlay mode), ^TestLiveNiriWindow$
-# (window mode) or ^TestLiveNiriPassThrough$ (pointer mode, the pass-through
-# proof). A run where the test does not pass (including "no tests to
+# (window mode), ^TestLiveNiriPassThrough$ (pointer mode, the pass-through
+# proof) or ^TestLiveNiriTray$ (tray mode). A run where the test does not pass (including "no tests to
 # run" and skips), or that produces no captures, fails. The test binary is
 # built with -cover before any private process starts; coverage for the
 # packages the mode exercises is printed.
@@ -19,11 +19,13 @@
 # niri-headless.kdl plus a window rule that tiles the test's receiving window
 # full-width at the output top (under the HUD capsule), and the test runs with
 # disposable XDG_CONFIG_HOME, XDG_STATE_HOME and FAZAI_SOCKET inside the private
-# session dir.
+# session dir. Tray mode uses those disposable homes too, runs only the test
+# binary under dbus-run-session after niri is up, and configures the winit output
+# at scale 2.
 #
 # Environment handed to the test (besides GSK_RENDERER=cairo, FAZAI_LIVE_UI=1,
 # FAZAI_LIVE_PRIVATE=1, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and NIRI_SOCKET of the
-# private niri):
+# private niri, plus DBUS_SESSION_BUS_ADDRESS and FAZAI_LIVE_TRAY=1 in tray mode):
 #   FAZAI_LIVE_DIR      owned transient dir; write PNGs as <scene>.<output>.png
 #   FAZAI_LIVE_LAYOUT   "winit=0,0,1280,800@1 ..." as reported by niri IPC
 #   FAZAI_LIVE_OUTPUT   the niri output name, e.g. winit
@@ -49,12 +51,12 @@ die() {
 
 [[ ${FAZAI_LIVE_UI:-} == 1 ]] || die "set FAZAI_LIVE_UI=1 to run the live niri proof"
 dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+mode=${1:-overlay}
 if [[ -z ${FAZAI_NIRI_BOUND:-} ]]; then
 	export FAZAI_NIRI_BOUND=1
 	exec timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
 fi
-mode=${1:-overlay}
-usage="usage: live-niri.sh [overlay|window|pointer]"
+usage="usage: live-niri.sh [overlay|window|pointer|tray]"
 case "$mode" in
 	overlay)
 		test_name=TestLiveNiriOverlay
@@ -68,6 +70,10 @@ case "$mode" in
 		test_name=TestLiveNiriPassThrough
 		coverpkg=./internal/ui,./internal/ui/hud,./internal/ui/capture,./internal/ui/window,./internal/tools
 		;;
+	tray)
+		test_name=TestLiveNiriTray
+		coverpkg=./internal/ui,./internal/ui/tray
+		;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -76,12 +82,16 @@ cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 
 # Anything inherited from the user's session must not leak in.
 unset SWAYSOCK I3SOCK DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET \
-	HYPRLAND_INSTANCE_SIGNATURE FAZAI_SOCKET FAZAI_LIVE_DIR \
+	HYPRLAND_INSTANCE_SIGNATURE FAZAI_SOCKET FAZAI_LIVE_DIR FAZAI_LIVE_TRAY \
 	FAZAI_LIVE_LAYOUT FAZAI_LIVE_OUTPUT NIRI_CONFIG XDG_CONFIG_HOME XDG_STATE_HOME
+unset DBUS_SESSION_BUS_ADDRESS
 
 for tool in niri Xvfb tr python3 base64 timeout mktemp go; do
 	command -v "$tool" >/dev/null || die "$tool isn't installed"
 done
+if [[ $mode == tray ]]; then
+	command -v dbus-run-session >/dev/null || die "dbus-run-session isn't installed"
+fi
 
 # --- cleanup: armed before any child starts ------------------------------------
 kids=()
@@ -264,6 +274,19 @@ window-rule {
 KDL
 }
 
+# tray_kdl writes the tray mode's niri config: the shared headless base plus a
+# scale-2 winit output. The test requires the compositor to report scale 2; there
+# is no fallback while this support is being verified.
+tray_kdl() { # destination
+	cat "$dir/niri-headless.kdl" >"$1" || return 1
+	cat >>"$1" <<'KDL'
+
+output "winit" {
+	scale 2.0
+}
+KDL
+}
+
 start_session() {
 	# The directory name is what uitest.PrivateWayland requires: /tmp/fazai-live.*/xdg.
 	sess=$(mktemp -d /tmp/fazai-live.XXXXXX)
@@ -274,10 +297,16 @@ start_session() {
 	unset WAYLAND_DISPLAY NIRI_SOCKET
 
 	kdl="$dir/niri-headless.kdl"
-	if [[ $mode == pointer ]]; then
-		kdl="$sess/niri.kdl"
-		pointer_kdl "$kdl" || die "writing the pointer-mode niri config failed"
-	fi
+	case "$mode" in
+		pointer)
+			kdl="$sess/niri.kdl"
+			pointer_kdl "$kdl" || die "writing the pointer-mode niri config failed"
+			;;
+		tray)
+			kdl="$sess/niri.kdl"
+			tray_kdl "$kdl" || die "writing the tray-mode niri config failed"
+			;;
+	esac
 
 	# -displayfd lets Xvfb pick a free display and report it once it is ready.
 	Xvfb -displayfd 9 -nolisten tcp -screen 0 1280x800x24 9>"$sess/xdisplay" >"$sess/xvfb.log" 2>&1 &
@@ -310,16 +339,21 @@ log="$sess/$mode.log"
 prof="$sess/$mode.cover"
 (
 	cd ./internal/ui
-	if [[ $mode == pointer ]]; then
+	if [[ $mode == pointer || $mode == tray ]]; then
 		# Throwaway config, state and socket: the proof never touches the real ones.
 		mkdir -m 0700 -p "$sess/config" "$sess/state"
 		export XDG_CONFIG_HOME="$sess/config" XDG_STATE_HOME="$sess/state" \
 			FAZAI_SOCKET="$sess/fazai.sock"
 	fi
+	runner=()
+	if [[ $mode == tray ]]; then
+		export FAZAI_LIVE_TRAY=1
+		runner=(dbus-run-session --)
+	fi
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_DIR="$caps" \
 		FAZAI_LIVE_LAYOUT="$layout" FAZAI_LIVE_OUTPUT="$FOCUS" GSK_RENDERER=cairo \
 		exec timeout --signal=TERM --kill-after=10s 150s \
-		"$build/ui.test" -test.v -test.count=1 -test.timeout=120s \
+		"${runner[@]}" "$build/ui.test" -test.v -test.count=1 -test.timeout=120s \
 		-test.run "^${test_name}\$" -test.coverprofile="$prof"
 ) >"$log" 2>&1 &
 test_pid=$!
