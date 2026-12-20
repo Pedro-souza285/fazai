@@ -59,7 +59,9 @@ func sniTestNewWatcher(t *testing.T, blocking bool) *sniTestWatcher {
 	if blocking {
 		w.block = make(chan struct{})
 	}
-	if err := conn.Export(w, busWatcherPath, busWatcherIface); err != nil {
+	// Pin the literal watcher object path Waybar's watcher.cpp exports instead of reusing
+	// production's constant, so a wrong production path cannot hide behind the fake.
+	if err := conn.Export(w, dbus.ObjectPath("/StatusNotifierWatcher"), busWatcherIface); err != nil {
 		w.unblockHandler()
 		_ = conn.Close()
 		t.Fatalf("exporting fake watcher: %v", err)

@@ -15,6 +15,18 @@ import (
 	"github.com/nathabonfim59/fazai/internal/core"
 )
 
+func TestBusWatcherContract(t *testing.T) {
+	if busWatcherName != "org.kde.StatusNotifierWatcher" {
+		t.Errorf("busWatcherName = %q, want org.kde.StatusNotifierWatcher", busWatcherName)
+	}
+	if busWatcherIface != "org.kde.StatusNotifierWatcher" {
+		t.Errorf("busWatcherIface = %q, want org.kde.StatusNotifierWatcher", busWatcherIface)
+	}
+	if string(busWatcherPath) != "/StatusNotifierWatcher" {
+		t.Errorf("busWatcherPath = %q, want /StatusNotifierWatcher (Waybar exports the watcher at the root path)", busWatcherPath)
+	}
+}
+
 func TestBusUnixTarget(t *testing.T) {
 	cases := []struct {
 		addr, want string
