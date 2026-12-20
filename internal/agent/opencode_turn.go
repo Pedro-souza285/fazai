@@ -104,7 +104,7 @@ func (s *OpenCode) Turn(ctx context.Context, text string, fn func(Event)) (Resul
 		}
 		return Result{}, joinOpenCodeTurnError(err, s.proc.Close())
 	}
-	return s.runOpenCodeTurn(ctx, promptID, time.Now(), fn)
+	return s.runOpenCodeTurn(ctx, promptID, time.Now(), fn, promptText, text)
 }
 
 // drainOpenCodeIdle inspects currently queued post-response frames before a prompt. The channel
@@ -244,7 +244,7 @@ func (st *openCodeTurnState) addAssistantText(id, text string) error {
 	return nil
 }
 
-func (s *OpenCode) runOpenCodeTurn(ctx context.Context, promptID json.RawMessage, start time.Time, fn func(Event)) (Result, error) {
+func (s *OpenCode) runOpenCodeTurn(ctx context.Context, promptID json.RawMessage, start time.Time, fn func(Event), wirePrompt, userPrompt string) (Result, error) {
 	st := newOpenCodeTurnState(s.interruptTimeout)
 	ctxDone := ctx.Done()
 	var cancelTimer *time.Timer
@@ -355,11 +355,7 @@ func (s *OpenCode) runOpenCodeTurn(ctx context.Context, promptID json.RawMessage
 					s.proc.fail(errOpenCodeUncertainCancel)
 					return finishKilledCancel()
 				}
-				acpErr := &openCodeACPError{
-					method:       "session/prompt",
-					code:         msg.Error.Code,
-					invalidModel: openCodeInvalidModelProofFromWire(msg.Error),
-				}
+				acpErr := newOpenCodeACPError("session/prompt", msg.Error, s.diagCapability, s.sessionID, wirePrompt, userPrompt)
 				provider, base, _, modelErr := openCodeSessionModelParts(s.model)
 				if modelErr == nil && s.requestedModel != "" && !st.activity && isOpenCodeInvalidModelError(acpErr, provider, base) {
 					// The wire knows only the effective provider/base. The typed retry must still
