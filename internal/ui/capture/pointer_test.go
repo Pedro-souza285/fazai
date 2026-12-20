@@ -379,6 +379,46 @@ func TestPassThroughFnErrorRestoresAndPropagates(t *testing.T) {
 	}
 }
 
+func TestPassThroughSuccessfulFnSurvivesCancelAndClose(t *testing.T) {
+	t.Run("cancel inside fn", func(t *testing.T) {
+		c := newTestCoordinator(t, inlineDispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		result := startPass(c, ctx, func() error {
+			cancel()
+			return nil
+		})
+		waitApplies(t, p, 1)
+		p.complete(t, 0, nil)
+		if err := receivePass(t, result); err != nil {
+			t.Fatalf("PassThrough = %v, want nil after a successful fn", err)
+		}
+		wantApplies(t, p, []bool{true, false})
+		p.complete(t, 1, nil) // tidy: the interrupted restore ack still arrives
+	})
+
+	t.Run("close inside fn", func(t *testing.T) {
+		c := newTestCoordinator(t, inlineDispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+
+		result := startPass(c, context.Background(), func() error {
+			c.Close()
+			return nil
+		})
+		waitApplies(t, p, 1)
+		p.complete(t, 0, nil)
+		if err := receivePass(t, result); err != nil {
+			t.Fatalf("PassThrough = %v, want nil after a successful fn", err)
+		}
+		wantApplies(t, p, []bool{true}) // teardown owes no restore dispatch
+	})
+}
+
 func TestPassThroughRestoreFailurePropagates(t *testing.T) {
 	loop := newManualLoop()
 	c := newTestCoordinator(t, loop.dispatch, func() {})
@@ -719,8 +759,8 @@ func TestPassThroughShutdown(t *testing.T) {
 		waitSignal(t, fnStarted, "capture fn")
 		c.Close()
 		close(allowReturn)
-		if err := receivePass(t, result); !errors.Is(err, ErrShutdown) {
-			t.Fatalf("error = %v, want ErrShutdown", err)
+		if err := receivePass(t, result); err != nil {
+			t.Fatalf("PassThrough = %v, want nil after a successful fn despite shutdown", err)
 		}
 	})
 }
@@ -960,27 +1000,50 @@ func TestPassThroughHandlerRemovalCompletesPromptly(t *testing.T) {
 }
 
 func TestPassThroughRestoreErrorSurvivesCancellation(t *testing.T) {
-	loop := newManualLoop()
-	c := newTestCoordinator(t, loop.dispatch, func() {})
-	p := &fakePointer{}
-	s := registerTestSurface(t, c, func(bool) {})
-	setPointer(t, s, p.handler)
-	errBoom := errors.New("region restore failed")
+	run := func(t *testing.T, restoreErr error) {
+		t.Helper()
+		var dispatches atomic.Int32
+		restoreHeld := make(chan struct{})
+		allowDispatchReturn := make(chan struct{})
+		dispatch := func(fn func()) {
+			fn()
+			if dispatches.Add(1) == 2 {
+				close(restoreHeld)
+				<-allowDispatchReturn
+			}
+		}
+		c := newTestCoordinator(t, dispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	result := startPass(c, ctx, func() error { return nil })
-	loop.runNext(t) // suppress pass
-	p.complete(t, 0, nil)
-	loop.runNext(t) // restore pass
-	wantApplies(t, p, []bool{true, false})
+		ctx, cancel := context.WithCancel(context.Background())
+		result := startPass(c, ctx, func() error { return nil })
+		waitApplies(t, p, 1) // suppress pass
+		p.complete(t, 0, nil)
+		waitSignal(t, restoreHeld, "restore dispatch")
+		wantApplies(t, p, []bool{true, false})
 
-	// The restore barrier settles with a failure before the cancellation is
-	// processed: the failure must not be swallowed by the race.
-	p.complete(t, 1, errBoom)
-	cancel()
-	if err := receivePass(t, result); !errors.Is(err, errBoom) {
-		t.Fatalf("error = %v, want restore failure", err)
+		// Hold the release inside dispatch until both the restore failure and
+		// cancellation are settled. The actual barrier failure must win as the
+		// whole result even when it itself matches ctx.Err.
+		var releaseOnce sync.Once
+		releaseDispatch := func() { releaseOnce.Do(func() { close(allowDispatchReturn) }) }
+		defer releaseDispatch()
+		cancel()
+		p.complete(t, 1, restoreErr)
+		releaseDispatch()
+		if err := receivePass(t, result); err != restoreErr {
+			t.Fatalf("error = %v, want exactly the settled restore failure %v", err, restoreErr)
+		}
 	}
+
+	t.Run("distinct failure", func(t *testing.T) {
+		run(t, errors.New("region restore failed"))
+	})
+	t.Run("cancellation-shaped failure", func(t *testing.T) {
+		run(t, fmt.Errorf("region restore failed: %w", context.Canceled))
+	})
 }
 
 func TestPassThroughJoinsRestoreError(t *testing.T) {
@@ -1050,7 +1113,7 @@ func TestPassThroughReleasesOnPanic(t *testing.T) {
 }
 
 func TestPassThroughInterruptedRestoreWait(t *testing.T) {
-	t.Run("cancel", func(t *testing.T) {
+	t.Run("cancel after successful fn", func(t *testing.T) {
 		loop := newManualLoop()
 		c := newTestCoordinator(t, loop.dispatch, func() {})
 		p := &fakePointer{}
@@ -1064,8 +1127,53 @@ func TestPassThroughInterruptedRestoreWait(t *testing.T) {
 		loop.runNext(t) // restore pass pushed, wait in progress
 		wantApplies(t, p, []bool{true, false})
 
-		// Cancelling while the restoration is unacknowledged must surface as
-		// ctx.Err, not a misleading nil.
+		// Cancellation still bounds the restore wait, but the performed fn
+		// is a success and must not be rewritten as ctx.Err.
+		cancel()
+		if err := receivePass(t, result); err != nil {
+			t.Fatalf("PassThrough = %v, want nil after a successful fn", err)
+		}
+		p.complete(t, 1, nil) // tidy: the restore ack still arrives
+	})
+
+	t.Run("shutdown after successful fn", func(t *testing.T) {
+		loop := newManualLoop()
+		c := newTestCoordinator(t, loop.dispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+
+		result := startPass(c, context.Background(), func() error { return nil })
+		loop.runNext(t) // suppress pass
+		p.complete(t, 0, nil)
+		loop.runNext(t) // restore pass pushed, wait in progress
+		wantApplies(t, p, []bool{true, false})
+
+		c.Close()
+		if err := receivePass(t, result); err != nil {
+			t.Fatalf("PassThrough = %v, want nil after a successful fn", err)
+		}
+		p.complete(t, 1, nil) // tidy: the restore ack still arrives
+	})
+}
+
+func TestPassThroughNilFnInterruptedRestoreWait(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) {
+		loop := newManualLoop()
+		c := newTestCoordinator(t, loop.dispatch, func() {})
+		p := &fakePointer{}
+		s := registerTestSurface(t, c, func(bool) {})
+		setPointer(t, s, p.handler)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		result := startPass(c, ctx, nil)
+		loop.runNext(t) // suppress pass
+		p.complete(t, 0, nil)
+		loop.runNext(t) // restore pass pushed, wait in progress
+		wantApplies(t, p, []bool{true, false})
+
+		// Nil fn performs no action whose success could be preserved, so the
+		// interrupted restoration wait still reports the cancellation.
 		cancel()
 		if err := receivePass(t, result); !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want context.Canceled", err)
@@ -1080,7 +1188,7 @@ func TestPassThroughInterruptedRestoreWait(t *testing.T) {
 		s := registerTestSurface(t, c, func(bool) {})
 		setPointer(t, s, p.handler)
 
-		result := startPass(c, context.Background(), func() error { return nil })
+		result := startPass(c, context.Background(), nil)
 		loop.runNext(t) // suppress pass
 		p.complete(t, 0, nil)
 		loop.runNext(t) // restore pass pushed, wait in progress
@@ -1090,6 +1198,7 @@ func TestPassThroughInterruptedRestoreWait(t *testing.T) {
 		if err := receivePass(t, result); !errors.Is(err, ErrShutdown) {
 			t.Fatalf("error = %v, want ErrShutdown", err)
 		}
+		p.complete(t, 1, nil) // tidy: the restore ack still arrives
 	})
 }
 
