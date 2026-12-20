@@ -359,6 +359,46 @@ func TestLiveSettings(t *testing.T) {
 	activate(t, w, "dismiss the long notice", p.dismiss)
 	p.root.SetMarginEnd(0)
 
+	// ---- notice-only updates leave unrelated widgets alone ----
+	// Sentinels on widgets the notice does not own: a full repaint on EvNotice would reset
+	// them, while the scoped notice update changes only the notice and strip visibility.
+	p.status.SetVisible(true)
+	p.save.SetSensitive(true)
+	p.picker.catalogStatus.SetText("sentinel catalog")
+	p.Apply(core.Event{Kind: core.EvNotice, Text: "notice A"})
+	if p.noticeMsg.Text() != "notice A" || !p.notice.Visible() || !p.strips.Visible() {
+		t.Errorf("notice A not shown: text %q notice %v strips %v",
+			p.noticeMsg.Text(), p.notice.Visible(), p.strips.Visible())
+	}
+	if !p.status.Visible() || !p.save.Sensitive() {
+		t.Errorf("notice update refreshed the header: Applied visible %v Save sensitive %v",
+			p.status.Visible(), p.save.Sensitive())
+	}
+	if got := p.picker.catalogStatus.Text(); got != "sentinel catalog" {
+		t.Errorf("notice update refreshed the picker status to %q", got)
+	}
+	if !p.dismiss.GrabFocus() {
+		t.Fatal("Dismiss did not take focus")
+	}
+	p.Apply(core.Event{Kind: core.EvNotice, Text: "notice B"})
+	if p.noticeMsg.Text() != "notice B" || !p.notice.Visible() {
+		t.Errorf("notice B not shown: text %q notice %v", p.noticeMsg.Text(), p.notice.Visible())
+	}
+	if !p.dismiss.IsFocus() {
+		t.Error("a notice text change moved focus off Dismiss")
+	}
+	activate(t, w, "dismiss the notice-only probe", p.dismiss)
+	if p.notice.Visible() {
+		t.Error("Dismiss kept the notice-only probe")
+	}
+	if p.dismiss.IsFocus() {
+		t.Error("dismissing left focus on the hidden Dismiss button")
+	}
+	if f := p.root.Widget.Root().Focus(); f == nil || !gtk.BaseWidget(f).IsAncestor(p.content) {
+		t.Errorf("dismissing did not hand focus back to the form (focus %T)", f)
+	}
+	p.render() // restore the sentinel widgets before the close checks
+
 	// ---- close is permanent ----
 	reads := ctl.reads
 	p.Close()
