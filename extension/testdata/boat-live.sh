@@ -65,7 +65,9 @@ track_pid() { # pid just started; remember its starttime for ownership checks
 }
 
 kid_alive() { # pid; true while the tracked process is still that live process
-	local pid=$1 want=${kid_start[$pid]:-}
+	local pid want
+	pid=$1
+	want=${kid_start[$pid]:-}
 	[[ -n $want ]] || return 1
 	proc_fields "$pid" || return 1
 	[[ $p_start == "$want" && $p_state != Z ]] || return 1
@@ -73,7 +75,10 @@ kid_alive() { # pid; true while the tracked process is still that live process
 }
 
 signal_kid() { # signal, pid; signal only a tracked, still-owned process/group
-	local sig=$1 pid=$2 want=${kid_start[$pid]:-}
+	local sig pid want
+	sig=$1
+	pid=$2
+	want=${kid_start[$pid]:-}
 	[[ -n $want ]] || return 0
 	proc_fields "$pid" || return 0
 	[[ $p_start == "$want" ]] || return 0
