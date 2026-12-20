@@ -418,11 +418,13 @@ allow_history_access = false
 [computer_use]
 default_app_access = "deny"
 `)
+	// fazai's controller owns tool approval; scope Codex's MCP auto-approval to fazai only.
 	fmt.Fprintf(&b, `
 [mcp_servers.fazai]
 args = ["mcp"]
 command = %s
 enabled = true
+default_tools_approval_mode = "approve"
 env = { FAZAI_SOCKET = %s, FAZAI_MCP_SESSION = %s }
 omit_tools_from = ["code_mode", "deferred"]
 required = true
