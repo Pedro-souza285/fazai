@@ -4,11 +4,8 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -16,94 +13,16 @@ import (
 	"github.com/godbus/dbus/v5/introspect"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/uitest"
 )
 
 const trayLiveTimeout = 2 * time.Second
 
-// privateTrayBus is the shared live-tray guard for menu and SNI tests. It connects only to a
-// dbus-run-session bus whose socket is a caller-owned real socket under /tmp, never through
-// autolaunch, an abstract socket or the desktop's XDG bus. The strict name check must run before
-// a test registers any well-known service. Do not mark bus tests parallel.
+// privateTrayBus is the shared live-tray guard for menu and SNI tests. Do not mark bus
+// tests parallel; the centralized helper validates the private bus before any service export.
 func privateTrayBus(t *testing.T) *dbus.Conn {
 	t.Helper()
-	if os.Getenv("FAZAI_LIVE_TRAY") != "1" {
-		t.Skip("set FAZAI_LIVE_TRAY=1 inside dbus-run-session to run live tray tests")
-	}
-	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
-	if address == "" || address == "autolaunch:" || strings.Contains(address, ";") {
-		t.Fatalf("unsafe session bus address %q: expected one unix:path dbus-run-session address", address)
-	}
-	rest, ok := strings.CutPrefix(address, "unix:path=")
-	if !ok {
-		t.Fatalf("unsafe session bus address %q: only unix:path is private", address)
-	}
-	rawPath, params, hasParams := strings.Cut(rest, ",")
-	if rawPath == "" {
-		t.Fatalf("unsafe session bus address %q: empty path", address)
-	}
-	if hasParams && params == "" {
-		t.Fatalf("unsafe session bus address %q: empty parameter list", address)
-	}
-	if params != "" {
-		guid, ok := strings.CutPrefix(params, "guid=")
-		if !ok || !validTrayBusGUID(guid) {
-			t.Fatalf("unsafe session bus address %q: only an optional valid guid parameter is allowed", address)
-		}
-	}
-	path, err := dbus.UnescapeBusAddressValue(rawPath)
-	if err != nil {
-		t.Fatalf("unsafe session bus address %q: bad path escaping: %v", address, err)
-	}
-	clean := filepath.Clean(path)
-	if clean != path || !filepath.IsAbs(path) || filepath.Dir(path) != "/tmp" ||
-		!strings.HasPrefix(filepath.Base(path), "dbus-") {
-		t.Fatalf("unsafe session bus path %q: expected a clean /tmp/dbus-* socket", path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("private bus socket %q invalid: %v", path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
-		t.Fatalf("private bus socket %q must be a real unix socket (mode %v)", path, info.Mode())
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
-		t.Fatalf("private bus socket %q is not owned by uid %d", path, os.Getuid())
-	}
-
-	// Validation above covered the complete address, including the optional guid. Strip that
-	// parameter now so the connection uses exactly the filesystem socket that was inspected.
-	conn, err := dbus.Connect("unix:path=" + rawPath)
-	if err != nil {
-		t.Fatalf("connect private tray bus: %v", err)
-	}
-	var names []string
-	if err := trayCall(conn.BusObject(), "org.freedesktop.DBus.ListNames").Store(&names); err != nil {
-		_ = conn.Close()
-		t.Fatalf("list private bus names: %v", err)
-	}
-	for _, name := range names {
-		if name == "org.freedesktop.DBus" || strings.HasPrefix(name, ":") {
-			continue
-		}
-		_ = conn.Close()
-		t.Fatalf("bus is not private: well-known name %q is already present", name)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return conn
-}
-
-func validTrayBusGUID(guid string) bool {
-	if len(guid) != 32 {
-		return false
-	}
-	for _, c := range guid {
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' {
-			continue
-		}
-		return false
-	}
-	return true
+	return uitest.RequirePrivateTrayBus(t).Client
 }
 
 func TestLiveTrayMenuIntrospectionAndProperties(t *testing.T) {
