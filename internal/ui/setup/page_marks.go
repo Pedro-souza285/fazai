@@ -32,15 +32,20 @@ func newMark() *mark {
 	return m
 }
 
-// set changes the shape and the accessible name. A DrawingArea is an image to assistive
-// technology, so the name is what it announces instead of the shape.
-func (m *mark) set(k markKind, name string) {
-	m.area.UpdateProperty([]gtk.AccessibleProperty{gtk.AccessiblePropertyLabel},
-		[]coreglib.Value{*coreglib.NewValue(name)})
-	if k == markFailed {
-		m.area.RemoveCSSClass(style.ClassMuted)
-	} else {
-		m.area.AddCSSClass(style.ClassMuted)
+// set changes the shape and accessible name from the row the page showed before. Muted
+// follows whether the mark is a required failure, so only that transition changes the
+// class; optional marks stay muted across their states.
+func (m *mark) set(oldKind markKind, oldName string, k markKind, name string) {
+	if oldName != name {
+		m.area.UpdateProperty([]gtk.AccessibleProperty{gtk.AccessiblePropertyLabel},
+			[]coreglib.Value{*coreglib.NewValue(name)})
+	}
+	if (oldKind == markFailed) != (k == markFailed) {
+		if k == markFailed {
+			m.area.RemoveCSSClass(style.ClassMuted)
+		} else {
+			m.area.AddCSSClass(style.ClassMuted)
+		}
 	}
 	if k != m.kind {
 		m.kind = k

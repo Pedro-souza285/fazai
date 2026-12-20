@@ -65,7 +65,7 @@ func (p *Page) Open() {
 	}
 	if p.model == nil {
 		p.model = NewModel(p.ctl.Status())
-		p.render()
+		p.refresh()
 	}
 	p.copied.SetVisible(false)
 }
@@ -90,7 +90,7 @@ func (p *Page) Apply(ev core.Event) {
 	default:
 		return
 	}
-	p.render()
+	p.refresh()
 }
 
 // Close releases the page's callbacks for good: buttons stop reaching the controller, marks
@@ -129,25 +129,52 @@ func (p *Page) onCopy() {
 	p.copy.Announce(copybook.Text(copybook.SetupBindsCopied), gtk.AccessibleAnnouncementPriorityMedium)
 }
 
-// render brings the widgets in line with the model, touching nothing when the shown copy is
-// unchanged.
-func (p *Page) render() {
+// refresh runs on Open and on the event path: it resolves the model's view once, records
+// it when it changed, and hands the old and new views to the widget-only paint.
+func (p *Page) refresh() {
 	v := present(p.model.View())
-	if v == p.shown {
+	old := p.shown
+	if v == old {
 		return
 	}
 	p.shown = v
-	p.summary.SetText(v.summary)
-	for i, rv := range v.rows {
-		p.rows[i].show(rv)
-	}
-	setNote(p.compositor, v.compositor)
-	setNote(p.doctor, v.doctor)
+	p.paint(old, v)
 }
 
-func setNote(l *gtk.Label, s string) {
+// paint brings the widgets in line with a changed view, touching only fields that differ
+// from what the page showed before.
+func (p *Page) paint(old, v pageView) {
+	if old.summary != v.summary {
+		p.summary.SetText(v.summary)
+	}
+	for i, rv := range v.rows {
+		if old.rows[i] != rv {
+			p.rows[i].show(old.rows[i], rv)
+		}
+	}
+	if old.compositor != v.compositor {
+		setNote(p.compositor, old.compositor, v.compositor)
+	}
+	if old.doctor != v.doctor {
+		setNote(p.doctor, old.doctor, v.doctor)
+	}
+}
+
+// setNote shows, hides or retypes a note from its old and new copy; a hidden note keeps
+// its text cached so a repeated note reappears without a new layout.
+func setNote(l *gtk.Label, old, s string) {
+	if s == "" {
+		l.SetVisible(false)
+		return
+	}
+	if old == "" {
+		if l.Text() != s {
+			l.SetText(s)
+		}
+		l.SetVisible(true)
+		return
+	}
 	l.SetText(s)
-	l.SetVisible(s != "")
 }
 
 func (p *Page) connect(b *gtk.Button, fn func()) {
@@ -322,6 +349,7 @@ func newCheckRow(browser bool) *checkRow {
 	r.tag.SetVisible(false)
 	r.detail = selectable(wrapped("", style.ClassDescription))
 	r.detail.SetVisible(false)
+	r.detail.SetSelectable(false)
 	// The detail's text lines up under the title, past the mark column.
 	r.detail.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
 
@@ -361,13 +389,41 @@ func newCheckRow(browser bool) *checkRow {
 // markGap separates the mark column from the row's text.
 const markGap = style.Space12
 
-func (r *checkRow) show(v rowView) {
-	r.title.SetText(v.title)
-	r.tag.SetVisible(v.optional)
-	r.detail.SetText(v.detail)
-	r.detail.SetVisible(v.detail != "")
-	if r.link != nil {
+// show updates a changed row from the row the page showed before. Hidden detail text is
+// cached and unselectable, so showing the same reason again needs no new layout; a title
+// change or pending mark clears the prior agent's text even while hidden.
+func (r *checkRow) show(old, v rowView) {
+	if old.title != v.title {
+		r.title.SetText(v.title)
+	}
+	if old.optional != v.optional {
+		r.tag.SetVisible(v.optional)
+	}
+	if r.link != nil && old.link != v.link {
 		r.link.SetVisible(v.link)
 	}
-	r.mark.set(v.mark, v.markName)
+	if old.mark != v.mark || old.markName != v.markName {
+		r.mark.set(old.mark, old.markName, v.mark, v.markName)
+	}
+	oldShown, shown := old.detail != "", v.detail != ""
+	switch {
+	case oldShown && !shown:
+		r.detail.SetVisible(false)
+		r.detail.SetSelectable(false)
+		if (old.title != v.title || v.mark == markUnchecked) && r.detail.Text() != "" {
+			r.detail.SetText("")
+		}
+	case !oldShown && shown:
+		if r.detail.Text() != v.detail {
+			r.detail.SetText(v.detail)
+		}
+		r.detail.SetSelectable(true)
+		r.detail.SetVisible(true)
+	case shown && old.detail != v.detail:
+		r.detail.SetText(v.detail)
+	case !shown && (old.title != v.title || v.mark == markUnchecked):
+		if r.detail.Text() != "" {
+			r.detail.SetText("")
+		}
+	}
 }
