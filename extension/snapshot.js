@@ -9,6 +9,7 @@
   const MAX_CONTEXT = 80;
   const MAX_OUTPUT_CHARS = 12000;
   const MAX_LABEL_CHARS = 100;
+  const MAX_HREF_CHARS = 240;
   const MAX_CONTEXT_CHARS = 160;
   const MAX_TEXT_NODES = 64;
   const MAX_VISIBLE_TEXT_NODES = 3000;
@@ -87,7 +88,8 @@
       if (isInert(element)) throw new Error("element is inert");
       if (isDisabled(element)) throw new Error("element is disabled");
       const target = targetFingerprint(element, document);
-      if (target.role !== entry.role || target.name !== entry.name || target.href !== entry.href || target.type !== entry.type) {
+      if (target.role !== entry.role || target.name !== entry.name || target.href !== entry.href ||
+        target.download !== entry.download || target.type !== entry.type) {
         throw new Error("element changed since snapshot");
       }
       return element;
@@ -140,7 +142,7 @@
           const name = accessibleName(node, document);
           interactive.push({
             element: node, ref: refForElement(node), role: details.role, name, type: inputType(node),
-            href: effectiveHref(node), states: elementStates(node, inert, disabled), depth: frame.depth,
+            href: effectiveHref(node), download: isDownloadLink(node), states: elementStates(node, inert, disabled), depth: frame.depth,
           });
           interactiveEntry = true;
         } else {
@@ -234,7 +236,8 @@
 
   function renderInteractive(entry) {
     const states = entry.states.length > 0 ? ` [${entry.states.join("] [")}]` : "";
-    return `${indent(entry.depth)}${entry.ref} ${entry.role} ${JSON.stringify(entry.name)}${states}`;
+    const href = entry.href ? ` href=${JSON.stringify(boundedHref(entry.href))}` : "";
+    return `${indent(entry.depth)}${entry.ref} ${entry.role} ${JSON.stringify(entry.name)}${states}${href}`;
   }
 
   function indent(depth) { return "  ".repeat(Math.min(Math.max(depth, 0), 12)); }
@@ -369,7 +372,10 @@
   }
 
   function targetFingerprint(element, document) {
-    return { role: elementDetails(element).role, name: accessibleName(element, document), href: effectiveHref(element), type: inputType(element) };
+    return {
+      role: elementDetails(element).role, name: accessibleName(element, document), href: effectiveHref(element),
+      download: isDownloadLink(element), type: inputType(element),
+    };
   }
 
   function elementDetails(element, tag = tagName(element)) {
@@ -417,6 +423,7 @@
     if (ariaTrue(element, "aria-required") || element.hasAttribute("required")) states.push("required");
     if (ariaTrue(element, "aria-readonly") || element.hasAttribute("readonly")) states.push("readonly");
     if (ariaTrue(element, "aria-invalid")) states.push("invalid");
+    if (isDownloadLink(element)) states.push("download");
     const current = element.getAttribute("aria-current");
     if (current && current !== "false") states.push("current");
     if (element.ownerDocument.activeElement === element) states.push("focused");
@@ -478,6 +485,24 @@
   function effectiveHref(element) {
     const tag = tagName(element);
     return (tag === "a" || tag === "area") && typeof element.href === "string" ? element.href : "";
+  }
+
+  function isDownloadLink(element) {
+    const tag = tagName(element);
+    return (tag === "a" || tag === "area") && element.hasAttribute("download");
+  }
+
+  function boundedHref(input) {
+    const chars = [];
+    let truncated = false;
+    for (const char of String(input)) {
+      if (chars.length >= MAX_HREF_CHARS) {
+        truncated = true;
+        break;
+      }
+      chars.push(char);
+    }
+    return `${chars.join("")}${truncated ? "…" : ""}`;
   }
 
   function computedStyle(element) { return element.ownerDocument.defaultView.getComputedStyle(element); }
