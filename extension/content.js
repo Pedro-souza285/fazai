@@ -191,6 +191,8 @@
       if (node.nodeType === 1 && isLink(node)) assertSafeLinkTarget(node);
       node = node.parentElement;
     }
+    // Failing open past the cap could hide an unsafe link ancestor.
+    if (node) fail("link ancestry is too deep to verify");
   }
 
   function validRuntimeId(value) {

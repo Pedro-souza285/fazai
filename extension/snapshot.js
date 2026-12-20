@@ -385,7 +385,7 @@
     const implicit = implicitRole(element, tag);
     const presentation = explicit === "presentation" || explicit === "none";
     const role = explicit && !presentation ? explicit : implicit;
-    const editable = element.isContentEditable === true || isContentEditableAttribute(element);
+    const editable = isContentEditableElement(element);
     const interactive = !(tag === "input" && inputType(element) === "hidden") &&
       (INTERACTIVE_ROLES.has(explicit) || INTERACTIVE_ROLES.has(implicit) || isNativeInteractive(element, tag) ||
         editable || typeof element.onclick === "function" || element.hasAttribute("onclick") || element.tabIndex >= 0);

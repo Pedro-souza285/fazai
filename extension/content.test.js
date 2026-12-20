@@ -1719,6 +1719,54 @@ test("link safety guards focusable children nested in unsafe or download links",
   assert.equal(safeChild._clickCount, 1);
 });
 
+test("link safety refuses actions when link ancestry exceeds the bounded depth", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const anchor = element(document, "a", {
+    href: "javascript:alert(1)", "aria-label": "Deep unsafe link",
+  });
+  let current = anchor;
+  for (let index = 0; index < 105; index += 1) {
+    const wrapper = element(document, "span", {});
+    current.appendChild(wrapper);
+    current = wrapper;
+  }
+  const child = element(document, "button", { "aria-label": "Deep link child" }, "Deep");
+  current.appendChild(child);
+  body.appendChild(anchor);
+  let keydowns = 0;
+  let keyups = 0;
+  child.addEventListener("keydown", () => { keydowns += 1; });
+  child.addEventListener("keyup", () => { keyups += 1; });
+
+  const { handler } = makeHandler(fixture);
+  const snapshot = snapshotTarget(handler);
+  function refFor(label) {
+    const line = snapshot.text.split("\n").find((item) => item.includes(`"${label}"`));
+    assert.ok(line, `missing snapshot line for ${label}`);
+    const match = /@e[1-9]\d*/u.exec(line);
+    assert.ok(match, `missing ref for ${label}`);
+    return match[0];
+  }
+  const ref = refFor("Deep link child");
+
+  const click = callSync(handler, command("deep-link-click", "click", {
+    snapshot_id: snapshot.snapshotID, ref,
+  }));
+  assert.match(click.error, /ancestry/u);
+  assert.equal(child._focusCalls, 0);
+  assert.equal(child._clickCount, 0);
+
+  const press = callSync(handler, command("deep-link-press", "press", {
+    snapshot_id: snapshot.snapshotID, ref, key: "Enter",
+  }));
+  assert.match(press.error, /ancestry/u);
+  assert.equal(child._focusCalls, 0);
+  assert.equal(keydowns, 0);
+  assert.equal(keyups, 0);
+  assert.equal(child._clickCount, 0);
+});
+
 test("pre-effect cancellation and deadlines stay unchanged without dispatching effects", () => {
   const fixture = createFixture();
   const { document, body } = fixture;
