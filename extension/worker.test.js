@@ -378,6 +378,113 @@ test('cancel terminal error wins over a later dispatch failure', async (t) => {
   ]);
 });
 
+test('cancel after a dispatched effect reports unknown outcome instead of late success', async (t) => {
+  const operation = deferred();
+  const effects = [];
+  const dispatch = (chromeApi, method, args, context) => {
+    if (typeof context.markEffectDispatched === 'function') context.markEffectDispatched();
+    effects.push(method);
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'cancel-effect', 'click', { snapshot_id: 'snap', ref: '@e1' }));
+  assert.deepEqual(effects, ['click']);
+  port.onMessage.emit({ type: 'cancel', id: 'cancel-effect' });
+
+  assert.equal(replies(port).length, 0);
+  assert.equal(transport.pendingCount, 1);
+
+  operation.resolve({ text: 'clicked' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'cancel-effect', error: 'Browser action outcome unknown' },
+  ]);
+  assert.equal(transport.pendingCount, 0);
+});
+
+test('deadline after a dispatched effect reports unknown outcome instead of the effect failure', async (t) => {
+  const operation = deferred();
+  const effects = [];
+  let signal;
+  const dispatch = (chromeApi, method, args, context) => {
+    signal = context.signal;
+    if (typeof context.markEffectDispatched === 'function') context.markEffectDispatched();
+    effects.push(method);
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'deadline-effect', 'fill', { snapshot_id: 'snap', ref: '@e1', text: 'x' }, 100));
+  scheduler.advance(100);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(effects, ['fill']);
+  assert.equal(replies(port).length, 0);
+
+  operation.reject(new Error('effect acknowledgment failed'));
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'deadline-effect', error: 'Browser action outcome unknown' },
+  ]);
+  assert.equal(transport.pendingCount, 0);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('effect marked after cancellation still reports unknown outcome', async (t) => {
+  const operation = deferred();
+  let markEffectDispatched;
+  const dispatch = (chromeApi, method, args, context) => {
+    markEffectDispatched = context.markEffectDispatched;
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'cancel-before-effect', 'open', { url: 'https://example.test/' }));
+  port.onMessage.emit({ type: 'cancel', id: 'cancel-before-effect' });
+  if (typeof markEffectDispatched === 'function') markEffectDispatched();
+
+  operation.resolve({ text: 'opened' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'cancel-before-effect', error: 'Browser action outcome unknown' },
+  ]);
+});
+
+test('stale effect callbacks cannot mark the current request', async (t) => {
+  const first = deferred();
+  const second = deferred();
+  const markers = new Map();
+  const dispatch = (chromeApi, method, args, context) => {
+    markers.set(context.id, context.markEffectDispatched);
+    return context.id === 'stale-first' ? first.promise : second.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'stale-first'));
+  first.resolve({ text: 'first' });
+  await flush();
+
+  port.onMessage.emit(callMessage(scheduler, 'stale-second'));
+  port.onMessage.emit({ type: 'cancel', id: 'stale-second' });
+  const staleMarker = markers.get('stale-first');
+  if (typeof staleMarker === 'function') staleMarker();
+
+  second.resolve({ text: 'second' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'stale-first', result: { text: 'first' } },
+    { type: 'reply', id: 'stale-second', error: 'Browser request was canceled' },
+  ]);
+});
+
 test('unknown and late cancels are ignored without disconnecting', async (t) => {
   const { chrome, scheduler, transport } = makeHarness();
   t.after(() => transport.stop());
