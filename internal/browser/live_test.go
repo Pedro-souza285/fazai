@@ -175,8 +175,9 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if err := os.WriteFile(agentBrowserConfig, []byte("{}\n"), 0o600); err != nil {
 		t.Fatalf("write isolated agent-browser config: %v", err)
 	}
-	namespace := fmt.Sprintf("fazai-live-%d-%d", os.Getpid(), time.Now().UnixNano())
-	env := liveBrowserEnv(os.Environ(), root, socketPath, namespace)
+	agentSocketDir := liveMakeAgentBrowserSocketDir(t)
+	namespace := filepath.Base(agentSocketDir)
+	env := liveBrowserEnv(os.Environ(), root, socketPath, namespace, agentSocketDir)
 
 	d1 := liveStartDaemon(t, socketPath)
 	t.Cleanup(func() { d1.stop(t) })
@@ -521,6 +522,43 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	t.Logf("live browser bridge test completed in %s", time.Since(testStart).Round(time.Millisecond))
 }
 
+func TestLiveBrowserEnvSocketDirIsolation(t *testing.T) {
+	socketDir := "/tmp/fab-1234567890"
+	namespace := filepath.Base(socketDir)
+	env := liveBrowserEnv([]string{
+		"PATH=/usr/bin",
+		"HOME=/inherited/home",
+		"FAZAI_SOCKET=/inherited/fazai.sock",
+		"AGENT_BROWSER_CONFIG=/inherited/agent-browser.json",
+		"AGENT_BROWSER_NAMESPACE=inherited-namespace",
+		"AGENT_BROWSER_NO_XVFB=0",
+		"AGENT_BROWSER_SOCKET_DIR=/inherited/socket-dir",
+	}, "/isolated", "/isolated/fazai.sock", namespace, socketDir)
+
+	values := make(map[string][]string)
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		values[key] = append(values[key], value)
+		if strings.Contains(value, "/inherited") || strings.Contains(value, "inherited-namespace") {
+			t.Fatalf("inherited environment value leaked into isolated environment: %q", entry)
+		}
+	}
+	want := map[string]string{
+		"HOME":                     "/isolated/home",
+		"FAZAI_SOCKET":             "/isolated/fazai.sock",
+		"AGENT_BROWSER_CONFIG":     "/isolated/agent-browser.json",
+		"AGENT_BROWSER_NAMESPACE":  namespace,
+		"AGENT_BROWSER_NO_XVFB":    "1",
+		"AGENT_BROWSER_SOCKET_DIR": socketDir,
+	}
+	for key, wantValue := range want {
+		gotValues := values[key]
+		if len(gotValues) != 1 || gotValues[0] != wantValue {
+			t.Fatalf("%s values = %v, want exactly %q", key, gotValues, wantValue)
+		}
+	}
+}
+
 func liveRequireExecutableEnv(t *testing.T, key string) string {
 	t.Helper()
 	path := os.Getenv(key)
@@ -559,7 +597,27 @@ func liveFixturePath() (string, error) {
 	return "", fmt.Errorf("fixture not found; tried %s", strings.Join(candidates, ", "))
 }
 
-func liveBrowserEnv(base []string, root, socketPath, namespace string) []string {
+// liveMakeAgentBrowserSocketDir keeps the agent-browser control socket well inside the
+// 103-byte Unix socket path limit reported by agent-browser 0.37.1. The cleanup is registered
+// before anything else can fail or spawn work that uses the directory.
+func liveMakeAgentBrowserSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "fab-")
+	if err != nil {
+		t.Fatalf("create short private agent-browser socket dir: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove agent-browser socket dir %s: %v", dir, err)
+		}
+	})
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("make agent-browser socket dir %s private: %v", dir, err)
+	}
+	return dir
+}
+
+func liveBrowserEnv(base []string, root, socketPath, namespace, agentSocketDir string) []string {
 	drop := map[string]bool{
 		"HOME":            true,
 		"XDG_CONFIG_HOME": true,
@@ -568,7 +626,7 @@ func liveBrowserEnv(base []string, root, socketPath, namespace string) []string 
 		"XDG_DATA_HOME":   true,
 		"FAZAI_SOCKET":    true,
 	}
-	env := make([]string, 0, len(base)+11)
+	env := make([]string, 0, len(base)+12)
 	for _, entry := range base {
 		key, _, _ := strings.Cut(entry, "=")
 		if drop[key] || strings.HasPrefix(key, "AGENT_BROWSER_") {
@@ -586,6 +644,7 @@ func liveBrowserEnv(base []string, root, socketPath, namespace string) []string 
 		"AGENT_BROWSER_NO_XVFB=1",
 		"AGENT_BROWSER_NAMESPACE="+namespace,
 		"AGENT_BROWSER_CONFIG="+filepath.Join(root, "agent-browser.json"),
+		"AGENT_BROWSER_SOCKET_DIR="+agentSocketDir,
 	)
 	return env
 }
