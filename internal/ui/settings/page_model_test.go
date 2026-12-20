@@ -562,8 +562,9 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 
 // TestApprovalRebaseStaleFailureAndDiscard pins approval-specific rebase behavior: an
 // untouched draft follows an external Yolo change, a deliberate Nothing draft survives an
-// external change, a refusal goes away when the draft becomes stale, and Discard drops a
-// local Yolo draft without writing. Takeover detection is never an approval side effect.
+// external change, a refusal goes away when the draft becomes stale, a refused Yolo save
+// leaves live approvals alone, and Discard drops that draft without writing. Takeover
+// detection is never an approval side effect.
 func TestApprovalRebaseStaleFailureAndDiscard(t *testing.T) {
 	base := core.DefaultSettings()
 	ctl := newStub(t, base)
@@ -618,11 +619,23 @@ func TestApprovalRebaseStaleFailureAndDiscard(t *testing.T) {
 	if got := ctl.Controller.Settings().Approvals; got != core.ApproveNothing {
 		t.Fatalf("Yolo draft changed live approvals to %q before Save", got)
 	}
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed != "settings are locked" || !s.dirty() || s.form.Approvals != core.ApproveYolo {
+		t.Errorf("refused Yolo save: failed %q dirty %v approvals %q", s.failed, s.dirty(), s.form.Approvals)
+	}
+	if ctl.updates != updates+1 {
+		t.Errorf("refused Yolo save reached UpdateSettings %d times, want %d", ctl.updates, updates+1)
+	}
+	if got := ctl.Controller.Settings().Approvals; got != core.ApproveNothing {
+		t.Errorf("refused Yolo save changed live approvals to %q", got)
+	}
+	ctl.fail = nil
 	s.discard()
 	if s.form.Approvals != core.ApproveNothing || s.dirty() || s.failed != "" {
 		t.Errorf("after Discard: approvals %q dirty %v failed %q", s.form.Approvals, s.dirty(), s.failed)
 	}
-	if ctl.updates != updates || ctl.Controller.Settings().Approvals != core.ApproveNothing {
+	if ctl.updates != updates+1 || ctl.Controller.Settings().Approvals != core.ApproveNothing {
 		t.Errorf("Discard wrote or changed approvals: updates %d live %q", ctl.updates, ctl.Controller.Settings().Approvals)
 	}
 	if !s.form.NeedTakeover || !ctl.Controller.Settings().NeedTakeover {

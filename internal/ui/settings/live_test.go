@@ -436,6 +436,10 @@ func TestLiveSettings(t *testing.T) {
 	if minH, _, _, _ := p.root.Measure(gtk.OrientationVertical, maxPageMinW); minH > p.root.Height() {
 		t.Errorf("page needs %d of height, the window gives %d", minH, p.root.Height())
 	}
+	scrollIntoView(t, w, p, &yoloButton.Button, p.approvalWarning)
+	c = w.Capture("settings-yolo-540-light")
+	requireSegment(t, c, p, p.approvals, yolo, style.Light)
+	requireText(t, c, p, "540-wide Yolo warning", p.approvalWarning, style.Light.Base)
 	scrollIntoView(t, w, p, &segment(t, p.effort, "max").Button)
 	c = w.Capture("settings-narrow-light")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Light.Panel)
@@ -1661,7 +1665,9 @@ func requireText(t *testing.T, c desktop.Capture, p *Page, what string, l *gtk.L
 	t.Helper()
 	r := boundsIn(t, p, l)
 	requireFill(t, c, what+" background", desktop.Point{X: r.X - 2, Y: r.Y + r.H/2}, fill)
-	if got := strongest(t, c, r, rgba(fill)); got < 4.5 {
+	got := strongest(t, c, r, rgba(fill))
+	t.Logf("%s ink %.2f:1 on its fill", what, got)
+	if got < 4.5 {
 		t.Errorf("%s ink reaches %.2f:1 on its fill, want 4.5", what, got)
 	}
 }
@@ -1680,6 +1686,9 @@ func requireSegment(t *testing.T, c desktop.Capture, p *Page, ch *choice, v stri
 		br := boundsIn(t, p, b)
 		requireFill(t, c, "segment "+ch.values[i]+" fill", desktop.Point{X: br.X + 4, Y: br.Y + br.H/2}, fill)
 		mark := strongest(t, c, boundsIn(t, p, ch.marks[i]), rgba(fill))
+		if on {
+			t.Logf("segment %q check mark %.2f:1 on selected fill", ch.values[i], mark)
+		}
 		switch {
 		case on && mark < 3:
 			t.Errorf("segment %q mark reaches %.2f:1 on the selected fill, want 3", ch.values[i], mark)
