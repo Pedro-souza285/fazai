@@ -112,6 +112,7 @@ type session struct {
 	agent            AgentSession
 	capability       string
 	verified         bool
+	initCalled       bool // non-Claude init is a single-use startup proof
 	revoked          bool
 	ids              map[string]idState
 	live             map[string]*call
@@ -123,9 +124,10 @@ type session struct {
 	effort           string
 	selectionGen     uint64 // selectionGen when this session was acquired for the original attempt
 	turns            int
-	fallbackNotice   bool // an adapter already reported its native fallback for this process
-	browserConnected bool // the connection boolean baked into this process's browser guidance
-	forbidden        bool // a forbidden-tool event was already handled for this process
+	fallbackNotice   bool                // an adapter already reported its native fallback for this process
+	browserConnected bool                // the connection boolean baked into this process's browser guidance
+	forbidden        bool                // a forbidden-tool event was already handled for this process
+	inventory        map[string]struct{} // frozen canonical inventory non-Claude init must match
 }
 
 // closeAgent stops a process off the lock; a failure is reported without its diagnostics.
@@ -449,6 +451,18 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 // caused (text, a tool event or admitted call, a step or effect), a pause, cancellation, or a
 // settings change makes the original failure terminal rather than a candidate for replay.
 func (c *Controller) useModelFallback(tr *turn, sub *subturn, s *session, res agent.Result, err error, firstTurn bool) bool {
+	var groupKill *tools.GroupKillError
+	unsafeCleanup := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &groupKill)
+	if unsafeCleanup && errors.Is(err, agent.ErrModelUnavailable) {
+		if s != nil {
+			c.mu.Lock()
+			if c.sess == s {
+				c.revokeLocked()
+			}
+			c.mu.Unlock()
+		}
+		return false
+	}
 	if err == nil || errors.Is(err, agent.ErrForbiddenTool) || !errors.Is(err, agent.ErrModelUnavailable) || !firstTurn || s == nil {
 		return false
 	}
@@ -550,6 +564,17 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 		c.mu.Unlock()
 		return s, nil
 	}
+	var inventory map[string]struct{}
+	var inventoryBare []string
+	if kind != core.AgentClaude {
+		var err error
+		inventoryBare, inventory, err = inventorySnapshot(c.deps.Tools.List())
+		if err != nil {
+			c.revokeLocked()
+			c.mu.Unlock()
+			return nil, fmt.Errorf("capture fazai tool inventory: %w", err)
+		}
+	}
 	// No process, a dead one, the agent/model/effort changed, or the browser connection boolean
 	// baked into the system prompt changed: replace it (text-only continuity). Anything the old
 	// process already caused stays recorded under its revoked capability and is never replayed.
@@ -558,12 +583,16 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 	close(done)
 	s := &session{capability: newCapability(), ids: map[string]idState{}, live: map[string]*call{}, last: done,
 		kind: kind, requested: requested, model: effective, effort: effort, selectionGen: c.selectionGen,
-		browserConnected: browserConnected}
+		browserConnected: browserConnected, inventory: inventory}
 	c.sess = s
 	c.deps.Tools.Reset() // a new process has seen no screenshot
 	opts := c.deps.Agent
 	opts.SessionCapability = s.capability
 	opts.Kind, opts.Model, opts.Effort = s.kind, s.model, s.effort
+	opts.KnownTools = nil
+	if s.kind != core.AgentClaude {
+		opts.KnownTools = inventoryBare
+	}
 	opts.PromptSuffix = tools.BrowserGuidance(s.browserConnected)
 	opts.Continuity = c.continuityLocked(hist)
 	opts.OnInit = func(in agent.Init) error { return c.onInit(s, in) }
@@ -606,20 +635,34 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 	return s, nil
 }
 
-// onInit authorizes s's capability once Claude verified its tool allowlist; until then (and for
-// any revoked or replaced session) tool calls are refused.
+// onInit authorizes s's capability once the selected backend verified its tool allowlist; until
+// then (and for any revoked or replaced session) tool calls are refused.
 func (c *Controller) onInit(s *session, in agent.Init) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.sess != s || s.revoked {
 		return errors.New("orchestrator: session is no longer current")
 	}
-	if len(in.Tools) == 0 {
-		return fmt.Errorf("orchestrator: %s reported no fazai tools", agentDisplayName(s.kind))
-	}
-	for _, t := range in.Tools {
-		if name, ok := strings.CutPrefix(t, "mcp__fazai__"); !ok || name == "" {
-			return fmt.Errorf("orchestrator: unexpected tool %q", t)
+	if s.kind == core.AgentClaude {
+		if len(in.Tools) == 0 {
+			return fmt.Errorf("orchestrator: %s reported no fazai tools", agentDisplayName(s.kind))
+		}
+		for _, t := range in.Tools {
+			if name, ok := strings.CutPrefix(t, canonicalToolPrefix); !ok || name == "" {
+				return fmt.Errorf("orchestrator: unexpected tool %q", t)
+			}
+		}
+	} else {
+		if s.initCalled {
+			s.verified = false
+			return fmt.Errorf("orchestrator: %s repeated its initialization", agentDisplayName(s.kind))
+		}
+		s.initCalled = true
+		if len(in.Capabilities) != 1 || in.Capabilities[0] != "fazai" {
+			return fmt.Errorf("orchestrator: %s did not verify fazai as its only capability", agentDisplayName(s.kind))
+		}
+		if err := validateCanonicalInventory(s.inventory, in.Tools); err != nil {
+			return fmt.Errorf("orchestrator: %s tool inventory rejected: %w", agentDisplayName(s.kind), err)
 		}
 	}
 	s.verified = true

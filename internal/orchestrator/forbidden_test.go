@@ -63,7 +63,11 @@ func newForbiddenSession(opts agent.Options) *forbiddenSession {
 
 func (s *forbiddenSession) Turn(ctx context.Context, _ string, fn func(agent.Event)) (agent.Result, error) {
 	if s.inited.CompareAndSwap(false, true) && s.opts.OnInit != nil {
-		if err := s.opts.OnInit(agent.Init{Tools: []string{"mcp__fazai__click", "mcp__fazai__command"}}); err != nil {
+		in := agent.Init{Tools: fakeCanonicalInventory()}
+		if s.opts.Kind != core.AgentClaude {
+			in.Capabilities = []string{"fazai"}
+		}
+		if err := s.opts.OnInit(in); err != nil {
 			_ = s.Close()
 			return agent.Result{}, agent.ErrClosed
 		}
