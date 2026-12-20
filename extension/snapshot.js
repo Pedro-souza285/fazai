@@ -330,7 +330,7 @@
     if (ariaLabel) return ariaLabel;
     const labels = associatedLabelText(element);
     if (labels) return clipText(labels, MAX_LABEL_CHARS);
-    const text = visibleText(element, MAX_LABEL_CHARS);
+    const text = isContentEditableElement(element) ? "" : visibleText(element, MAX_LABEL_CHARS);
     if (text) return text;
     for (const attribute of ["placeholder", "alt", "title"]) {
       const value = clipText(element.getAttribute(attribute) || "", MAX_LABEL_CHARS);
@@ -478,6 +478,10 @@
   function isContentEditableAttribute(element) {
     const value = element.getAttribute("contenteditable");
     return value !== null && value.toLowerCase() !== "false";
+  }
+
+  function isContentEditableElement(element) {
+    return element.isContentEditable === true || isContentEditableAttribute(element);
   }
 
   function inputType(element) { return tagName(element) === "input" ? (element.getAttribute("type") || element.type || "text").toLowerCase() : ""; }

@@ -342,6 +342,42 @@ test("regression: download links are labelled and download mutations require a f
   assert.throws(() => state.resolve(document, result.snapshot_id, ref), /changed/u);
 });
 
+test("regression: contenteditable names use ARIA and labels instead of mutable editing text", () => {
+  const { document, body } = makeDocument();
+  body.appendChild(element(document, "span", { id: "edit-hint" }, "Hint label"));
+  const unlabeled = element(document, "div", { contenteditable: "true" }, "draft text");
+  const labelledBy = element(document, "div", {
+    contenteditable: "true", role: "textbox", "aria-labelledby": "edit-hint",
+  }, "dirty draft");
+  const labelled = element(document, "div", {
+    contenteditable: "true", role: "textbox", "aria-label": "Note",
+  }, "dirty label");
+  const titled = element(document, "div", {
+    contenteditable: "true", role: "textbox", title: "Title label",
+  }, "dirty title");
+  const placeholder = element(document, "div", {
+    contenteditable: "true", role: "textbox", placeholder: "Write here",
+  }, "dirty placeholder");
+  for (const node of [unlabeled, labelledBy, labelled, titled, placeholder]) body.appendChild(node);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const lines = result.text.split("\n");
+
+  assert.ok(lines.some((line) => line.includes('@e1 clickable ""')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e2 textbox "Hint label"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e3 textbox "Note"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e4 textbox "Title label"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e5 textbox "Write here"')), result.text);
+  for (const value of ["draft text", "dirty draft", "dirty label", "dirty title", "dirty placeholder"]) {
+    assert.ok(!result.text.includes(value), value);
+  }
+
+  for (const child of [...unlabeled.childNodes]) unlabeled.removeChild(child);
+  unlabeled.appendChild(document.createTextNode("edited value"));
+  assert.equal(state.resolve(document, result.snapshot_id, "@e1"), unlabeled);
+  assert.ok(globalThis.fazaiSnapshot.visibleText(unlabeled, 100).includes("edited value"));
+});
+
 test("stale snapshot ids and invalidate reject resolution", () => {
   const { document, body } = makeDocument();
   body.appendChild(element(document, "button", {}, "Save"));
