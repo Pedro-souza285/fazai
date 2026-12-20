@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	openCodeACPFakeEnv     = "FAZAI_OPENCODE_ACP_FAKE"
-	openCodeACPScenarioEnv = "FAZAI_OPENCODE_ACP_SCENARIO"
-	openCodeACPLogEnv      = "FAZAI_OPENCODE_ACP_LOG"
-	openCodeACPTestSession = "ses_abcdef123456ABCDEFGHIJKLMN"
+	openCodeACPFakeEnv       = "FAZAI_OPENCODE_ACP_FAKE"
+	openCodeACPScenarioEnv   = "FAZAI_OPENCODE_ACP_SCENARIO"
+	openCodeACPLogEnv        = "FAZAI_OPENCODE_ACP_LOG"
+	openCodeACPTestSession   = "ses_abcdef123456ABCDEFGHIJKLMN"
+	fakeOpenCodeImagePayload = "opencode-image-payload-should-never-leak"
 )
 
 func TestOpenCodeACPChild(t *testing.T) {
@@ -281,12 +282,19 @@ func (f *fakeOpenCodeACP) prompt(id json.RawMessage, raw json.RawMessage) {
 	switch f.scenario {
 	case "turn-process-loss":
 		os.Exit(0)
+	case "turn-process-loss-second":
+		if f.prompts == 2 {
+			os.Exit(0)
+		}
 	case "turn-cancel-ack":
 		if f.prompts == 1 {
-			f.pendingPromptID = copyOpenCodeRaw(id)
+			f.holdPromptAfterDelta(id)
 			return
 		}
-	case "turn-cancel-timeout", "turn-cancel-end-turn", "turn-cancel-model-error", "turn-busy-hold":
+	case "turn-cancel-timeout":
+		f.holdPromptAfterDelta(id)
+		return
+	case "turn-cancel-end-turn", "turn-cancel-model-error", "turn-busy-hold":
 		f.pendingPromptID = copyOpenCodeRaw(id)
 		return
 	case "turn-prompt-invalid-model":
@@ -415,6 +423,15 @@ func (f *fakeOpenCodeACP) prompt(id json.RawMessage, raw json.RawMessage) {
 	}
 }
 
+func (f *fakeOpenCodeACP) holdPromptAfterDelta(id json.RawMessage) {
+	f.notify(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     fmt.Sprintf("msg-%d", f.prompts),
+		"content":       map[string]any{"type": "text", "text": "Hel"},
+	})
+	f.pendingPromptID = copyOpenCodeRaw(id)
+}
+
 func (f *fakeOpenCodeACP) simplePrompt(id json.RawMessage, stopReason string, withUsage bool) {
 	f.textChunks()
 	result := map[string]any{"stopReason": stopReason}
@@ -462,7 +479,7 @@ func (f *fakeOpenCodeACP) toolUpdate(callID, name, status string) {
 		update["status"] = status
 	}
 	if status == "completed" {
-		update["content"] = []any{map[string]any{"type": "content", "content": map[string]any{"type": "image", "mimeType": "image/png", "data": "AAAA"}}}
+		update["content"] = []any{map[string]any{"type": "content", "content": map[string]any{"type": "image", "mimeType": "image/png", "data": fakeOpenCodeImagePayload}}}
 		update["rawOutput"] = map[string]any{"secret": "child-controlled output must not be retained"}
 	}
 	if status == "in_progress" || status == "failed" {

@@ -34,7 +34,7 @@ func newFake(t *testing.T, scenario string) (exe, rec string) {
 	dir := t.TempDir()
 	rec = filepath.Join(dir, "record.json")
 	exe = filepath.Join(dir, "claude")
-	script := fmt.Sprintf("#!/bin/sh\n%s=%s %s=%s exec '%s' \"$@\"\n", fakeScenarioEnv, scenario, fakeRecordEnv, rec, self)
+	script := fmt.Sprintf("#!/bin/sh\n%s=%s %s=%s %s=%s exec %s \"$@\"\n", fakeScenarioEnv, shellQuote(scenario), fakeRecordEnv, shellQuote(rec), fakeInputRecordEnv, shellQuote(rec+".input"), shellQuote(self))
 	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
