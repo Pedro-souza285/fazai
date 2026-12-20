@@ -1,0 +1,85 @@
+{
+  "providera": {
+    "id": "providera",
+    "name": "Provider A",
+    "models": {
+      "vision": {
+        "id": "vision",
+        "name": "Provider A Vision",
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
+      },
+      "text": {
+        "id": "text",
+        "name": "Provider A Text",
+        "attachment": true,
+        "modalities": {"input": ["text"], "output": ["text"]}
+      },
+      "attach": {
+        "id": "attach",
+        "name": "Provider A Attachment",
+        "attachment": true
+      },
+      "cap-object": {
+        "id": "cap-object",
+        "name": "Provider A Capability Object",
+        "attachment": false,
+        "capabilities": {"input": {"text": true, "image": true}}
+      },
+      "cap-array": {
+        "id": "cap-array",
+        "name": "Provider A Capability Array",
+        "attachment": false,
+        "capabilities": {"input": ["text", "image"]}
+      },
+      "cap-text": {
+        "id": "cap-text",
+        "name": "Provider A Capability Text",
+        "attachment": true,
+        "capabilities": {"input": {"text": true, "image": false}}
+      },
+      "cap-malformed": {
+        "id": "cap-malformed",
+        "name": "Provider A Capability Malformed",
+        "attachment": true,
+        "capabilities": "not-an-object"
+      },
+      "cap-bad-input": {
+        "id": "cap-bad-input",
+        "name": "Provider A Capability Bad Input",
+        "attachment": true,
+        "capabilities": {"input": 7}
+      },
+      "cap-missing-image": {
+        "id": "cap-missing-image",
+        "name": "Provider A Capability Missing Image",
+        "attachment": true,
+        "capabilities": {"input": {"text": true}}
+      },
+      "mime": {
+        "id": "mime",
+        "name": "Provider A MIME Image",
+        "attachment": false,
+        "modalities": {"input": ["text", "image/png"], "output": ["text"]}
+      },
+      "group/model": {
+        "id": "group/model",
+        "name": "Provider A Nested Model",
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
+      }
+    }
+  },
+  "other": {
+    "id": "other",
+    "name": "Other Provider",
+    "models": {
+      "vision": {
+        "id": "vision",
+        "name": "Other Vision",
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
+      }
+    }
+  }
+}

@@ -482,6 +482,8 @@ type harness struct {
 	starts    chan string
 
 	agentErr    error
+	agentErrs   chan error
+	agentOpts   chan agent.Options
 	agentHook   func(*fakeAgent)
 	skipWatcher bool
 }
@@ -502,15 +504,23 @@ var noWatcher option = func(h *harness, _ *Dependencies, _ *core.Settings) { h.s
 func newHarness(t *testing.T, opts ...option) *harness {
 	t.Helper()
 	h := &harness{
-		t:       t,
-		agents:  make(chan *fakeAgent, 16),
-		tools:   newFakeTools(),
-		input:   &fakeInput{gates: make(chan chan struct{}, 16), unblock: make(chan struct{})},
-		overlay: &fakeOverlay{started: make(chan struct{}, 64)},
-		starts:  make(chan string, 16),
+		t:         t,
+		agents:    make(chan *fakeAgent, 16),
+		tools:     newFakeTools(),
+		input:     &fakeInput{gates: make(chan chan struct{}, 16), unblock: make(chan struct{})},
+		overlay:   &fakeOverlay{started: make(chan struct{}, 64)},
+		starts:    make(chan string, 16),
+		agentErrs: make(chan error, 16),
+		agentOpts: make(chan agent.Options, 16),
 	}
 	deps := Dependencies{
 		NewAgent: func(ctx context.Context, o agent.Options) (AgentSession, error) {
+			h.agentOpts <- o
+			select {
+			case err := <-h.agentErrs:
+				return nil, err
+			default:
+			}
 			if h.agentErr != nil {
 				return nil, h.agentErr
 			}
@@ -579,6 +589,25 @@ func (h *harness) noAgent() {
 	case <-h.agents:
 		h.t.Fatal("unexpected Claude session")
 	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func (h *harness) nextAgentOptions() agent.Options {
+	h.t.Helper()
+	select {
+	case o := <-h.agentOpts:
+		return o
+	case <-time.After(waitFor):
+		h.t.Fatal("no agent factory call")
+	}
+	return agent.Options{}
+}
+
+func withAgentStartErrors(errs ...error) option {
+	return func(h *harness, _ *Dependencies, _ *core.Settings) {
+		for _, err := range errs {
+			h.agentErrs <- err
+		}
 	}
 }
 

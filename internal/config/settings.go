@@ -238,12 +238,18 @@ func syncDir(dir string) error {
 }
 
 // Validate reports the first problem in set, or nil. Empty means "use the default" only for
-// fields where core documents it (model, effort, language); the enums require a real value.
+// fields where core documents it (agent, model, effort, language); the enums require a real
+// value.
 func Validate(s core.Settings) error {
-	switch s.Approvals {
-	case core.ApproveConsequential, core.ApproveEverything, core.ApproveNothing:
+	switch s.Agent {
+	case "", core.AgentClaude, core.AgentCodex, core.AgentOpenCode:
 	default:
-		return fmt.Errorf("config: approvals %q is not one of consequential, everything, nothing", string(s.Approvals))
+		return fmt.Errorf("config: agent %q is not one of claude, codex, opencode", string(s.Agent))
+	}
+	switch s.Approvals {
+	case core.ApproveConsequential, core.ApproveEverything, core.ApproveNothing, core.ApproveYolo:
+	default:
+		return fmt.Errorf("config: approvals %q is not one of consequential, everything, nothing, yolo", string(s.Approvals))
 	}
 	switch s.Effort {
 	case "", "low", "medium", "high", "xhigh", "max":

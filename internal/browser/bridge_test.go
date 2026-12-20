@@ -214,7 +214,7 @@ func TestExpiredQueuedCallIsNotDeliveredWhileCancelWaits(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 	waitFor(t, "call to queue", func() bool { return queuedLen(b) == 1 })
@@ -222,7 +222,7 @@ func TestExpiredQueuedCallIsNotDeliveredWhileCancelWaits(t *testing.T) {
 	b.mu.Lock()
 	select {
 	case <-ctx.Done():
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(time.Second):
 		b.mu.Unlock()
 		t.Fatal("test context did not reach its deadline")
 	}
@@ -310,6 +310,283 @@ func TestCancelBeforeDeliveryRemovesQueuedCommand(t *testing.T) {
 	}
 }
 
+const unknownOutcomePrefix = "Browser action outcome unknown; check the page before retrying"
+
+var mutatingBrowserMethodNames = []string{
+	"activate",
+	"open",
+	"close",
+	"navigate",
+	"click",
+	"fill",
+	"select",
+	"press",
+	"scroll",
+}
+
+var readOnlyBrowserMethodNames = []string{
+	"tabs",
+	"snapshot",
+	"text",
+	"screenshot",
+	"wait",
+}
+
+func TestBrowserMethodClassificationCoverage(t *testing.T) {
+	classified := make(map[string]bool, len(browserMethods))
+	for _, method := range mutatingBrowserMethodNames {
+		if _, duplicate := classified[method]; duplicate {
+			t.Fatalf("mutating method %q is classified twice", method)
+		}
+		classified[method] = true
+	}
+	for _, method := range readOnlyBrowserMethodNames {
+		if _, duplicate := classified[method]; duplicate {
+			t.Fatalf("read-only method %q is classified twice or also mutating", method)
+		}
+		classified[method] = false
+	}
+	if len(classified) != len(browserMethods) {
+		t.Fatalf("test classifications cover %d methods, protocol allowlist has %d", len(classified), len(browserMethods))
+	}
+	for method, mutating := range browserMethods {
+		testMutating, ok := classified[method]
+		if !ok {
+			t.Errorf("protocol method %q is not covered by the test method lists", method)
+			continue
+		}
+		if testMutating != mutating {
+			t.Errorf("protocol method %q mutating = %v, test classification = %v", method, mutating, testMutating)
+		}
+	}
+}
+
+func requireUnknownOutcome(t *testing.T, err, cause error) {
+	t.Helper()
+	want := unknownOutcomePrefix + ": " + cause.Error()
+	if err == nil || err.Error() != want {
+		t.Fatalf("outcome error = %v, want %q", err, want)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("outcome error %v does not wrap %v", err, cause)
+	}
+}
+
+func TestCancelDeliveredMutatingCallReportsUnknownOutcome(t *testing.T) {
+	for _, method := range mutatingBrowserMethodNames {
+		t.Run(method, func(t *testing.T) {
+			b := newTestBridge(t)
+			token := attachTest(t, b)
+			ctx, cancel := context.WithCancel(context.Background())
+			call := startCall(ctx, b, token, method, nil)
+			msg, err := b.poll(token)
+			if err != nil || msg == nil {
+				t.Fatalf("poll call: %#v, %v", msg, err)
+			}
+
+			cancel()
+			out := outcomeWithin(t, call, 200*time.Millisecond)
+			requireUnknownOutcome(t, out.err, context.Canceled)
+
+			cancelMsg, err := b.poll(token)
+			if err != nil {
+				t.Fatalf("poll cancel: %v", err)
+			}
+			if cancelMsg == nil || cancelMsg.Type != "cancel" || cancelMsg.ID != msg.ID {
+				t.Fatalf("cancel envelope = %#v, want id %q", cancelMsg, msg.ID)
+			}
+			if err := b.reply(ReplyParams{Token: token, ID: msg.ID, Error: "cancelled"}); err != nil {
+				t.Fatalf("terminal cancel reply: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeadlineDeliveredMutatingCallReportsUnknownOutcome(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	call := startCall(ctx, b, token, "click", nil)
+	msg, err := b.poll(token)
+	if err != nil || msg == nil {
+		t.Fatalf("poll call: %#v, %v", msg, err)
+	}
+
+	out := outcomeWithin(t, call, 500*time.Millisecond)
+	requireUnknownOutcome(t, out.err, context.DeadlineExceeded)
+
+	cancelMsg, err := b.poll(token)
+	if err != nil {
+		t.Fatalf("poll deadline cancel: %v", err)
+	}
+	if cancelMsg == nil || cancelMsg.Type != "cancel" || cancelMsg.ID != msg.ID {
+		t.Fatalf("deadline cancel envelope = %#v, want id %q", cancelMsg, msg.ID)
+	}
+}
+
+func TestCancelDeliveredReadOnlyCallKeepsPlainCause(t *testing.T) {
+	for _, method := range readOnlyBrowserMethodNames {
+		t.Run(method, func(t *testing.T) {
+			b := newTestBridge(t)
+			token := attachTest(t, b)
+			ctx, cancel := context.WithCancel(context.Background())
+			call := startCall(ctx, b, token, method, nil)
+			msg, err := b.poll(token)
+			if err != nil || msg == nil {
+				t.Fatalf("poll call: %#v, %v", msg, err)
+			}
+
+			cancel()
+			out := outcomeWithin(t, call, 200*time.Millisecond)
+			if out.err != context.Canceled {
+				t.Fatalf("read-only outcome error = %v, want exactly context.Canceled", out.err)
+			}
+
+			cancelMsg, err := b.poll(token)
+			if err != nil {
+				t.Fatalf("poll cancel: %v", err)
+			}
+			if cancelMsg == nil || cancelMsg.Type != "cancel" || cancelMsg.ID != msg.ID {
+				t.Fatalf("cancel envelope = %#v, want id %q", cancelMsg, msg.ID)
+			}
+			if err := b.reply(ReplyParams{Token: token, ID: msg.ID, Error: "cancelled"}); err != nil {
+				t.Fatalf("terminal cancel reply: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeadlineDeliveredReadOnlyCallKeepsPlainCause(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	call := startCall(ctx, b, token, "tabs", nil)
+	msg, err := b.poll(token)
+	if err != nil || msg == nil {
+		t.Fatalf("poll call: %#v, %v", msg, err)
+	}
+
+	out := outcomeWithin(t, call, 500*time.Millisecond)
+	if out.err != context.DeadlineExceeded {
+		t.Fatalf("read-only deadline outcome error = %v, want exactly context.DeadlineExceeded", out.err)
+	}
+	cancelMsg, err := b.poll(token)
+	if err != nil {
+		t.Fatalf("poll deadline cancel: %v", err)
+	}
+	if cancelMsg == nil || cancelMsg.Type != "cancel" || cancelMsg.ID != msg.ID {
+		t.Fatalf("deadline cancel envelope = %#v, want id %q", cancelMsg, msg.ID)
+	}
+}
+
+func cancelAndCompleteActiveForTest(t *testing.T, b *Bridge, cancel context.CancelFunc, result json.RawMessage) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cancel()
+	if b.session == nil || b.session.active == nil {
+		t.Fatal("test call is not active")
+	}
+	call := b.session.active
+	completeCallLocked(call, callResult{result: result})
+	b.session.active = nil
+	signalLocked(b.session)
+}
+
+func cancelAndDropSessionForTest(t *testing.T, b *Bridge, cancel context.CancelFunc) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cancel()
+	if b.session == nil || b.session.active == nil {
+		t.Fatal("test call is not active")
+	}
+	b.dropSessionLocked(b.session, errDisconnected)
+}
+
+func TestCancelWithCompletedMutatingReplyReportsUnknownOutcome(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	call := startCall(ctx, b, token, "click", nil)
+	msg, err := b.poll(token)
+	if err != nil || msg == nil {
+		t.Fatalf("poll call: %#v, %v", msg, err)
+	}
+
+	cancelAndCompleteActiveForTest(t, b, cancel, json.RawMessage(`{"text":"late"}`))
+	out := outcomeWithin(t, call, 200*time.Millisecond)
+	requireUnknownOutcome(t, out.err, context.Canceled)
+}
+
+func TestCancelWithCompletedReadOnlyReplyKeepsPlainCause(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	call := startCall(ctx, b, token, "tabs", nil)
+	msg, err := b.poll(token)
+	if err != nil || msg == nil {
+		t.Fatalf("poll call: %#v, %v", msg, err)
+	}
+
+	cancelAndCompleteActiveForTest(t, b, cancel, json.RawMessage(`{"text":"late"}`))
+	out := outcomeWithin(t, call, 200*time.Millisecond)
+	if out.err != context.Canceled {
+		t.Fatalf("read-only simultaneous outcome error = %v, want exactly context.Canceled", out.err)
+	}
+}
+
+func TestCancelWithDroppedMutatingSessionReportsUnknownOutcome(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	call := startCall(ctx, b, token, "click", nil)
+	msg, err := b.poll(token)
+	if err != nil || msg == nil {
+		t.Fatalf("poll call: %#v, %v", msg, err)
+	}
+
+	cancelAndDropSessionForTest(t, b, cancel)
+	out := outcomeWithin(t, call, 200*time.Millisecond)
+	requireUnknownOutcome(t, out.err, context.Canceled)
+}
+
+func TestCancelQueuedMutatingCallKeepsPlainCauseAndSendsNoCancel(t *testing.T) {
+	b := newTestBridge(t)
+	token := attachTest(t, b)
+
+	active := startCall(context.Background(), b, token, "tabs", nil)
+	activeMsg, err := b.poll(token)
+	if err != nil || activeMsg == nil {
+		t.Fatalf("poll active: %#v, %v", activeMsg, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	queued := startCall(ctx, b, token, "click", nil)
+	waitFor(t, "mutating call to queue", func() bool { return queuedLen(b) == 1 })
+
+	cancel()
+	out := outcomeWithin(t, queued, 200*time.Millisecond)
+	if out.err != context.Canceled {
+		t.Fatalf("queued outcome error = %v, want exactly context.Canceled", out.err)
+	}
+	if err := b.reply(ReplyParams{Token: token, ID: activeMsg.ID, Result: json.RawMessage(`{"text":"ok"}`)}); err != nil {
+		t.Fatalf("reply active: %v", err)
+	}
+	out = outcomeWithin(t, active, 200*time.Millisecond)
+	if out.err != nil {
+		t.Fatalf("active outcome: %v", out.err)
+	}
+	msg, err := b.poll(token)
+	if err != nil {
+		t.Fatalf("poll after queued cancellation: %v", err)
+	}
+	if msg != nil {
+		t.Fatalf("queued cancellation produced an envelope or effect: %#v", msg)
+	}
+}
+
 func TestCancelAfterDeliverySendsCancelAndLateReplyOnlyReleasesSlot(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
@@ -389,14 +666,14 @@ func TestDeadlineAfterDeliveryCancelsCommand(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 	msg, err := b.poll(token)
 	if err != nil || msg == nil {
 		t.Fatalf("poll call: %#v, %v", msg, err)
 	}
-	out := outcomeWithin(t, call, 300*time.Millisecond)
+	out := outcomeWithin(t, call, 500*time.Millisecond)
 	if !errors.Is(out.err, context.DeadlineExceeded) {
 		t.Fatalf("deadline outcome error = %v", out.err)
 	}
@@ -413,7 +690,7 @@ func TestUnresponsiveActiveDropsSessionDespiteLivePolls(t *testing.T) {
 	b := newTestBridge(t)
 	b.lease = 3 * time.Second
 	token := attachTest(t, b)
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 

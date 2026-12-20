@@ -19,6 +19,7 @@ export const METHODS = Object.freeze([
 ]);
 
 const METHOD_SET = new Set(METHODS);
+const UNKNOWN_EFFECT_ERROR = 'Browser action outcome unknown; check before retrying';
 const CALL_KEYS = Object.freeze(['type', 'id', 'method', 'args', 'deadline_ms']);
 const CANCEL_KEYS = Object.freeze(['type', 'id']);
 const READY_KEYS = Object.freeze(['type', 'version']);
@@ -105,8 +106,8 @@ export class NativeTransport {
     dispatch,
     hostName = HOST_NAME,
     now = () => Date.now(),
-    setTimeout: setTimeoutFn = globalThis.setTimeout,
-    clearTimeout: clearTimeoutFn = globalThis.clearTimeout,
+    setTimeout: setTimeoutFn = globalThis.setTimeout.bind(globalThis),
+    clearTimeout: clearTimeoutFn = globalThis.clearTimeout.bind(globalThis),
     initialReconnectDelayMs = 250,
     maxReconnectDelayMs = 5_000,
     readyTimeoutMs = 4_000,
@@ -348,6 +349,7 @@ export class NativeTransport {
       timer: null,
       settled: false,
       terminalError: null,
+      effectDispatched: false,
     };
     pending.timer = this.setTimeoutFn(() => this.deadlineExceeded(pending), call.remainingMs);
     this.pending.set(call.id, pending);
@@ -364,6 +366,11 @@ export class NativeTransport {
         deadlineMs: call.deadlineMs,
         signal: controller.signal,
         connection,
+        markEffectDispatched: () => {
+          if (!this.isCurrent(pending) || pending.settled) return false;
+          pending.effectDispatched = true;
+          return true;
+        },
       });
     } catch (error) {
       this.finishError(connection, pending, error);
@@ -439,7 +446,7 @@ export class NativeTransport {
   }
 
   finishTerminalError(connection, pending) {
-    const message = pending.terminalError;
+    const message = pending.effectDispatched ? UNKNOWN_EFFECT_ERROR : pending.terminalError;
     if (!this.settlePending(pending)) return;
     this.sendReply(connection, { type: 'reply', id: pending.id, error: message });
   }

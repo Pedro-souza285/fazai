@@ -55,7 +55,7 @@ func runDoctor(args []string) error {
 // Settings, in which case a failure only warns. The accessibility bus is optional.
 func doctorChecker(s core.Settings, w health.Watcher) *health.Checker {
 	return &health.Checker{Probes: []health.Probe{
-		health.ClaudeProbe(health.ClaudeOptions{}),
+		health.AgentProbe(s.Agent),
 		health.HexProbe(health.HexOptions{}),
 		health.TakeoverProbe(w, s.NeedTakeover),
 		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
@@ -85,7 +85,7 @@ func renderDoctor(w io.Writer, rep health.Report) error {
 	var b strings.Builder
 	b.WriteString("fazai doctor\n\n")
 	for _, r := range rep.Results {
-		fmt.Fprintf(&b, "  %-5s %-18s %s\n", doctorLabel(r), r.Check.Title(), r.Summary)
+		fmt.Fprintf(&b, "  %-5s %-18s %s\n", doctorLabel(r), r.Title(), r.Summary)
 		if r.Status == health.Failed {
 			if r.Fix != "" {
 				fmt.Fprintf(&b, "  %-5s %-18s %s\n", "", "", r.Fix)

@@ -167,6 +167,123 @@ func TestDoctorMalformedSettingsIsAContextualError(t *testing.T) {
 	}
 }
 
+func TestDoctorShowsSelectedAgentLabel(t *testing.T) {
+	cases := []struct{ label, summary string }{
+		{"Codex CLI", "Logged in using ChatGPT (codex 0.177.4)"},
+		{"OpenCode", "Logged in to OpenCode (2.5.0)"},
+	}
+	for _, c := range cases {
+		ck := &health.Checker{Probes: []health.Probe{
+			fixedProbe(health.Result{Check: health.Claude, Label: c.label, Required: true, Status: health.OK, Summary: c.summary}),
+		}}
+		var out bytes.Buffer
+		if err := doctor(context.Background(), &out, ck); err != nil {
+			t.Fatalf("%s: err %v\n%s", c.label, err, out.String())
+		}
+		got := out.String()
+		if !strings.Contains(got, "  ok    "+c.label) || !strings.Contains(got, c.summary) {
+			t.Fatalf("%s: output lacks selected-agent label/summary:\n%s", c.label, got)
+		}
+		if strings.Contains(got, "Claude Code") {
+			t.Fatalf("%s: output still says Claude Code:\n%s", c.label, got)
+		}
+	}
+	ck := &health.Checker{Probes: []health.Probe{
+		fixedProbe(health.Result{Check: health.Claude, Label: "Codex CLI", Required: true, Status: health.Failed,
+			Summary: "Codex CLI isn't installed", Fix: "Install Codex CLI, then log in with codex login.", Detail: "not found"}),
+	}}
+	var out bytes.Buffer
+	if err := doctor(context.Background(), &out, ck); err == nil {
+		t.Fatal("failed selected agent must fail doctor")
+	}
+	got := out.String()
+	for _, want := range []string{"  fail  Codex CLI", "Codex CLI isn't installed", "Install Codex CLI", "(not found)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestDoctorCheckerUsesSelectedAgentProbe(t *testing.T) {
+	cases := []struct {
+		name   string
+		agent  core.AgentKind
+		script string
+		label  string
+		want   string
+	}{
+		{
+			name: "codex", agent: core.AgentCodex, label: "Codex CLI",
+			script: "if [ \"$1\" = \"--version\" ]; then echo \"codex-cli 0.177.4\"; else echo \"Logged in using ChatGPT\" >&2; fi",
+			want:   "Logged in using ChatGPT (codex 0.177.4)",
+		},
+		{
+			name: "opencode", agent: core.AgentOpenCode, label: "OpenCode",
+			script: "if [ \"$1\" = \"--version\" ]; then echo \"2.5.0\"; else printf '%s\\n' '[{\"id\":\"openai\",\"name\":\"OpenAI\",\"connections\":[{\"type\":\"credential\",\"id\":\"x\",\"label\":\"y\",\"method\":\"key\"}]}]'; fi",
+			want:   "Logged in to OpenCode (2.5.0)",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bin := t.TempDir()
+			p := filepath.Join(bin, string(c.agent))
+			if err := os.WriteFile(p, []byte("#!/bin/sh\n"+c.script+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			codexHome := filepath.Join(home, ".codex")
+			dataHome := filepath.Join(home, ".local", "share")
+			openCodeDB := filepath.Join(dataHome, "opencode", "opencode.db")
+			t.Setenv("CODEX_HOME", codexHome)
+			t.Setenv("XDG_DATA_HOME", dataHome)
+			t.Setenv("OPENCODE_DB", openCodeDB)
+			// The probes fail closed unless the user's file login/database is present; give the
+			// fake CLIs real placeholder state in the pinned fixture paths.
+			if c.agent == core.AgentCodex {
+				if err := os.MkdirAll(codexHome, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.agent == core.AgentOpenCode {
+				if err := os.MkdirAll(filepath.Dir(openCodeDB), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(openCodeDB, []byte("placeholder"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := core.DefaultSettings()
+			s.Agent = c.agent
+			ck := doctorChecker(s, failingWatcher{})
+			var probes []health.Probe
+			for _, p := range ck.Probes {
+				if len(p.Checks) == 1 && p.Checks[0] == health.Claude {
+					probes = append(probes, p)
+				}
+			}
+			if len(probes) != 1 {
+				t.Fatalf("expected one selected-agent probe, got %d", len(probes))
+			}
+			var out bytes.Buffer
+			if err := doctor(context.Background(), &out, &health.Checker{Probes: probes}); err != nil {
+				t.Fatalf("err %v\n%s", err, out.String())
+			}
+			got := out.String()
+			if !strings.Contains(got, "  ok    "+c.label) || !strings.Contains(got, c.want) {
+				t.Fatalf("output lacks selected agent %s: %s", c.label, got)
+			}
+			if strings.Contains(got, "Claude Code") {
+				t.Fatalf("output says Claude Code for %s:\n%s", c.agent, got)
+			}
+		})
+	}
+}
+
 func TestDoctorProductionProbesCoverEveryCheck(t *testing.T) {
 	covered := map[health.Check]bool{}
 	for _, p := range doctorChecker(core.DefaultSettings(), failingWatcher{}).Probes {

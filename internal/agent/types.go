@@ -10,12 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 // Options configures a conversation process. Socket and SessionCapability are passed only to the
 // fazai MCP child (through its MCP server config); the controller generates and authorizes the
 // capability.
 type Options struct {
+	// Kind selects the agent CLI; empty means Claude. New is the Claude backend and rejects
+	// every other kind rather than silently starting the wrong CLI.
+	Kind core.AgentKind
 	// Executable is the Claude Code CLI; empty means "claude" from PATH. Resolved to an absolute
 	// path before the working directory changes.
 	Executable string
@@ -28,6 +33,8 @@ type Options struct {
 	// high, xhigh, max.
 	Model  string
 	Effort string
+	// PromptSuffix is appended verbatim to the shared system prompt, after one blank line.
+	PromptSuffix string
 	// Continuity is the conversation so far as text only, replayed into the first user message of
 	// a replacement process after the previous one was lost or killed.
 	Continuity []Entry
@@ -52,6 +59,14 @@ const (
 	RoleAssistant EntryRole = "assistant"
 	RoleStep      EntryRole = "step"
 )
+
+// NormalizeKind resolves the empty settings alias for the default backend.
+func NormalizeKind(kind core.AgentKind) core.AgentKind {
+	if kind == "" {
+		return core.AgentClaude
+	}
+	return kind
+}
 
 // Entry is deliberately text-only: screenshots, tool results and raw stream JSON cannot be
 // restored into a replacement process.
@@ -101,10 +116,19 @@ type ToolUse struct {
 	Input json.RawMessage
 }
 
+// ModelFallback reports that the adapter found the requested model unusable before the turn and
+// switched to Effective for it. An empty Effective is the CLI's own default. Model names are
+// metadata only; consumers sanitize and bound them again before displaying them.
+type ModelFallback struct {
+	Requested string
+	Effective string
+}
+
 func (Init) agentEvent()          {}
 func (Delta) agentEvent()         {}
 func (AssistantText) agentEvent() {}
 func (ToolUse) agentEvent()       {}
+func (ModelFallback) agentEvent() {}
 
 // Usage is the token usage reported by Claude Code for a turn.
 type Usage struct {
@@ -133,6 +157,28 @@ var ErrClosed = errors.New("Claude session is closed")
 
 // ErrBusy reports a Turn started while another is still running on the same Session.
 var ErrBusy = errors.New("Claude is already working on a turn")
+
+// ErrModelUnavailable marks a positively identified rejection of the requested model. It is
+// never used for process loss, network trouble or an arbitrary error message.
+var ErrModelUnavailable = errors.New("agent: the selected model isn't available")
+
+// ModelUnavailableError wraps the backend's ordinary error without changing its text, while
+// making the verified model rejection inspectable with errors.Is(err, ErrModelUnavailable).
+type ModelUnavailableError struct {
+	Model string
+	Err   error
+}
+
+func (e *ModelUnavailableError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrModelUnavailable.Error()
+}
+
+func (e *ModelUnavailableError) Unwrap() error { return e.Err }
+
+func (e *ModelUnavailableError) Is(target error) bool { return target == ErrModelUnavailable }
 
 // TurnError is a terminal Claude result that reports failure (not cancellation). The Session
 // stays usable unless it is also spent.

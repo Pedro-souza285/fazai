@@ -1,0 +1,88 @@
+{
+  "models": [
+    {
+      "slug": "gpt-vision-late",
+      "display_name": "GPT Vision Late",
+      "visibility": "list",
+      "priority": 9,
+      "input_modalities": ["text", "image"],
+      "is_default": true
+    },
+    {
+      "slug": "gpt-text",
+      "display_name": "GPT Text",
+      "visibility": "list",
+      "priority": 1,
+      "input_modalities": ["text"]
+    },
+    {
+      "slug": "gpt-hidden-image",
+      "display_name": "GPT Hidden Image",
+      "visibility": "hide",
+      "priority": 2,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt-vision-first",
+      "display_name": "GPT Vision First",
+      "visibility": "list",
+      "priority": 3,
+      "input_modalities": ["image", "text"]
+    },
+    {
+      "slug": "gpt-private-image",
+      "display_name": "GPT Private Image",
+      "visibility": "private",
+      "priority": 4,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt-vision-middle",
+      "display_name": "GPT Vision Middle",
+      "visibility": "list",
+      "priority": 5,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt-vision-middle",
+      "display_name": "GPT Vision Middle Duplicate",
+      "visibility": "list",
+      "priority": 5,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt-no-modalities",
+      "display_name": "GPT No Modalities",
+      "visibility": "list",
+      "priority": 6
+    },
+    {
+      "slug": "gpt-vision-noname",
+      "display_name": "",
+      "visibility": "list",
+      "priority": 4,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt invalid slug",
+      "display_name": "GPT Invalid Slug",
+      "visibility": "list",
+      "priority": 4,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "-gpt-option-slug",
+      "display_name": "GPT Option Slug",
+      "visibility": "list",
+      "priority": 4,
+      "input_modalities": ["text", "image"]
+    },
+    {
+      "slug": "gpt-control\u0000slug",
+      "display_name": "GPT Control Slug",
+      "visibility": "list",
+      "priority": 4,
+      "input_modalities": ["text", "image"]
+    }
+  ]
+}

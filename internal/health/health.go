@@ -76,12 +76,23 @@ func (s Status) String() string {
 // Result is the outcome of one check. Text fields are single-line, sanitized and length-capped by
 // the Checker.
 type Result struct {
-	Check    Check
+	Check Check
+	// Label overrides Check.Title for display (doctor) when the Claude check slot represents a
+	// different selected agent CLI (for example "Codex CLI" or "OpenCode").
+	Label    string
 	Required bool // a failure stops fazai from working, as opposed to an optional feature
 	Status   Status
 	Summary  string // what is wrong (Failed) or what was found (OK / Skipped); sentence case
 	Fix      string // what the user can do about it; empty when nothing
 	Detail   string // sanitized diagnostic from the underlying error; empty when none
+}
+
+// Title is the label shown for the check in reports and doctor.
+func (r Result) Title() string {
+	if r.Label != "" {
+		return clean(r.Label)
+	}
+	return r.Check.Title()
 }
 
 // Text is the short message for the HUD and the Setup page: what is wrong, then how to fix it.
@@ -225,8 +236,8 @@ func lateFailures(rs []Result) []Result {
 	out := make([]Result, len(rs))
 	for i, r := range rs {
 		if r.Status == OK {
-			r = Result{Check: r.Check, Required: r.Required, Status: Failed,
-				Summary: r.Check.Title() + ": the check didn't finish in time"}
+			r = Result{Check: r.Check, Label: r.Label, Required: r.Required, Status: Failed,
+				Summary: r.Title() + ": the check didn't finish in time"}
 		}
 		out[i] = r
 	}
@@ -267,13 +278,14 @@ func finish(in []Result) []Result {
 		seen[r.Check] = true
 		if r.Status == Skipped && r.Required {
 			// A check fazai needs can't be waved through by not running it.
-			r = Result{Check: r.Check, Required: true, Status: Failed,
-				Summary: r.Check.Title() + ": a required check was skipped"}
+			r = Result{Check: r.Check, Label: r.Label, Required: true, Status: Failed,
+				Summary: r.Title() + ": a required check was skipped"}
 		}
 		if r.Status != OK && r.Status != Failed && r.Status != Skipped {
-			r = Result{Check: r.Check, Required: r.Check != A11y, Status: Failed,
-				Summary: r.Check.Title() + ": the check returned an invalid result"}
+			r = Result{Check: r.Check, Label: r.Label, Required: r.Check != A11y, Status: Failed,
+				Summary: r.Title() + ": the check returned an invalid result"}
 		}
+		r.Label = clean(r.Label)
 		r.Summary = clean(r.Summary)
 		r.Fix = clean(r.Fix)
 		r.Detail = clean(r.Detail)

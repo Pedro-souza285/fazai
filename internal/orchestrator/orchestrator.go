@@ -35,7 +35,7 @@ type AgentSession interface {
 	Close() error
 }
 
-// AgentFactory starts one Claude process. ctx is the controller's lifetime, never a turn's.
+// AgentFactory starts one agent process. ctx is the controller's lifetime, never a turn's.
 type AgentFactory func(ctx context.Context, opts agent.Options) (AgentSession, error)
 
 // Claude adapts agent.New to an AgentFactory.
@@ -45,6 +45,22 @@ func Claude(ctx context.Context, opts agent.Options) (AgentSession, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// StartAgent is the production backend dispatch. Codex and OpenCode fail closed until their
+// adapters land; an unknown kind never falls back to Claude silently.
+func StartAgent(ctx context.Context, opts agent.Options) (AgentSession, error) {
+	opts.Kind = agent.NormalizeKind(opts.Kind)
+	switch opts.Kind {
+	case core.AgentClaude:
+		return Claude(ctx, opts)
+	case core.AgentCodex:
+		return nil, errors.New("codex isn't available yet")
+	case core.AgentOpenCode:
+		return nil, errors.New("opencode isn't available yet")
+	default:
+		return nil, fmt.Errorf("agent %q is not supported", string(opts.Kind))
+	}
 }
 
 // Dictation is the part of *hexapi.Dictation the controller uses.
@@ -113,7 +129,8 @@ func (t Timing) withDefaults() Timing {
 type Dependencies struct {
 	NewAgent AgentFactory
 	// Agent is the base for every process: Executable, MCPExecutable, Socket, Env and timeouts.
-	// The controller sets SessionCapability, Model, Effort, Continuity and OnInit itself.
+	// The controller sets SessionCapability, Kind, Model, Effort, PromptSuffix, Continuity and
+	// OnInit itself.
 	Agent      agent.Options
 	StartVoice VoiceStarter
 	Tools      Registry
@@ -122,16 +139,21 @@ type Dependencies struct {
 	// Store persists settings and history; nil keeps both in memory only. New reads the saved
 	// history from it synchronously, so build the controller off the UI thread.
 	Store Store
-	// CheckHealth runs the setup probes (health.Checker.Run); nil leaves Health to the live
-	// takeover and release state. It must return promptly once ctx ends.
-	CheckHealth func(ctx context.Context) health.Report
-	Timing      Timing
-	Now         func() time.Time // tests
+	// CheckHealth runs the setup probes (health.Checker.Run) for the selected agent kind it is
+	// given; nil leaves Health to the live takeover and release state. It must return promptly
+	// once ctx ends.
+	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
+	// ListModels reads the vision-capable models of one agent. It must return promptly once
+	// ctx ends; nil reports model listing unavailable. The controller owns caching and
+	// single-flight, so implementations only query the CLI.
+	ListModels func(context.Context, core.AgentKind) ([]core.ModelInfo, error)
+	Timing     Timing
+	Now        func() time.Time // tests
 }
 
 // Errors returned to the IPC layer for tool calls that are refused before admission.
 var (
-	ErrUnauthorized = errors.New("tool call is not authorized for the current Claude session")
+	ErrUnauthorized = errors.New("tool call is not authorized for the current agent session")
 	ErrStaleRequest = errors.New("tool request is stale or was already used")
 	ErrBadRequest   = errors.New("tool request id is missing or malformed")
 	ErrClosed       = errors.New("fazai is shutting down")
@@ -169,6 +191,11 @@ type Controller struct {
 	rel        releaseStatus
 	effects    map[*call]struct{} // calls whose effect started and whose worker hasn't finished
 	ovClear    chan struct{}      // closed when the latest ClearAnnotations (and every earlier one) returned
+
+	modelCache    map[core.AgentKind]modelCacheEntry
+	modelFetches  map[core.AgentKind]*modelFetch
+	modelFallback *modelFallbackState
+	selectionGen  uint64 // bumps on every agent/model/effort selection change
 }
 
 // releaseStatus tracks ReleaseAll batches. Mutating effects wait for a pending release and are
@@ -208,6 +235,9 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 		settings: settings,
 		effects:  map[*call]struct{}{},
 		pq:       newPersistQueue(),
+
+		modelCache:   map[core.AgentKind]modelCacheEntry{},
+		modelFetches: map[core.AgentKind]*modelFetch{},
 	}
 	if deps.Store != nil {
 		// Before any getter can run: the UI's first History view already has it.

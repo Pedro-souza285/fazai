@@ -4,9 +4,10 @@
 #
 #   tm-boat test <integrated worktree> -- env FAZAI_REMOTE_LIVE=1 bash extension/testdata/boat-live.sh
 #
-# Outer stage (Boat host): derive a test-only image from fazai-ci:latest with
-# chromium, nodejs/npm and agent-browser@0.37.1 (no host install, no credentials),
-# then run it unprivileged with the repo at /src and the warm Go caches at /fz-go.
+# Outer stage (Boat host): build or reuse fazai-ci:latest through scripts/ci.sh,
+# derive a test-only image from it with chromium, nodejs/npm and agent-browser@0.37.1
+# (no host install, no credentials), then run it unprivileged with the repo at /src
+# and the warm Go caches at /fz-go.
 # Inner stage (Arch container): build ./cmd/fazai (integrated browser dispatch),
 # start a private 0700 XDG_RUNTIME_DIR with headless sway (pixman, copied without
 # file capabilities), try nested niri (winit) on that sway and fall back to sway
@@ -37,7 +38,7 @@ script="$dir/extension/testdata/boat-live.sh"
 if [[ -z ${FAZAI_BOAT_BOUND:-} ]]; then
 	command -v timeout >/dev/null || die "timeout isn't installed"
 	export FAZAI_BOAT_BOUND=1
-	exec timeout --signal=TERM --kill-after=10s 1200s bash "$script" "$@"
+	exec timeout --signal=TERM --kill-after=10s 2700s bash "$script" "$@"
 fi
 
 kids=()
@@ -64,7 +65,9 @@ track_pid() { # pid just started; remember its starttime for ownership checks
 }
 
 kid_alive() { # pid; true while the tracked process is still that live process
-	local pid=$1 want=${kid_start[$pid]:-}
+	local pid want
+	pid=$1
+	want=${kid_start[$pid]:-}
 	[[ -n $want ]] || return 1
 	proc_fields "$pid" || return 1
 	[[ $p_start == "$want" && $p_state != Z ]] || return 1
@@ -72,7 +75,10 @@ kid_alive() { # pid; true while the tracked process is still that live process
 }
 
 signal_kid() { # signal, pid; signal only a tracked, still-owned process/group
-	local sig=$1 pid=$2 want=${kid_start[$pid]:-}
+	local sig pid want
+	sig=$1
+	pid=$2
+	want=${kid_start[$pid]:-}
 	[[ -n $want ]] || return 0
 	proc_fields "$pid" || return 0
 	[[ $p_start == "$want" ]] || return 0
@@ -184,7 +190,7 @@ if [[ ${FAZAI_BOAT_INNER:-} == 1 ]]; then
 	t_build=$SECONDS
 	echo "boat-live: building ./cmd/fazai (integrated dispatch)"
 	build_status=0
-	setsid timeout --signal=TERM --kill-after=10s 600s go build -o "$binary" ./cmd/fazai \
+	setsid timeout --signal=TERM --kill-after=10s 1500s go build -o "$binary" ./cmd/fazai \
 		>"$work/build.log" 2>&1 &
 	build_pid=$!
 	track_pid "$build_pid"
@@ -428,11 +434,23 @@ fi
 if ! "${docker[@]}" info >/dev/null 2>&1; then
 	die "docker isn't available (tried docker and sudo docker)"
 fi
-if ! "${docker[@]}" image inspect fazai-ci:latest >/dev/null 2>&1; then
-	die "base image fazai-ci:latest isn't present on this Boat VM"
+base_image=fazai-ci:latest
+if ! "${docker[@]}" image inspect "$base_image" >/dev/null 2>&1; then
+	t_base=$SECONDS
+	echo "boat-live: base image $base_image is missing; building it with scripts/ci.sh"
+	status=0
+	run_tracked setsid timeout --signal=TERM --kill-after=10s 900s \
+		env FAZAI_CI_CONTAINER=1 "$dir/scripts/ci.sh" true || status=$?
+	if ((status != 0)); then
+		die "building base image $base_image with scripts/ci.sh failed (exit $status)"
+	fi
+	echo "boat-live: built $base_image in $((SECONDS - t_base))s"
+fi
+if ! "${docker[@]}" image inspect "$base_image" >/dev/null 2>&1; then
+	die "base image $base_image still isn't present after scripts/ci.sh true"
 fi
 
-image=fazai-ci-browser:latest
+image=fazai-ci-browser:0.37.1
 if ! "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
 	t_img=$SECONDS
 	echo "boat-live: building test-only image $image (chromium, nodejs/npm, agent-browser@0.37.1)"
@@ -441,7 +459,9 @@ if ! "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
 FROM fazai-ci:latest
 RUN pacman -Syu --noconfirm --needed chromium nodejs npm && pacman -Scc --noconfirm
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PUPPETEER_SKIP_DOWNLOAD=1
-RUN npm install -g --no-audit --no-fund agent-browser@0.37.1 && npm cache clean --force
+RUN npm install -g --no-audit --no-fund agent-browser@0.37.1 && \
+    chmod 0755 /usr/lib/node_modules/agent-browser/bin/agent-browser-linux-* && \
+    npm cache clean --force
 DOCKERFILE
 	status=0
 	run_tracked setsid timeout --signal=TERM --kill-after=10s 900s \
@@ -458,7 +478,7 @@ mkdir -p "$HOME/.fz-go"
 echo "boat-live: starting unprivileged test container $cname"
 t_run=$SECONDS
 status=0
-run_tracked setsid timeout --signal=TERM --kill-after=20s 1140s \
+run_tracked setsid timeout --signal=TERM --kill-after=20s 2400s \
 	"${docker[@]}" run --rm -i --init --name "$cname" \
 	--shm-size=1g -v "$dir:/src" -v "$HOME/.fz-go:/fz-go" -w /src \
 	--user "$(id -u):$(id -g)" -e HOME=/tmp -e FAZAI_CI_CONTAINER=1 \

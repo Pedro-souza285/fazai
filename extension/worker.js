@@ -18,5 +18,9 @@ export function startWorker(chromeApi, options = {}) {
 }
 
 if (globalThis.chrome?.runtime?.id) {
-  startWorker(globalThis.chrome);
+  const chromeApi = globalThis.chrome;
+  const wake = () => startWorker(chromeApi);
+  chromeApi.runtime.onStartup?.addListener?.(wake);
+  chromeApi.runtime.onInstalled?.addListener?.(wake);
+  startWorker(chromeApi);
 }
