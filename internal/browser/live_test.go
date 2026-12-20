@@ -32,6 +32,7 @@ const (
 	liveBrowserFlag         = "FAZAI_LIVE_BROWSER"
 	liveAgentBrowserSess    = "p2-web"
 	liveFixtureName         = "fazai phase 2"
+	liveReconnectName       = "fazai reconnected"
 	liveFixtureColor        = "green"
 	liveConnectTimeout      = 90 * time.Second
 	liveReconnectTimeout    = 45 * time.Second
@@ -170,6 +171,10 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 			t.Fatalf("create isolated directory %s: %v", dir, err)
 		}
 	}
+	agentBrowserConfig := filepath.Join(root, "agent-browser.json")
+	if err := os.WriteFile(agentBrowserConfig, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write isolated agent-browser config: %v", err)
+	}
 	namespace := fmt.Sprintf("fazai-live-%d-%d", os.Getpid(), time.Now().UnixNano())
 	env := liveBrowserEnv(os.Environ(), root, socketPath, namespace)
 
@@ -185,7 +190,7 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	chromiumArgs := liveChromiumArgs()
 	t.Logf("Chromium launch args: %s", chromiumArgs)
 
-	liveRequireNoAgentBrowserSession(t, agentBrowser, root, env, liveAgentBrowserSess)
+	liveRequireNoAgentBrowserSession(t, agentBrowser, root, env)
 	// Closing the browser session before server/tempdir cleanups also runs on t.Fatal via defer;
 	// t.Cleanup handles every process the test starts before this point.
 	defer liveCloseAgentBrowser(t, agentBrowser, root, env)
@@ -246,6 +251,9 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if !strings.Contains(plain.Text, nameRef) {
 		t.Fatalf("fill result text = %q, want ref %s", plain.Text, nameRef)
 	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name"); got != liveFixtureName {
+		t.Fatalf("agent-browser get value #name after fill = %q, want %q", got, liveFixtureName)
+	}
 
 	liveCall(t, d1.bridge, firstConn, "select", map[string]any{
 		"snapshot_id": snap1.SnapshotID,
@@ -270,9 +278,16 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 		t.Fatalf("fresh snapshot reused snapshot id %s", snap2.SnapshotID)
 	}
 	_, checkboxStates2 := liveFindRef(t, snap2.Text, "checkbox", "")
-	if gotChecked := strings.Contains(checkboxStates2, "[checked]"); gotChecked == initialChecked {
+	gotChecked := strings.Contains(checkboxStates2, "[checked]")
+	if gotChecked == initialChecked {
 		t.Fatalf("checkbox checked state did not toggle: before=%q after=%q", checkboxStates, checkboxStates2)
 	}
+	rememberState := "unchecked"
+	if gotChecked {
+		rememberState = "checked"
+	}
+	expectedDetails := fmt.Sprintf("Color: %s; Remember: %s", liveFixtureColor, rememberState)
+	nameRef2, _ := liveFindRef(t, snap2.Text, "textbox", "Name")
 	applyRef2, _ := liveFindRef(t, snap2.Text, "button", "Apply")
 
 	liveCall(t, d1.bridge, firstConn, "click", map[string]any{
@@ -301,15 +316,19 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 		t.Fatalf("agent-browser get text #result = %q, want %q", got, expected)
 	}
 	details := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#details")
-	if !strings.Contains(strings.ToLower(details), liveFixtureColor) {
-		t.Fatalf("agent-browser get text #details = %q, want it to show color %q", liveClip(details, 500), liveFixtureColor)
+	if details != expectedDetails {
+		t.Fatalf("agent-browser get text #details = %q, want %q", details, expectedDetails)
 	}
-	t.Logf("agent-browser independently verified #result=%q details=%q", expected, liveClip(details, 200))
+	t.Logf("agent-browser independently verified #result=%q details=%q", expected, details)
 
 	var shot liveScreenshotResult
 	liveCall(t, d1.bridge, firstConn, "screenshot", nil, &shot)
 	liveCheckScreenshot(t, shot, originalTab, fixtureURL)
 
+	nameBeforeStale := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name")
+	if nameBeforeStale != liveFixtureName {
+		t.Fatalf("agent-browser get value #name before stale fill = %q, want %q", nameBeforeStale, liveFixtureName)
+	}
 	staleErr, _ := liveCallError(t, d1.bridge, firstConn, "fill", map[string]any{
 		"snapshot_id": snap1.SnapshotID,
 		"ref":         nameRef,
@@ -321,6 +340,9 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	liveCall(t, d1.bridge, firstConn, "text", nil, &textRes)
 	if !strings.Contains(textRes.Text, expected) {
 		t.Fatalf("stale fill changed the page: %.1000s", textRes.Text)
+	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name"); got != nameBeforeStale {
+		t.Fatalf("stale fill changed #name to %q, want unchanged %q", got, nameBeforeStale)
 	}
 
 	cancelCtx, cancelWait := context.WithCancel(context.Background())
@@ -431,14 +453,6 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if msg := strings.ToLower(oldTokenErr.Error()); !strings.Contains(msg, "stale") && !strings.Contains(msg, "unknown") {
 		t.Fatalf("old token rejection = %v, want stale/unknown token error", oldTokenErr)
 	}
-	oldSnapshotErr, _ := liveCallError(t, d2.bridge, secondConn, "fill", map[string]any{
-		"snapshot_id": snap2.SnapshotID,
-		"ref":         "@e1",
-		"text":        "must not apply",
-	}, liveCommandTimeout)
-	if msg := strings.ToLower(oldSnapshotErr.Error()); !strings.Contains(msg, "snapshot") && !strings.Contains(msg, "stale") {
-		t.Fatalf("old snapshot rejection = %v, want snapshot/stale error", oldSnapshotErr)
-	}
 
 	liveCall(t, d2.bridge, secondConn, "tabs", nil, &tabs)
 	active = liveActiveTab(t, tabs, fixtureURL)
@@ -449,6 +463,22 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	if !strings.Contains(textRes.Text, expected) {
 		t.Fatalf("page state lost across reconnect: %.1000s", textRes.Text)
 	}
+	nameBeforeRejected := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name")
+	if nameBeforeRejected != liveFixtureName {
+		t.Fatalf("agent-browser get value #name after reconnect = %q, want %q", nameBeforeRejected, liveFixtureName)
+	}
+	oldSnapshotErr, _ := liveCallError(t, d2.bridge, secondConn, "fill", map[string]any{
+		"snapshot_id": snap2.SnapshotID,
+		"ref":         nameRef2,
+		"text":        "must not apply",
+	}, liveCommandTimeout)
+	if msg := strings.ToLower(oldSnapshotErr.Error()); !strings.Contains(msg, "snapshot") && !strings.Contains(msg, "stale") {
+		t.Fatalf("old snapshot rejection = %v, want snapshot/stale error", oldSnapshotErr)
+	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name"); got != nameBeforeRejected {
+		t.Fatalf("old snapshot fill changed #name to %q, want unchanged %q", got, nameBeforeRejected)
+	}
+
 	snap3 := liveSnapshot(t, d2.bridge, secondConn, originalTab, fixtureURL)
 	if snap3.SnapshotID == snap2.SnapshotID {
 		t.Fatalf("reconnected snapshot reused old snapshot id %s", snap3.SnapshotID)
@@ -458,8 +488,11 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 	liveCall(t, d2.bridge, secondConn, "fill", map[string]any{
 		"snapshot_id": snap3.SnapshotID,
 		"ref":         nameRef3,
-		"text":        liveFixtureName,
+		"text":        liveReconnectName,
 	}, &plain)
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "value", "#name"); got != liveReconnectName {
+		t.Fatalf("agent-browser get value #name after reconnect fill = %q, want %q", got, liveReconnectName)
+	}
 	liveCall(t, d2.bridge, secondConn, "click", map[string]any{
 		"snapshot_id": snap3.SnapshotID,
 		"ref":         applyRef3,
@@ -471,12 +504,19 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 		"timeout_ms": 5000,
 	}, &waitRes)
 	liveCheckWait(t, waitRes, originalTab, fixtureURL)
-	liveCall(t, d2.bridge, secondConn, "text", nil, &textRes)
-	if !strings.Contains(textRes.Text, expected) {
-		t.Fatalf("page text after reconnect action does not contain %q: %.1000s", expected, textRes.Text)
+	expectedReconnect := "Hello, " + liveReconnectName
+	if expectedReconnect == expected {
+		t.Fatalf("reconnect fixture name did not change the expected result: %q", expected)
 	}
-	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#result"); got != expected {
-		t.Fatalf("agent-browser get text #result after reconnect = %q, want %q", got, expected)
+	liveCall(t, d2.bridge, secondConn, "text", nil, &textRes)
+	if !strings.Contains(textRes.Text, expectedReconnect) {
+		t.Fatalf("page text after reconnect action does not contain %q: %.1000s", expectedReconnect, textRes.Text)
+	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#result"); got != expectedReconnect {
+		t.Fatalf("agent-browser get text #result after reconnect = %q, want %q", got, expectedReconnect)
+	}
+	if got := liveAgentBrowserGet(t, agentBrowser, root, env, "text", "#details"); got != expectedDetails {
+		t.Fatalf("agent-browser get text #details after reconnect = %q, want %q", got, expectedDetails)
 	}
 	t.Logf("live browser bridge test completed in %s", time.Since(testStart).Round(time.Millisecond))
 }
@@ -545,6 +585,7 @@ func liveBrowserEnv(base []string, root, socketPath, namespace string) []string 
 		"FAZAI_SOCKET="+socketPath,
 		"AGENT_BROWSER_NO_XVFB=1",
 		"AGENT_BROWSER_NAMESPACE="+namespace,
+		"AGENT_BROWSER_CONFIG="+filepath.Join(root, "agent-browser.json"),
 	)
 	return env
 }
@@ -636,52 +677,58 @@ func liveRunAgentBrowser(bin, dir string, env []string, timeout time.Duration, a
 	return string(out), err
 }
 
-func liveAgentBrowserSessionNames(bin, dir string, env []string) ([]string, string, error) {
-	out, err := liveRunAgentBrowser(bin, dir, env, liveCommandTimeout, "session", "list")
+type liveSessionState uint8
+
+const (
+	liveSessionUnknown liveSessionState = iota
+	liveSessionActive
+	liveSessionInactive
+)
+
+// liveAgentBrowserSessionState queries session p2-web with the same typed JSON shape used by
+// extension/testdata/live-agent.sh, so JSON is parsed instead of display text.
+func liveAgentBrowserSessionState(bin, dir string, env []string) (liveSessionState, string) {
+	out, err := liveRunAgentBrowser(bin, dir, env, liveCommandTimeout, "--session", liveAgentBrowserSess, "session", "info", "--json")
 	if err != nil {
-		return nil, out, err
+		return liveSessionUnknown, fmt.Sprintf("agent-browser session info failed: %v: %s", err, liveClip(strings.TrimSpace(out), 1000))
 	}
-	var names []string
-	for _, line := range strings.Split(out, "\n") {
-		trimmed := strings.TrimSpace(line)
-		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "->"))
-		if trimmed == "" || strings.HasSuffix(trimmed, ":") || strings.EqualFold(trimmed, "No active sessions") {
-			continue
-		}
-		fields := strings.Fields(trimmed)
-		if len(fields) > 0 {
-			names = append(names, fields[0])
-		}
+	var info struct {
+		Data *struct {
+			Active *bool `json:"active"`
+		} `json:"data"`
 	}
-	return names, out, nil
+	if err := json.Unmarshal([]byte(out), &info); err != nil {
+		return liveSessionUnknown, fmt.Sprintf("decode session info JSON: %v: %.500s", err, strings.TrimSpace(out))
+	}
+	if info.Data == nil || info.Data.Active == nil {
+		return liveSessionUnknown, fmt.Sprintf("session info JSON has no boolean data.active: %.500s", strings.TrimSpace(out))
+	}
+	if *info.Data.Active {
+		return liveSessionActive, out
+	}
+	return liveSessionInactive, out
 }
 
-func liveRequireNoAgentBrowserSession(t *testing.T, bin, dir string, env []string, session string) {
+func liveRequireNoAgentBrowserSession(t *testing.T, bin, dir string, env []string) {
 	t.Helper()
-	names, out, err := liveAgentBrowserSessionNames(bin, dir, env)
-	if err != nil {
-		t.Fatalf("agent-browser session list failed before launch: %v: %s", err, liveClip(strings.TrimSpace(out), 1000))
-	}
-	for _, name := range names {
-		if name == session {
-			t.Fatalf("preexisting agent-browser session %q is active; refusing to launch: %s", session, liveClip(strings.TrimSpace(out), 1000))
-		}
+	state, raw := liveAgentBrowserSessionState(bin, dir, env)
+	switch state {
+	case liveSessionInactive:
+		return
+	case liveSessionActive:
+		t.Fatalf("preexisting agent-browser session %q is active; refusing to launch: %s", liveAgentBrowserSess, liveClip(raw, 1000))
+	default:
+		t.Fatalf("could not inspect agent-browser session %q before launch: %s", liveAgentBrowserSess, raw)
 	}
 }
 
 func liveCloseAgentBrowser(t *testing.T, bin, dir string, env []string) {
 	t.Helper()
-	names, out, listErr := liveAgentBrowserSessionNames(bin, dir, env)
-	if listErr != nil {
-		t.Errorf("agent-browser session list failed before close: %v: %s", listErr, liveClip(strings.TrimSpace(out), 1000))
-	}
-	present := false
-	for _, name := range names {
-		if name == liveAgentBrowserSess {
-			present = true
+	state, raw := liveAgentBrowserSessionState(bin, dir, env)
+	if state != liveSessionInactive {
+		if state == liveSessionUnknown {
+			t.Errorf("could not inspect agent-browser session %q before close: %s", liveAgentBrowserSess, raw)
 		}
-	}
-	if present || listErr != nil {
 		closeOut, closeErr := liveRunAgentBrowser(bin, dir, env, liveCloseTimeout, "--session", liveAgentBrowserSess, "close")
 		if closeErr != nil {
 			t.Errorf("agent-browser close failed: %v: %s", closeErr, liveClip(strings.TrimSpace(closeOut), 1000))
@@ -691,25 +738,20 @@ func liveCloseAgentBrowser(t *testing.T, bin, dir string, env []string) {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		after, afterOut, afterErr := liveAgentBrowserSessionNames(bin, dir, env)
-		if afterErr != nil {
-			t.Errorf("agent-browser session list failed after close: %v: %s", afterErr, liveClip(strings.TrimSpace(afterOut), 1000))
+		state, raw = liveAgentBrowserSessionState(bin, dir, env)
+		switch state {
+		case liveSessionInactive:
 			return
-		}
-		stillPresent := false
-		for _, name := range after {
-			if name == liveAgentBrowserSess {
-				stillPresent = true
+		case liveSessionActive:
+			if time.Now().After(deadline) {
+				t.Errorf("agent-browser session %q is still active after close: %s", liveAgentBrowserSess, liveClip(raw, 1000))
+				return
 			}
-		}
-		if !stillPresent {
+			time.Sleep(250 * time.Millisecond)
+		default:
+			t.Errorf("could not confirm agent-browser session %q closed after close: %s", liveAgentBrowserSess, raw)
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Errorf("agent-browser session %q is still listed after close: %s", liveAgentBrowserSess, liveClip(strings.TrimSpace(afterOut), 1000))
-			return
-		}
-		time.Sleep(250 * time.Millisecond)
 	}
 }
 
