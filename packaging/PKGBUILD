@@ -54,5 +54,9 @@ package() {
   install -Dm644 "$srcdir/fazai/packaging/fazai.service" "$pkgdir/usr/lib/systemd/user/fazai.service"
   install -Dm644 "$srcdir/fazai/packaging/fazai.desktop" "$pkgdir/usr/share/applications/fazai.desktop"
   install -Dm644 "$srcdir/fazai/packaging/niri-binds.kdl" "$pkgdir/usr/share/doc/fazai/niri-binds.kdl"
+  install -Dm644 "$srcdir/fazai/docs/browser.md" "$pkgdir/usr/share/doc/fazai/browser.md"
+  for f in manifest.json worker.js worker-transport.js commands.js snapshot.js content.js; do
+    install -Dm644 "$srcdir/fazai/extension/$f" "$pkgdir/usr/share/fazai/extension/$f"
+  done
   install -Dm644 "$srcdir/fazai/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
