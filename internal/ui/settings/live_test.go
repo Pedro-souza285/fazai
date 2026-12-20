@@ -130,6 +130,7 @@ func TestLiveSettings(t *testing.T) {
 		t.Error("pressed back to the snapshot, the page is still dirty")
 	}
 
+	scrollIntoView(t, w, p, &segment(t, p.effort, "high").Button)
 	c := w.Capture("settings-dark")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Dark.Panel)
 	requireSegment(t, c, p, p.effort, "high", style.Dark)
@@ -274,6 +275,13 @@ func TestLiveSettings(t *testing.T) {
 	if ctl.updates != 3 {
 		t.Errorf("an unparseable duration wrote: %d updates", ctl.updates)
 	}
+	if !p.failure.Visible() || !strings.Contains(p.failure.Text(), "follow-up duration") {
+		t.Fatalf("refusal evidence missing: visible %v text %q", p.failure.Visible(), p.failure.Text())
+	}
+	// The picker makes the Agent card taller than the 500-tall window at the top of the
+	// scroller; bring the effort segment into view by its actual GTK bounds before
+	// measuring it. The header, refusal strip and panel margin stay fixed in view.
+	scrollIntoView(t, w, p, &segment(t, p.effort, "max").Button)
 	c = w.Capture("settings-light")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Light.Panel)
 	requireSegment(t, c, p, p.effort, "max", style.Light)
@@ -324,6 +332,7 @@ func TestLiveSettings(t *testing.T) {
 	if minH, _, _, _ := p.root.Measure(gtk.OrientationVertical, maxPageMinW); minH > p.root.Height() {
 		t.Errorf("page needs %d of height, the window gives %d", minH, p.root.Height())
 	}
+	scrollIntoView(t, w, p, &segment(t, p.effort, "max").Button)
 	c = w.Capture("settings-narrow-light")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Light.Panel)
 	requireSegment(t, c, p, p.effort, "max", style.Light)
@@ -412,6 +421,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if h := p.picker.scroll.Height(); h > pickerListMaxH {
 		t.Errorf("model list is %d tall, want at most %d", h, pickerListMaxH)
 	}
+	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
 	c := w.Capture("settings-picker-dark")
 	requireText(t, c, p, "picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
@@ -837,6 +847,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 			t.Errorf("narrow model row %q %+v overflows page %+v", r.id, b, rb)
 		}
 	}
+	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
 	c = w.Capture("settings-picker-narrow-dark")
 	requireText(t, c, p, "narrow picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "narrow picker catalog status", p.picker.catalogStatus, style.Dark.Base)
@@ -904,6 +915,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	// The picker is sustained at 2x in both light and dark frames.
 	w.Style(style.WindowCSS(true))
 	w.Settle()
+	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
 	c = w.Capture("settings-picker-light")
 	requireText(t, c, p, "light picker setup status", p.picker.setupStatus, style.Light.Base)
 	requireText(t, c, p, "light picker catalog status", p.picker.catalogStatus, style.Light.Base)
@@ -1184,6 +1196,50 @@ func boundsIn(t *testing.T, p *Page, w gtk.Widgetter) desktop.Rect {
 		t.Fatal("widget bounds not computable")
 	}
 	return desktop.Rect{X: float64(b.X()), Y: float64(b.Y()), W: float64(b.Width()), H: float64(b.Height())}
+}
+
+// scrollIntoView scrolls the controls scroller until every target's actual GTK bounds sit
+// inside the visible viewport and the page, with a small margin. It fails the test when a
+// target cannot be brought into view rather than measuring offscreen pixels.
+func scrollIntoView(t *testing.T, w *pagetest.Window, p *Page, targets ...gtk.Widgetter) {
+	t.Helper()
+	w.Settle()
+	sb := boundsIn(t, p, p.scroll)
+	top, bottom := 0.0, 0.0
+	for i, target := range targets {
+		b := boundsIn(t, p, target)
+		if i == 0 || b.Y < top {
+			top = b.Y
+		}
+		if i == 0 || b.Y+b.H > bottom {
+			bottom = b.Y + b.H
+		}
+	}
+	const pad = 8.0
+	viewTop, viewBottom := sb.Y+pad, sb.Y+sb.H-pad
+	delta := 0.0
+	if top < viewTop {
+		delta = top - viewTop
+	}
+	if bottom+delta > viewBottom {
+		delta = bottom - viewBottom
+	}
+	if delta != 0 {
+		adj := p.scroll.VAdjustment()
+		adj.SetValue(adj.Value() + delta)
+		w.Settle()
+	}
+	sb = boundsIn(t, p, p.scroll)
+	rb := boundsIn(t, p, p.root)
+	for _, target := range targets {
+		b := boundsIn(t, p, target)
+		if b.Y < sb.Y || b.Y+b.H > sb.Y+sb.H {
+			t.Errorf("widget bounds %+v are not inside the visible scroller %+v after scrolling", b, sb)
+		}
+		if b.X < rb.X || b.X+b.W > rb.X+rb.W || b.Y < rb.Y || b.Y+b.H > rb.Y+rb.H {
+			t.Errorf("widget bounds %+v are outside the page %+v", b, rb)
+		}
+	}
 }
 
 // panelPoint is inside the panel's left gutter, level with the controls: bare panel fill.
