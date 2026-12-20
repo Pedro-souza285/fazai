@@ -15,6 +15,14 @@ import (
 // followUpPrefix starts the agent-only message sent on Resume; the original request follows.
 const followUpPrefix = "The user is done; continue the task if it still makes sense: "
 
+// The forbidden-tool step is fixed safe text: the backend's tool name, input and output are
+// child-controlled and never reach the history.
+const (
+	forbiddenStepTool  = "forbidden"
+	forbiddenStepTitle = "Blocking a forbidden tool"
+	forbiddenStepError = "Tool access is limited to fazai"
+)
+
 // errStale marks work whose turn or session is no longer current; it is never shown.
 var errStale = errors.New("orchestrator: stale")
 
@@ -117,6 +125,7 @@ type session struct {
 	turns            int
 	fallbackNotice   bool // an adapter already reported its native fallback for this process
 	browserConnected bool // the connection boolean baked into this process's browser guidance
+	forbidden        bool // a forbidden-tool event was already handled for this process
 }
 
 // closeAgent stops a process off the lock; a failure is reported without its diagnostics.
@@ -440,7 +449,7 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 // caused (text, a tool event or admitted call, a step or effect), a pause, cancellation, or a
 // settings change makes the original failure terminal rather than a candidate for replay.
 func (c *Controller) useModelFallback(tr *turn, sub *subturn, s *session, res agent.Result, err error, firstTurn bool) bool {
-	if err == nil || !errors.Is(err, agent.ErrModelUnavailable) || !firstTurn || s == nil {
+	if err == nil || errors.Is(err, agent.ErrForbiddenTool) || !errors.Is(err, agent.ErrModelUnavailable) || !firstTurn || s == nil {
 		return false
 	}
 	c.mu.Lock()
@@ -668,6 +677,8 @@ func (c *Controller) onAgentEvent(tr *turn, sub *subturn, s *session, ev agent.E
 		tr.agentText = true
 		tr.acc.Reset()
 		c.assistantTextLocked(tr, e.ID, e.Text)
+	case agent.ForbiddenTool:
+		c.forbiddenToolLocked(tr, s)
 	case agent.ToolUse:
 		tr.agentTool = true
 	case agent.ModelFallback:
@@ -681,6 +692,38 @@ func (c *Controller) onAgentEvent(tr *turn, sub *subturn, s *session, ev agent.E
 		s.fallbackNotice = true
 		tr.fallbackNotice = true
 		c.noticeLocked(modelFallbackNotice(s.kind, requested, e.Effective))
+	}
+}
+
+// forbiddenToolLocked revokes every capability and admitted call of the live session and
+// records its one safe step for forbidden activity. The event is empty by contract, so the step
+// cannot name or describe what the backend tried to run.
+func (c *Controller) forbiddenToolLocked(tr *turn, s *session) {
+	if c.sess != s || s.revoked || s.active != tr || s.forbidden {
+		return
+	}
+	s.forbidden = true
+	tr.agentTool = true
+	c.revokeLocked()
+
+	var step core.Step
+	c.stepSeqLocked(tr, &step)
+	step.Tool = forbiddenStepTool
+	step.Title = forbiddenStepTitle
+	step.Status = core.StepRunning
+	step.Start = c.now()
+	tr.steps++
+	if !tr.paused {
+		c.setStateLocked(core.StateActing, "")
+	}
+	c.emitLocked(core.Event{Kind: core.EvStepStarted, Step: copyStep(&step)})
+	step.Status = core.StepFailed
+	step.Error = forbiddenStepError
+	step.End = c.now()
+	c.addMessageLocked(core.Message{Role: core.RoleStep, Step: &step})
+	c.emitLocked(core.Event{Kind: core.EvStepFinished, Step: copyStep(&step)})
+	if !tr.paused && c.state == core.StateActing {
+		c.setStateLocked(core.StateThinking, "")
 	}
 }
 
@@ -716,17 +759,25 @@ func (c *Controller) flushTextLocked(tr *turn) {
 func (c *Controller) subEnded(tr *turn, sub *subturn, s *session, res agent.Result, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if s != nil && c.sess == s && (errors.Is(err, agent.ErrClosed) || s.agent.Spent()) {
+	if s != nil && c.sess == s &&
+		(errors.Is(err, agent.ErrClosed) || errors.Is(err, agent.ErrForbiddenTool) || s.agent.Spent()) {
 		c.revokeLocked()
 	}
 	if !c.currentLocked(tr) || tr.sub != sub {
 		return
 	}
+	// A forbidden-tool event is decisive even when the interrupted backend then reports a
+	// cancellation, process loss or success. In particular it must end a paused turn rather
+	// than let Resume continue a security-violating conversation.
+	forbidden := errors.Is(err, agent.ErrForbiddenTool) || (s != nil && s.forbidden)
+	if forbidden {
+		err = agent.ErrForbiddenTool
+	}
 	tr.cost += res.CostUSD
 	if res.Model != "" {
 		tr.model = res.Model
 	}
-	if tr.paused {
+	if tr.paused && !forbidden {
 		return // the turn stays paused until Resume or Cancel
 	}
 	kind := c.settings.Agent
@@ -757,6 +808,8 @@ func agentErrText(kind core.AgentKind, err error) string {
 	var te *agent.TurnError
 	name := agentDisplayName(kind)
 	switch {
+	case errors.Is(err, agent.ErrForbiddenTool):
+		return name + " tried to use a forbidden tool, so fazai stopped it"
 	case errors.As(err, &te):
 		if agent.NormalizeKind(kind) == core.AgentClaude {
 			return te.Error()
