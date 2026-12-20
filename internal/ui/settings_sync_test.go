@@ -382,7 +382,7 @@ func TestAppFailedSettingsUpdateLeavesHostUnchanged(t *testing.T) {
 }
 
 func TestAppSettingsEventsStopAtShutdown(t *testing.T) {
-	r, ctl, stop := startSettingsRig(t, idleStatus())
+	_, ctl, stop := startSettingsRig(t, idleStatus())
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
