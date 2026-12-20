@@ -38,19 +38,25 @@ var (
 type OpenCode struct {
 	proc *rpcProcess
 
-	sessionID string
-	model     string
-	effort    string
-	mode      string
-	tools     *openCodeToolIndex
-	init      Init
+	sessionID      string
+	model          string
+	requestedModel string
+	effort         string
+	mode           string
+	tools          *openCodeToolIndex
+	init           Init
 
 	continuity       []Entry
+	continuityUsed   bool
 	interruptTimeout time.Duration
 
 	selection    openCodeSelection
 	hasSelection bool
 	configFlight *openCodeConfigFlight
+
+	turnSem  chan struct{}
+	tracker  *openCodeToolTracker
+	initSent bool
 
 	nextRequestID atomic.Uint64
 }
@@ -63,8 +69,13 @@ func NewOpenCode(ctx context.Context, opts Options) (*OpenCode, error) {
 }
 
 type openCodePrepareFunc func(context.Context, Options) (*openCodeLaunchSpec, error)
+type openCodeProcessStarter func(context.Context, rpcLaunch) (*rpcProcess, error)
 
 func newOpenCode(ctx context.Context, opts Options, prepare openCodePrepareFunc) (*OpenCode, error) {
+	return newOpenCodeWithProcessStarter(ctx, opts, prepare, startRPCProcess)
+}
+
+func newOpenCodeWithProcessStarter(ctx context.Context, opts Options, prepare openCodePrepareFunc, startProcess openCodeProcessStarter) (*OpenCode, error) {
 	toolIndex, err := newOpenCodeToolIndex(opts.KnownTools)
 	if err != nil {
 		return nil, err
@@ -72,11 +83,14 @@ func newOpenCode(ctx context.Context, opts Options, prepare openCodePrepareFunc)
 	if prepare == nil {
 		return nil, errors.New("agent: no OpenCode launch preparer")
 	}
+	if startProcess == nil {
+		return nil, errors.New("agent: no OpenCode process starter")
+	}
 	spec, err := prepare(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	proc, err := startRPCProcess(ctx, rpcLaunch{
+	proc, err := startProcess(ctx, rpcLaunch{
 		exe:     spec.exe,
 		args:    spec.args,
 		env:     spec.env,
@@ -94,8 +108,11 @@ func newOpenCode(ctx context.Context, opts Options, prepare openCodePrepareFunc)
 		proc:             proc,
 		mode:             "fazai",
 		tools:            toolIndex,
+		requestedModel:   opts.Model,
 		continuity:       append([]Entry(nil), opts.Continuity...),
 		interruptTimeout: interruptTimeout,
+		turnSem:          make(chan struct{}, 1),
+		tracker:          newOpenCodeToolTracker(toolIndex),
 	}
 	if err := s.initialize(ctx, spec, opts); err != nil {
 		proc.fail(err)
@@ -113,6 +130,12 @@ func (s *OpenCode) Spent() bool { return s.proc.Spent() }
 
 // Close closes ACP stdin, then bounds the graceful exit before killing the whole process group.
 func (s *OpenCode) Close() error { return s.proc.Close() }
+
+// Model is the startup-validated effective model selection. It never performs protocol I/O.
+func (s *OpenCode) Model() string { return s.model }
+
+// Effort is the startup-validated effective effort selection. It never performs protocol I/O.
+func (s *OpenCode) Effort() string { return s.effort }
 
 func (s *OpenCode) initialize(ctx context.Context, spec *openCodeLaunchSpec, opts Options) error {
 	var init openCodeInitializeResult
@@ -386,23 +409,27 @@ func (s *OpenCode) admitACPMethod(msg rpcMessage) error {
 	case "available_commands_update":
 		return nil
 	case "config_option_update":
-		if !s.hasSelection {
-			return s.protocolError("agent: OpenCode config update arrived before session configuration")
-		}
-		updated, err := validateOpenCodeConfigOptions(update.ConfigOptions)
-		if err != nil {
-			return s.protocolError("agent: OpenCode config update invalid")
-		}
-		if err := verifyOpenCodeSelectionIsolation(updated); err != nil {
-			return s.protocolError("agent: OpenCode config update violates isolation")
-		}
-		if !s.admittedOpenCodeConfigSelection(updated) {
-			return s.protocolError("agent: OpenCode config update contradicts the validated selection")
-		}
-		return nil
+		return s.admitOpenCodeConfigUpdate(update)
 	default:
 		return s.protocolError("agent: OpenCode sent an unauthorized session update before initialization")
 	}
+}
+
+func (s *OpenCode) admitOpenCodeConfigUpdate(update openCodeSessionUpdate) error {
+	if !s.hasSelection {
+		return s.protocolError("agent: OpenCode config update arrived before session configuration")
+	}
+	updated, err := validateOpenCodeConfigOptions(update.ConfigOptions)
+	if err != nil {
+		return s.protocolError("agent: OpenCode config update invalid")
+	}
+	if err := verifyOpenCodeSelectionIsolation(updated); err != nil {
+		return s.protocolError("agent: OpenCode config update violates isolation")
+	}
+	if !s.admittedOpenCodeConfigSelection(updated) {
+		return s.protocolError("agent: OpenCode config update contradicts the validated selection")
+	}
+	return nil
 }
 
 func (s *OpenCode) refuseACPClientRequest(msg rpcMessage) {
@@ -615,6 +642,9 @@ type openCodeSessionUpdate struct {
 	ToolCallID    string                 `json:"-"`
 	Name          string                 `json:"-"`
 	Status        string                 `json:"-"`
+	HasTitle      bool                   `json:"-"`
+	MessageID     string                 `json:"-"`
+	Text          string                 `json:"-"`
 	ConfigOptions []openCodeConfigOption `json:"-"`
 }
 
@@ -626,16 +656,37 @@ func decodeOpenCodeSessionUpdate(params json.RawMessage) (openCodeSessionUpdate,
 			ToolCallID        string                 `json:"toolCallId"`
 			Name              string                 `json:"name"`
 			Status            string                 `json:"status"`
+			Title             *string                `json:"title"`
+			MessageID         string                 `json:"messageId"`
+			Content           json.RawMessage        `json:"content"`
 			ConfigOptions     []openCodeConfigOption `json:"configOptions"`
 			AvailableCommands json.RawMessage        `json:"availableCommands"`
+			Used              *float64               `json:"used"`
+			Size              *float64               `json:"size"`
 		} `json:"update"`
 	}
 	if err := json.Unmarshal(params, &wire); err != nil {
 		return openCodeSessionUpdate{}, err
 	}
-	if wire.Update.Kind == "available_commands_update" {
+	var text string
+	switch wire.Update.Kind {
+	case "available_commands_update":
 		if err := validateOpenCodeAvailableCommands(wire.Update.AvailableCommands); err != nil {
 			return openCodeSessionUpdate{}, err
+		}
+	case "agent_message_chunk", "agent_thought_chunk":
+		var content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if len(wire.Update.Content) == 0 || json.Unmarshal(wire.Update.Content, &content) != nil ||
+			wire.Update.MessageID == "" || len(wire.Update.MessageID) > maxOpenCodeMessageIDBytes || content.Type != "text" {
+			return openCodeSessionUpdate{}, errors.New("message chunk identity or content shape is invalid")
+		}
+		text = content.Text
+	case "usage_update":
+		if wire.Update.Used == nil || wire.Update.Size == nil || *wire.Update.Used < 0 || *wire.Update.Size < 0 {
+			return openCodeSessionUpdate{}, errors.New("usage update numbers are invalid")
 		}
 	}
 	return openCodeSessionUpdate{
@@ -644,6 +695,9 @@ func decodeOpenCodeSessionUpdate(params json.RawMessage) (openCodeSessionUpdate,
 		ToolCallID:    wire.Update.ToolCallID,
 		Name:          wire.Update.Name,
 		Status:        wire.Update.Status,
+		HasTitle:      wire.Update.Title != nil,
+		MessageID:     wire.Update.MessageID,
+		Text:          text,
 		ConfigOptions: wire.Update.ConfigOptions,
 	}, nil
 }
@@ -728,18 +782,22 @@ func (i *openCodeToolIndex) canonicalForWire(wire string) (string, bool) {
 }
 
 const (
-	maxOpenCodeTrackedCallsPerTurn = 1024
-	maxOpenCodeToolCallIDBytes     = 256
+	// ACP declares toolCallId unique within a session, so completion tombstones cannot be
+	// reset for a warm turn. The bound retires the session instead of making an old ID
+	// replayable after memory pressure.
+	maxOpenCodeTrackedCallsPerSession = 4096
+	maxOpenCodeToolCallIDBytes        = 256
+	maxOpenCodeMessageIDBytes         = 256
 )
 
 type openCodeTrackedCall struct {
 	wireName       string
 	canonical      string
+	status         string
 	permissionSeen bool
 }
 
-// openCodeToolTracker is the identity map for one Turn, reset before reuse so completed IDs
-// remain replay-proof only within that turn's ordered event stream. It stores no arguments,
+// openCodeToolTracker is the identity map for the whole ACP session. It stores no arguments,
 // results, titles or other payload. Permission identity is accepted once per active call because
 // v2.5's MCP executor performs its one permission assertion before invoking the MCP tool.
 type openCodeToolTracker struct {
@@ -751,12 +809,6 @@ type openCodeToolTracker struct {
 
 func newOpenCodeToolTracker(index *openCodeToolIndex) *openCodeToolTracker {
 	return &openCodeToolTracker{index: index, active: map[string]openCodeTrackedCall{}, completed: map[string]bool{}}
-}
-
-func (t *openCodeToolTracker) reset() {
-	clear(t.active)
-	clear(t.completed)
-	t.started = 0
 }
 
 func (t *openCodeToolTracker) start(id, wireName string) (string, error) {
@@ -773,12 +825,50 @@ func (t *openCodeToolTracker) start(id, wireName string) (string, error) {
 	if _, exists := t.active[id]; exists || t.completed[id] {
 		return "", errors.New("agent: OpenCode duplicate tool call ID")
 	}
-	if t.started >= maxOpenCodeTrackedCallsPerTurn {
-		return "", errors.New("agent: OpenCode tool call identity map is full")
+	if t.started >= maxOpenCodeTrackedCallsPerSession {
+		return "", errOpenCodeToolMapFull
 	}
 	t.started++
-	t.active[id] = openCodeTrackedCall{wireName: wireName, canonical: canonical}
+	t.active[id] = openCodeTrackedCall{wireName: wireName, canonical: canonical, status: "pending"}
 	return canonical, nil
+}
+
+// update validates the state part of a tool_call_update. The exact v2.5 wire is partial:
+// metadata-only updates may omit status, progress repeats in_progress, malformed input can fail
+// before execution, and a local fazai MCP completion is only legitimate after in_progress.
+func (t *openCodeToolTracker) update(id, wireName, status string) error {
+	call, ok := t.active[id]
+	if !ok {
+		return errors.New("agent: OpenCode tool update does not correlate to an active tool call")
+	}
+	if wireName != "" && wireName != call.wireName {
+		return errors.New("agent: OpenCode tool update identity mismatch")
+	}
+	if status == "" {
+		return nil
+	}
+	switch status {
+	case "in_progress":
+		if call.status != "pending" && call.status != "in_progress" {
+			return errors.New("agent: OpenCode tool state transition invalid")
+		}
+		call.status = status
+		t.active[id] = call
+		return nil
+	case "failed":
+		if call.status != "pending" && call.status != "in_progress" {
+			return errors.New("agent: OpenCode tool state transition invalid")
+		}
+	case "completed":
+		if call.status != "in_progress" {
+			return errors.New("agent: OpenCode tool completion before execution")
+		}
+	default:
+		return errors.New("agent: OpenCode tool status invalid")
+	}
+	delete(t.active, id)
+	t.completed[id] = true
+	return nil
 }
 
 func (t *openCodeToolTracker) permission(id, wireName string) (string, error) {
@@ -795,13 +885,4 @@ func (t *openCodeToolTracker) permission(id, wireName string) (string, error) {
 	call.permissionSeen = true
 	t.active[id] = call
 	return call.canonical, nil
-}
-
-func (t *openCodeToolTracker) finish(id string) error {
-	if _, ok := t.active[id]; !ok {
-		return errors.New("agent: OpenCode tool completion does not correlate to an active tool call")
-	}
-	delete(t.active, id)
-	t.completed[id] = true
-	return nil
 }

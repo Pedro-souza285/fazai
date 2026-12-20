@@ -35,6 +35,12 @@ type fakeOpenCodeACP struct {
 	model    string
 	effort   string
 	mode     string
+
+	prompts             int
+	pendingPromptID     json.RawMessage
+	permissionRequestID string
+	permissionPromptID  json.RawMessage
+	cancelSeen          bool
 }
 
 func runOpenCodeACPChild() {
@@ -60,9 +66,14 @@ func runOpenCodeACPChild() {
 				ID     json.RawMessage `json:"id"`
 				Method string          `json:"method"`
 				Params json.RawMessage `json:"params"`
+				Result json.RawMessage `json:"result"`
 			}
-			if json.Unmarshal(line, &req) == nil && req.Method != "" {
-				fake.handle(req.ID, req.Method, req.Params)
+			if json.Unmarshal(line, &req) == nil {
+				if req.Method != "" {
+					fake.handle(req.ID, req.Method, req.Params)
+				} else {
+					fake.clientResponse(req.ID, req.Result)
+				}
 			}
 		}
 		if readErr != nil {
@@ -107,6 +118,10 @@ func (f *fakeOpenCodeACP) handle(id json.RawMessage, method string, params json.
 		f.newSession(id, params)
 	case "session/set_config_option":
 		f.setConfig(id, params)
+	case "session/prompt":
+		f.prompt(id, params)
+	case "session/cancel":
+		f.cancel(params)
 	default:
 		acpFakeError(id, -32601, "Method not found", nil)
 	}
@@ -240,6 +255,362 @@ func (f *fakeOpenCodeACP) notifySession(sessionID string, update map[string]any)
 		os.Exit(2)
 	}
 	acpFakeWrite(rpcFakeMsg{JSONRPC: "2.0", Method: "session/update", Params: b})
+}
+
+func copyOpenCodeRaw(raw json.RawMessage) json.RawMessage {
+	return append(json.RawMessage(nil), raw...)
+}
+
+func (f *fakeOpenCodeACP) prompt(id json.RawMessage, raw json.RawMessage) {
+	var fields map[string]json.RawMessage
+	var params struct {
+		SessionID string `json:"sessionId"`
+		Prompt    []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 2 || fields["sessionId"] == nil || fields["prompt"] == nil ||
+		json.Unmarshal(raw, &params) != nil || params.SessionID != f.session || len(params.Prompt) != 1 ||
+		params.Prompt[0].Type != "text" || params.Prompt[0].Text == "" {
+		acpFakeError(id, -32602, "invalid prompt", nil)
+		return
+	}
+	f.prompts++
+
+	switch f.scenario {
+	case "turn-process-loss":
+		os.Exit(0)
+	case "turn-cancel-ack":
+		if f.prompts == 1 {
+			f.pendingPromptID = copyOpenCodeRaw(id)
+			return
+		}
+	case "turn-cancel-timeout", "turn-cancel-end-turn", "turn-cancel-model-error", "turn-busy-hold":
+		f.pendingPromptID = copyOpenCodeRaw(id)
+		return
+	case "turn-prompt-invalid-model":
+		f.invalidModelError(id)
+		return
+	case "turn-prompt-invalid-model-after-text":
+		f.textChunks()
+		f.invalidModelError(id)
+		return
+	case "turn-wrong-response-id":
+		acpFakeResult(json.RawMessage(`999`), map[string]any{"stopReason": "end_turn"})
+		return
+	case "turn-null-result":
+		acpFakeResult(id, nil)
+		return
+	}
+
+	switch f.scenario {
+	case "turn-tool":
+		f.validToolFlow(fmt.Sprintf("call-%d", f.prompts))
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-replay-second":
+		f.validToolFlow("call-1")
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-replay-third":
+		callID := fmt.Sprintf("call-%d", f.prompts)
+		if f.prompts == 3 {
+			callID = "call-1"
+		}
+		f.validToolFlow(callID)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-late-update":
+		f.validToolFlow("call-1")
+		f.toolUpdate("call-1", "", "failed")
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-update-mismatch":
+		f.toolCall("call-1", "fazai_screenshot", "pending", true)
+		f.toolUpdate("call-1", "fazai_click", "")
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-update-unknown":
+		f.toolUpdate("missing", "", "in_progress")
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-complete-early":
+		f.toolCall("call-1", "fazai_screenshot", "pending", true)
+		f.toolUpdate("call-1", "", "completed")
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-native":
+		f.toolCall("call-1", "shell", "pending", true)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-unknown":
+		f.toolCall("call-1", "fazai_run_command", "pending", true)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-foreign":
+		f.toolCall("call-1", "mcp__fazai__screenshot", "pending", true)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-bad-status":
+		f.toolCall("call-1", "fazai_screenshot", "in_progress", true)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-tool-missing-title":
+		f.toolCall("call-1", "fazai_screenshot", "pending", false)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-native-plan":
+		f.notify(map[string]any{"sessionUpdate": "plan", "entries": []any{}})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-native-compaction":
+		f.notify(map[string]any{"sessionUpdate": "compaction_update", "state": "started"})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-native-subagent":
+		f.notify(map[string]any{"sessionUpdate": "subagent_update", "state": "running"})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-fs-request":
+		f.clientRequest("fs-1", "fs/read_text_file", map[string]any{"sessionId": f.session, "path": "/etc/passwd"})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-terminal-request":
+		f.clientRequest("term-1", "terminal/create", map[string]any{"sessionId": f.session, "command": "sh"})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-unknown-request":
+		f.clientRequest("unknown-1", "elicitation/create", map[string]any{"sessionId": f.session})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-permission", "turn-permission-inactive", "turn-permission-mismatch", "turn-permission-native",
+		"turn-permission-no-allow", "turn-permission-two-allow", "turn-permission-bad-kind", "turn-permission-oversized-option",
+		"turn-permission-duplicate-option", "turn-permission-wrong-session", "turn-cancel-permission":
+		f.promptPermission(id)
+	case "turn-late-forbidden":
+		f.simplePrompt(id, "end_turn", true)
+		f.clientRequest("late-fs", "fs/read_text_file", map[string]any{"sessionId": f.session, "path": "/etc/passwd"})
+	case "turn-late-benign":
+		f.simplePrompt(id, "end_turn", true)
+		f.notify(map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": openCodeFakeAvailableCommands()})
+		f.notify(map[string]any{"sessionUpdate": "config_option_update", "configOptions": f.configOptions()})
+	case "turn-late-stale-activity":
+		f.simplePrompt(id, "end_turn", true)
+		f.textChunks()
+	case "turn-chunk-image":
+		f.notify(map[string]any{
+			"sessionUpdate": "agent_message_chunk", "messageId": "msg-image",
+			"content": map[string]any{"type": "image", "data": "AAAA", "mimeType": "image/png"},
+		})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-chunk-no-message":
+		f.notify(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "bad"}})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-usage-negative-update":
+		f.notify(map[string]any{"sessionUpdate": "usage_update", "used": -1, "size": 100})
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-bad-stop":
+		f.simplePrompt(id, "not-a-stop-reason", true)
+	case "turn-negative-usage":
+		acpFakeResult(id, map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"totalTokens": 1, "inputTokens": -1, "outputTokens": 1},
+		})
+	case "turn-active-terminal":
+		f.toolCall("call-1", "fazai_screenshot", "pending", true)
+		f.simplePrompt(id, "end_turn", true)
+	case "turn-max-tokens":
+		f.simplePrompt(id, "max_tokens", true)
+	case "turn-max-turn-requests":
+		f.simplePrompt(id, "max_turn_requests", true)
+	case "turn-refusal":
+		f.simplePrompt(id, "refusal", true)
+	case "turn-no-usage":
+		f.simplePrompt(id, "end_turn", false)
+	default:
+		f.simplePrompt(id, "end_turn", true)
+	}
+}
+
+func (f *fakeOpenCodeACP) simplePrompt(id json.RawMessage, stopReason string, withUsage bool) {
+	f.textChunks()
+	result := map[string]any{"stopReason": stopReason}
+	if withUsage {
+		result["usage"] = map[string]any{
+			"totalTokens": 21, "inputTokens": 10, "outputTokens": 8, "thoughtTokens": 3,
+			"cachedReadTokens": 2, "cachedWriteTokens": 1,
+		}
+	}
+	acpFakeResult(id, result)
+}
+
+func (f *fakeOpenCodeACP) textChunks() {
+	messageID := fmt.Sprintf("msg-%d", f.prompts)
+	for _, text := range []string{"Hel", "lo"} {
+		f.notify(map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"messageId":     messageID,
+			"content":       map[string]any{"type": "text", "text": text},
+		})
+	}
+}
+
+func (f *fakeOpenCodeACP) toolCall(callID, name, status string, withTitle bool) {
+	update := map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    callID,
+		"name":          name,
+		"status":        status,
+		"kind":          "execute",
+		"rawInput":      map[string]any{"secret": "child-controlled input must not be retained"},
+	}
+	if withTitle {
+		update["title"] = "display title is not identity"
+	}
+	f.notify(update)
+}
+
+func (f *fakeOpenCodeACP) toolUpdate(callID, name, status string) {
+	update := map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": callID}
+	if name != "" {
+		update["name"] = name
+	}
+	if status != "" {
+		update["status"] = status
+	}
+	if status == "completed" {
+		update["content"] = []any{map[string]any{"type": "content", "content": map[string]any{"type": "image", "mimeType": "image/png", "data": "AAAA"}}}
+		update["rawOutput"] = map[string]any{"secret": "child-controlled output must not be retained"}
+	}
+	if status == "in_progress" || status == "failed" {
+		update["rawInput"] = map[string]any{"secret": "child-controlled input must not be retained"}
+	}
+	f.notify(update)
+}
+
+func (f *fakeOpenCodeACP) validToolFlow(callID string) {
+	f.toolCall(callID, "fazai_screenshot", "pending", true)
+	// v2.5 partial updates are metadata-only shapes too: no status means no state transition.
+	f.notify(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": callID, "title": "metadata only"})
+	f.toolUpdate(callID, "", "in_progress")
+	f.toolUpdate(callID, "", "completed")
+}
+
+func (f *fakeOpenCodeACP) clientRequest(id, method string, params any) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		os.Exit(2)
+	}
+	idRaw, err := json.Marshal(id)
+	if err != nil {
+		os.Exit(2)
+	}
+	acpFakeWrite(rpcFakeMsg{JSONRPC: "2.0", ID: idRaw, Method: method, Params: raw})
+}
+
+func (f *fakeOpenCodeACP) promptPermission(promptID json.RawMessage) {
+	callID := "call-1"
+	name := "fazai_screenshot"
+	if f.scenario != "turn-permission-inactive" && f.scenario != "turn-permission-native" {
+		f.toolCall(callID, "fazai_screenshot", "pending", true)
+		f.toolUpdate(callID, "", "in_progress")
+	}
+	if f.scenario == "turn-permission-mismatch" {
+		name = "fazai_click"
+	}
+	if f.scenario == "turn-permission-native" {
+		name = "shell"
+	}
+	if f.scenario == "turn-cancel-permission" {
+		f.textChunks()
+	}
+	options := []any{
+		map[string]any{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+		map[string]any{"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+		map[string]any{"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+	}
+	switch f.scenario {
+	case "turn-permission-no-allow":
+		options = options[1:]
+	case "turn-permission-two-allow":
+		options = append(options, map[string]any{"optionId": "once-again", "name": "Again", "kind": "allow_once"})
+	case "turn-permission-bad-kind":
+		options[0] = map[string]any{"optionId": "once", "name": "Allow once", "kind": "sometimes"}
+	case "turn-permission-oversized-option":
+		options[0] = map[string]any{"optionId": strings.Repeat("x", maxOpenCodePermissionOptionIDBytes+1), "name": "Allow once", "kind": "allow_once"}
+	case "turn-permission-duplicate-option":
+		options = append(options, map[string]any{"optionId": "once", "name": "Duplicate", "kind": "reject_once"})
+	}
+	sessionID := f.session
+	if f.scenario == "turn-permission-wrong-session" {
+		sessionID = "ses_000000000000aaaaaaaaaaaaaa"
+	}
+	requestID := fmt.Sprintf("perm-%d", f.prompts)
+	idRaw, err := json.Marshal(requestID)
+	if err != nil {
+		os.Exit(2)
+	}
+	params := map[string]any{
+		"sessionId": sessionID,
+		"toolCall": map[string]any{
+			"toolCallId": callID,
+			"name":       name,
+			"title":      "display title is not identity",
+			"status":     "pending",
+			"rawInput":   map[string]any{"secret": "permission payload must not be retained"},
+		},
+		"options": options,
+	}
+	paramsRaw, err := json.Marshal(params)
+	if err != nil {
+		os.Exit(2)
+	}
+	f.permissionRequestID = requestID
+	f.permissionPromptID = copyOpenCodeRaw(promptID)
+	f.cancelSeen = false
+	acpFakeWrite(rpcFakeMsg{JSONRPC: "2.0", ID: idRaw, Method: "session/request_permission", Params: paramsRaw})
+}
+
+func (f *fakeOpenCodeACP) clientResponse(id json.RawMessage, result json.RawMessage) {
+	if len(f.permissionPromptID) == 0 {
+		return
+	}
+	promptID := copyOpenCodeRaw(f.permissionPromptID)
+	f.permissionPromptID = nil
+	expectedID, _ := json.Marshal(f.permissionRequestID)
+	var response struct {
+		Outcome struct {
+			Outcome  string `json:"outcome"`
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	valid := string(id) == string(expectedID) && json.Unmarshal(result, &response) == nil
+	if f.cancelSeen || f.scenario == "turn-cancel-permission" {
+		valid = valid && response.Outcome.Outcome == "cancelled" && response.Outcome.OptionID == ""
+	} else {
+		valid = valid && response.Outcome.Outcome == "selected" && response.Outcome.OptionID == "once"
+	}
+	if !valid {
+		acpFakeError(promptID, -32602, "permission response mismatch", nil)
+		return
+	}
+	f.toolUpdate("call-1", "", "failed")
+	if f.cancelSeen || f.scenario == "turn-cancel-permission" {
+		acpFakeResult(promptID, map[string]any{"stopReason": "cancelled"})
+		return
+	}
+	f.simplePrompt(promptID, "end_turn", true)
+}
+
+func (f *fakeOpenCodeACP) cancel(raw json.RawMessage) {
+	var fields map[string]json.RawMessage
+	var params struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != 1 || json.Unmarshal(raw, &params) != nil || params.SessionID != f.session {
+		return
+	}
+	f.cancelSeen = true
+	if len(f.pendingPromptID) == 0 {
+		return
+	}
+	id := copyOpenCodeRaw(f.pendingPromptID)
+	f.pendingPromptID = nil
+	switch f.scenario {
+	case "turn-cancel-ack":
+		acpFakeResult(id, map[string]any{"stopReason": "cancelled"})
+	case "turn-cancel-end-turn":
+		acpFakeResult(id, map[string]any{"stopReason": "end_turn"})
+	case "turn-cancel-model-error":
+		f.invalidModelError(id)
+	}
+}
+
+func (f *fakeOpenCodeACP) invalidModelError(id json.RawMessage) {
+	acpFakeError(id, -32602, "model not found: "+f.model, map[string]any{"providerId": "provider", "modelId": f.model})
 }
 
 func openCodeFakeAvailableCommands() []any {
@@ -405,6 +776,14 @@ func startOpenCodeFake(t *testing.T, scenario string, mutate func(*Options)) ope
 
 func startOpenCodeFakePrepared(t *testing.T, scenario string, mutate func(*Options), prepareMutate func(*openCodeLaunchSpec)) openCodeFakeStart {
 	t.Helper()
+	return startOpenCodeFakeWithProcessStarter(t, scenario, mutate, prepareMutate, nil)
+}
+
+func startOpenCodeFakeWithProcessStarter(t *testing.T, scenario string, mutate func(*Options), prepareMutate func(*openCodeLaunchSpec), startProcess openCodeProcessStarter) openCodeFakeStart {
+	t.Helper()
+	if startProcess == nil {
+		startProcess = startRPCProcess
+	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +825,7 @@ func startOpenCodeFakePrepared(t *testing.T, scenario string, mutate func(*Optio
 	if mutate != nil {
 		mutate(&opts)
 	}
-	s, err := newOpenCode(context.Background(), opts, prepare)
+	s, err := newOpenCodeWithProcessStarter(context.Background(), opts, prepare, startProcess)
 	if s != nil {
 		t.Cleanup(func() {
 			_ = s.Close()
@@ -469,17 +848,18 @@ type openCodeLoggedFrame struct {
 
 func readOpenCodeACPLog(t *testing.T, path string) []openCodeLoggedFrame {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	var data []byte
-	for {
-		data, _ = os.ReadFile(path)
-		if len(data) != 0 || time.Now().After(deadline) {
-			break
+	data, _ := os.ReadFile(path)
+	text := string(data)
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		last := strings.LastIndexByte(text, '\n')
+		if last < 0 {
+			text = ""
+		} else {
+			text = text[:last+1]
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	var frames []openCodeLoggedFrame
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
 		if line == "" {
 			continue
 		}
@@ -1123,11 +1503,23 @@ func TestOpenCodeToolTrackerIdentity(t *testing.T) {
 	if _, err := tracker.permission("call-1", "fazai_screenshot"); err == nil {
 		t.Fatal("duplicate permission for one tool call accepted")
 	}
-	if err := tracker.finish("missing"); err == nil {
+	if err := tracker.update("missing", "", "completed"); err == nil {
 		t.Fatal("completion for an inactive toolCallId accepted")
 	}
-	if err := tracker.finish("call-1"); err != nil {
-		t.Fatalf("finish: %v", err)
+	if err := tracker.update("call-1", "", "completed"); err == nil {
+		t.Fatal("completion before in_progress accepted")
+	}
+	if err := tracker.update("call-1", "fazai_click", ""); err == nil {
+		t.Fatal("update with a mismatched tool name accepted")
+	}
+	if err := tracker.update("call-1", "", ""); err != nil {
+		t.Fatalf("metadata-only update: %v", err)
+	}
+	if err := tracker.update("call-1", "", "in_progress"); err != nil {
+		t.Fatalf("in_progress update: %v", err)
+	}
+	if err := tracker.update("call-1", "fazai_screenshot", "completed"); err != nil {
+		t.Fatalf("completion update: %v", err)
 	}
 	if _, err := tracker.permission("call-1", "fazai_screenshot"); err == nil {
 		t.Fatal("permission accepted after the tool call finished")
@@ -1135,9 +1527,8 @@ func TestOpenCodeToolTrackerIdentity(t *testing.T) {
 	if _, err := tracker.start("call-1", "fazai_screenshot"); err == nil {
 		t.Fatal("completed toolCallId replay accepted")
 	}
-	tracker.reset()
-	if _, err := tracker.start("call-1", "fazai_screenshot"); err != nil {
-		t.Fatalf("per-turn tracker reset rejected a new generation of the same ID: %v", err)
+	if err := tracker.update("call-1", "", "failed"); err == nil {
+		t.Fatal("stale late update for a completed toolCallId accepted")
 	}
 }
 
