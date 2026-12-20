@@ -78,3 +78,15 @@ var browserMethods = map[string]struct{}{
 	"screenshot": {},
 	"wait":       {},
 }
+
+var mutatingBrowserMethods = map[string]struct{}{
+	"activate": {},
+	"open":     {},
+	"close":    {},
+	"navigate": {},
+	"click":    {},
+	"fill":     {},
+	"select":   {},
+	"press":    {},
+	"scroll":   {},
+}
