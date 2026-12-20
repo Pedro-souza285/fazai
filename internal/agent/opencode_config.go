@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	openCodeAuthCommandTimeout = 15 * time.Second
-	openCodeAuthMaxBytes       = 1 << 20
-	openCodeMCPStartupMS       = 10000
-	openCodeMCPCatalogMS       = 10000
-	openCodeMCPExecutionMS     = 600000
+	openCodeAuthCommandTimeout   = 15 * time.Second
+	openCodeAuthMaxBytes         = 1 << 20
+	openCodeMCPStartupMS         = 10000
+	openCodeMCPCatalogMS         = 10000
+	openCodeMCPExecutionMS       = 600000
+	openCodeGoProviderID         = "opencode-go"
+	openCodeConsoleIntegrationID = "opencode"
 )
 
 var (
@@ -158,13 +160,6 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 	}
 
 	sessionConfigPath := filepath.Join(dirs["config"], "opencode.json")
-	sessionConfig, err := openCodeSessionConfig(mcpExe, dirs["cwd"], opts.Socket, opts.SessionCapability, provider, model, systemPromptWithSuffix(opts.PromptSuffix))
-	if err != nil {
-		return nil, err
-	}
-	if err := writeOpenCodeConfig(sessionConfigPath, sessionConfig); err != nil {
-		return nil, err
-	}
 	// Auth commands use separate global config directories containing no fazai MCP server. Read-only
 	// metadata commands use a config without any integration.connect statement because v2.5 filters
 	// denied integrations from integration.list. The write-capable import config is created only
@@ -208,14 +203,23 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 		}
 		return writeOpenCodeConfig(importConfigPath, importConfig)
 	}
-	exportStage, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], provider, prepareImport)
+	seedResult, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], provider, prepareImport)
 	if err != nil {
-		if exportStage {
-			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], provider, opts.Model, err)
+		if seedResult.exportStage {
+			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], provider, opts.Model, seedResult, err)
 		}
 		return nil, err
 	}
 	if err := verifyOpenCodePrivateDB(privateDB); err != nil {
+		return nil, err
+	}
+	// The session config is written only after credential resolution: provider.use keeps the requested
+	// provider while integration.use names the integration that actually supplies its credential.
+	sessionConfig, err := openCodeSessionConfig(mcpExe, dirs["cwd"], opts.Socket, opts.SessionCapability, provider, seedResult.integrationID, model, systemPromptWithSuffix(opts.PromptSuffix))
+	if err != nil {
+		return nil, err
+	}
+	if err := writeOpenCodeConfig(sessionConfigPath, sessionConfig); err != nil {
 		return nil, err
 	}
 
@@ -382,7 +386,10 @@ func openCodeEnvOverrides(dirs map[string]string, configDir, configFile, dbPath 
 // exceptions for fazai's MCP tools and, when the selected model names one, its provider integration.
 // Permissions independently deny every model tool before allowing that same narrow family, so a
 // native tool or an unexpectedly named MCP tool fails closed even if policy evaluation changes.
-func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, model, prompt string) ([]byte, error) {
+func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, integrationID, model, prompt string) ([]byte, error) {
+	if provider != "" && integrationID == "" {
+		return nil, fmt.Errorf("agent: OpenCode credential integration is unresolved")
+	}
 	permissionRules := []map[string]string{
 		{"action": "*", "resource": "*", "effect": "deny"},
 		{"action": "fazai_*", "resource": "*", "effect": "allow"},
@@ -408,8 +415,8 @@ func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, model, pro
 			map[string]string{"action": "provider.use", "resource": "*", "effect": "deny"},
 			map[string]string{"action": "provider.use", "resource": provider, "effect": "allow"},
 			map[string]string{"action": "integration.use", "resource": "*", "effect": "deny"},
-			map[string]string{"action": "integration.use", "resource": provider, "effect": "allow"},
-			map[string]string{"action": "integration.use", "resource": provider + "#*", "effect": "allow"},
+			map[string]string{"action": "integration.use", "resource": integrationID, "effect": "allow"},
+			map[string]string{"action": "integration.use", "resource": integrationID + "#*", "effect": "allow"},
 		)
 	}
 	mcpServer := map[string]any{
@@ -564,85 +571,116 @@ func prepareOpenCodePrivateDB(path string) error {
 	return verifyOpenCodePrivateDB(path)
 }
 
+type openCodeAuthSeedResult struct {
+	integrationID string
+	sourceList    *openCodeAuthListData
+	sourceListRun bool
+	exportStage   bool
+}
+
 // seedOpenCodeAuth performs the exact V2.5 export/import transfer. The export command reads the
 // source database; the import command reads JSON only from stdin and writes the private database.
 // Stdout and stdin both stay in memory and are bounded by the process runner. Credential buffers
 // are zeroed after use. No command output is included in errors because it can contain raw secrets.
 // exportStage reports that export or export scoping failed, before import could run.
-func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (exportStage bool, err error) {
+func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (openCodeAuthSeedResult, error) {
+	seed := openCodeAuthSeedResult{integrationID: provider, exportStage: true}
 	// v2.5 auth export is not limited to registered integrations: handlers/auth/export.ts writes
 	// client.credential.list unchanged, while integration.list projects only registered integrations.
 	// A modelless transfer therefore first reads the redacted source auth list under the same
-	// isolation and uses its stored key/oauth identities as the visibility oracle. Explicit-provider
-	// exports already resolve that provider as a registered integration through their positional target.
+	// isolation and uses its stored key/oauth identities as the visibility oracle. opencode-go also
+	// needs that redacted metadata because the provider alias and credential integration can differ.
 	var visible *openCodeAuthListData
-	if provider == "" {
+	if provider == "" || provider == openCodeGoProviderID {
+		seed.sourceListRun = true
 		sourceListOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, exportEnv, cwd, nil, "source auth list")
 		if err != nil {
 			zeroBytes(sourceListOut)
-			return true, err
+			return seed, err
 		}
 		parsed, err := parseOpenCodeAuthList(sourceListOut)
 		zeroBytes(sourceListOut)
 		if err != nil {
-			return true, err
+			return seed, err
 		}
 		visible = &parsed
+		seed.sourceList = visible
+	}
+	if provider == openCodeGoProviderID {
+		seed.integrationID = openCodeGoCredentialIntegration(visible)
 	}
 
 	// The optional target reduces how many source credentials enter memory when a provider is
 	// selected. Local scope validation remains mandatory because target resolution is metadata,
 	// not a security boundary, and because modelless sessions intentionally export unscoped.
 	exportArgs := []string{"auth", "export"}
-	if provider != "" {
-		exportArgs = append(exportArgs, provider)
+	if seed.integrationID != "" {
+		exportArgs = append(exportArgs, seed.integrationID)
 	}
 	exportArgs = append(exportArgs, "--standalone", "--log-level", "none")
 	exportOut, err := runOpenCodeCommand(ctx, run, exe, exportArgs, exportEnv, cwd, nil, "auth export")
 	if err != nil {
-		return true, err
+		return seed, err
 	}
-	scoped, metadata, scopeErr := scopeOpenCodeAuthExport(exportOut, provider, visible)
+	scoped, metadata, scopeErr := scopeOpenCodeAuthExport(exportOut, seed.integrationID, visible)
 	zeroBytes(exportOut)
 	if scopeErr != nil {
-		return true, scopeErr
+		return seed, scopeErr
 	}
 	defer zeroBytes(scoped)
+	seed.exportStage = false
 	if prepareImport == nil {
-		return false, fmt.Errorf("agent: no OpenCode auth import configurator")
+		return seed, fmt.Errorf("agent: no OpenCode auth import configurator")
 	}
 	if err := prepareImport(metadata); err != nil {
-		return false, err
+		return seed, err
 	}
-	// v2.5 Console resolves active opencode integration (plugin/provider/opencode.ts load/publish).
-	// ConfigProviderPlugin.integrate binds returned provider aliases (e.g. opencode-go) to
-	// document.integrationID and sourceConnection (config/plugin/provider.ts), and model-resolver.ts
-	// prepare resolves credential from provider.integrationID. OPENCODE_API_KEY is stripped and private
-	// auth-list verification rejects env connections, so Console-discovered opencode-go authenticates via imported stored opencode OAuth.
 	importOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "import", "--standalone", "--log-level", "none"}, importEnv, cwd, scoped, "auth import")
 	zeroBytes(importOut)
 	if err != nil {
-		return false, err
+		return seed, err
 	}
 	listOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, listEnv, cwd, nil, "auth list")
 	if err != nil {
 		zeroBytes(listOut)
-		return false, err
+		return seed, err
 	}
 	verifyErr := verifyOpenCodeAuthList(listOut, metadata)
 	zeroBytes(listOut)
-	return false, verifyErr
+	return seed, verifyErr
+}
+
+// openCodeGoCredentialIntegration chooses the credential integration behind the opencode-go
+// provider. v2.5 ModelsDevPlugin registers catalog opencode-go as its own key/env integration.
+// When an active stored opencode key/oauth connection exists, plugin/provider/opencode.ts load
+// uses it (excluding only external credentials), publish integrates the Console document as
+// integration opencode, ConfigProviderPlugin.integrate writes that integration onto provider
+// aliases, and model-resolver.ts prepare resolves credentials through provider.integrationID.
+// That active Console account therefore outranks a direct Go key. Without one, the catalog's
+// direct Go integration remains the credential scope. Environment connections never count:
+// OPENCODE_API_KEY is outside the session allowlist and is never copied.
+func openCodeGoCredentialIntegration(visible *openCodeAuthListData) string {
+	if visible != nil {
+		for _, credential := range visible.credentials {
+			if credential.integrationID == openCodeConsoleIntegrationID && credential.effective &&
+				(credential.method == "key" || credential.method == "oauth") {
+				return openCodeConsoleIntegrationID
+			}
+		}
+	}
+	return openCodeGoProviderID
 }
 
 // openCodeMissingProviderError returns the final preparation error after an explicit
-// provider/model's scoped export failure. It classifies model unavailability only when a
-// successful redacted source auth-list query proves that the selected integration has no usable
-// key/oauth credential and another integration has a usable stored account. Context, timeout and
-// failed-group-kill export errors stay ordinary without running an extra query. A probe failure
-// keeps the original error, joined with the sanitized typed probe error when cancellation,
-// deadline or a failed group kill occurred so a possibly leaked child is never hidden; generic
-// probe failures, malformed or unknown source schemas and missing logins leave the original error.
-func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, exe string, sourceEnv []string, cwd, provider, requestedModel string, cause error) error {
+// provider/model's scoped export failure. It classifies model unavailability only when
+// redacted source auth-list metadata proves that the resolved credential integration has no
+// usable key/oauth credential and another integration has a usable stored account. Context,
+// timeout and failed-group-kill export errors stay ordinary without running an extra query. A
+// probe failure keeps the original error, joined with the sanitized typed probe error when
+// cancellation, deadline or a failed group kill occurred so a possibly leaked child is never
+// hidden; generic probe failures, malformed or unknown source schemas and missing logins leave
+// the original error.
+func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, exe string, sourceEnv []string, cwd, provider, requestedModel string, seed openCodeAuthSeedResult, cause error) error {
 	if provider == "" || requestedModel == "" || ctx.Err() != nil {
 		return cause
 	}
@@ -653,43 +691,57 @@ func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, 
 	if errors.As(cause, &killErr) {
 		return cause
 	}
-	out, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, sourceEnv, cwd, nil, "source auth list")
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return errors.Join(cause, err)
-		}
-		var probeKillErr *tools.GroupKillError
-		if errors.As(err, &probeKillErr) {
-			return errors.Join(cause, err)
-		}
-		return cause
+	integrationID := seed.integrationID
+	if integrationID == "" {
+		integrationID = provider
 	}
-	defer zeroBytes(out)
+	var parsed openCodeAuthListData
+	if seed.sourceListRun {
+		if seed.sourceList == nil {
+			return cause
+		}
+		parsed = *seed.sourceList
+	} else {
+		out, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, sourceEnv, cwd, nil, "source auth list")
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return errors.Join(cause, err)
+			}
+			var probeKillErr *tools.GroupKillError
+			if errors.As(err, &probeKillErr) {
+				return errors.Join(cause, err)
+			}
+			return cause
+		}
+		var parseErr error
+		parsed, parseErr = parseOpenCodeAuthList(out)
+		zeroBytes(out)
+		if parseErr != nil {
+			return cause
+		}
+	}
 	if ctx.Err() != nil {
 		return errors.Join(cause, ctx.Err())
 	}
-	if !openCodeSourceAuthListProvesMissingProvider(out, provider) {
+	if !openCodeAuthListProvesMissingProvider(parsed, integrationID) {
 		return cause
 	}
-	return &ModelUnavailableError{Model: requestedModel, Err: errors.New("agent: OpenCode model provider isn't available")}
+	reason := fmt.Sprintf("agent: OpenCode provider %s has no stored usable credential for integration %s", provider, integrationID)
+	return &ModelUnavailableError{Model: requestedModel, Err: errors.New(reason)}
 }
 
-// openCodeSourceAuthListProvesMissingProvider validates the redacted V2 source auth-list schema
-// without retaining metadata and reports whether it positively proves that the selected
-// integration has no key/oauth credential while another integration has a usable stored account.
-// Unknown connection types or methods, missing fields and malformed lists never prove absence.
-func openCodeSourceAuthListProvesMissingProvider(data []byte, provider string) bool {
-	parsed, err := parseOpenCodeAuthList(data)
-	if err != nil {
-		return false
-	}
+// openCodeAuthListProvesMissingProvider reports whether validated redacted metadata positively
+// proves that the resolved integration has no key/oauth credential while another integration has
+// a usable stored account. Unknown connection types or methods, missing fields and malformed
+// lists are rejected by parseOpenCodeAuthList before this point and never prove absence.
+func openCodeAuthListProvesMissingProvider(parsed openCodeAuthListData, integrationID string) bool {
 	selectedUsable := false
 	otherUsable := false
 	for _, credential := range parsed.credentials {
 		if credential.method != "key" && credential.method != "oauth" {
 			continue
 		}
-		if credential.integrationID == provider {
+		if credential.integrationID == integrationID {
 			selectedUsable = true
 		} else {
 			otherUsable = true
@@ -776,12 +828,12 @@ func openCodeRunnerCause(err error) error {
 
 // scopeOpenCodeAuthExport validates the exact exported credential envelope and keeps stored
 // account credentials only. External credentials are references to outside secret stores and are
-// never imported. When provider is explicit, entries for every other integration are dropped. A
+// never imported. When a target integration is explicit, entries for every other integration are dropped. A
 // modelless transfer also intersects the export with the redacted source auth list: v2.5 exports
 // every credential row, including rows whose integrations are no longer registered, while only
 // registered integrations can appear in auth list or use a credential. Those invisible rows are
 // dropped before import instead of being copied into the private database.
-func scopeOpenCodeAuthExport(data []byte, provider string, visible *openCodeAuthListData) ([]byte, []openCodeScopedCredential, error) {
+func scopeOpenCodeAuthExport(data []byte, integrationID string, visible *openCodeAuthListData) ([]byte, []openCodeScopedCredential, error) {
 	var entries []json.RawMessage
 	// Every array element is a mutable copy of the export. Scrub all of them, including entries
 	// decoded before a later syntax error, skipped external/other-provider credentials and partially
@@ -827,7 +879,7 @@ func scopeOpenCodeAuthExport(data []byte, provider string, visible *openCodeAuth
 				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
 			}
 		}
-		if valueType == "external" || (provider != "" && meta.integrationID != provider) {
+		if valueType == "external" || (integrationID != "" && meta.integrationID != integrationID) {
 			continue
 		}
 		if visible != nil {
@@ -852,13 +904,18 @@ func scopeOpenCodeAuthExport(data []byte, provider string, visible *openCodeAuth
 	}
 	if visible != nil {
 		for identity := range visibleStored {
+			// A targeted export contains only its integration's credentials, so completeness is
+			// required only within that integration; other visible accounts never enter memory.
+			if integrationID != "" && identity.integrationID != integrationID {
+				continue
+			}
 			if !exportedVisible[identity] {
 				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
 			}
 		}
 	}
 	if len(scoped) == 0 {
-		if provider != "" {
+		if integrationID != "" {
 			return nil, nil, fmt.Errorf("agent: no stored OpenCode login for the selected provider")
 		}
 		return nil, nil, fmt.Errorf("agent: OpenCode isn't logged in: run opencode auth login")

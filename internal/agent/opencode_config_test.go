@@ -28,6 +28,7 @@ const (
 	testOpenCodeLegacyKeySecret = "opencode-legacy-key-secret-never-leak"
 	testOpenCodeOtherKeySecret  = "opencode-other-provider-key-never-leak"
 	testOpenCodeStaleKeySecret  = "opencode-stale-provider-key-never-leak"
+	testOpenCodeGoKeySecret     = "opencode-go-direct-key-secret-never-leak"
 	testOpenCodeHostileConfig   = "opencode-hostile-config-marker-never-appear"
 	testOpenCodeHostilePlugin   = "opencode-hostile-plugin-marker-never-appear"
 	testOpenCodeHostileSkill    = "opencode-hostile-skill-marker-never-appear"
@@ -137,6 +138,7 @@ var testOpenCodeAuthSecrets = []string{
 	testOpenCodeLegacyKeySecret,
 	testOpenCodeOtherKeySecret,
 	testOpenCodeStaleKeySecret,
+	testOpenCodeGoKeySecret,
 }
 
 type openCodeTestFixture struct {
@@ -975,7 +977,7 @@ func TestOpenCodeSessionConfigAuthorizationMatrix(t *testing.T) {
 	// - v2.5 and v2.2.6 packages/schema/src/config/policy.ts: provider.use is a provider ID;
 	//   integration.use is <integration>#<account>, or the bare integration for connectionless use.
 	// - v2.5 packages/core/src/config/plugin/policy.ts removes an MCP server when mcp.use denies its exact name.
-	raw, err := openCodeSessionConfig("/bin/fazai", "/private/cwd", "/run/fazai.sock", "capability", "anthropic", "anthropic/claude", "prompt")
+	raw, err := openCodeSessionConfig("/bin/fazai", "/private/cwd", "/run/fazai.sock", "capability", "anthropic", "anthropic", "anthropic/claude", "prompt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1280,6 +1282,314 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 				t.Errorf("environment connection reached the stored-only private auth list")
 			}
 		}
+	}
+}
+
+func TestPrepareOpenCodeLaunchOpenCodeGoScopesCredentialIntegration(t *testing.T) {
+	consoleSource := `[
+		{"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"env","name":"OPENCODE_API_KEY"}]},
+		{"id":"opencode","name":"OpenCode","connections":[{"type":"credential","id":"cred_opencode_console","label":"Console","method":"oauth"}]},
+		{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"key"}]}
+	]`
+	consoleCredential := `{"id":"cred_opencode_console","integrationID":"opencode","label":"Console","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}`
+	otherCredential := `{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}`
+	directCredential := `{"id":"cred_go_direct","integrationID":"opencode-go","label":"Direct","active":true,"value":{"type":"key","key":"` + testOpenCodeGoKeySecret + `"}}`
+	inactiveConsoleCredential := `{"id":"cred_console_inactive","integrationID":"opencode","label":"Inactive Console","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}`
+	directSource := `[
+		{"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"credential","id":"cred_go_direct","label":"Direct","method":"key"}]},
+		{"id":"opencode","name":"OpenCode","connections":[
+			{"type":"credential","id":"cred_console_external","label":"external","method":"external"},
+			{"type":"credential","id":"cred_console_inactive","label":"Inactive Console","method":"oauth"}
+		]}
+	]`
+	bothSource := `[
+		{"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"credential","id":"cred_go_direct","label":"Direct","method":"key"}]},
+		{"id":"opencode","name":"OpenCode","connections":[{"type":"credential","id":"cred_opencode_console","label":"Console","method":"oauth"}]}
+	]`
+
+	cases := []struct {
+		name              string
+		sourceList        string
+		exportPayload     string
+		wantIntegration   string
+		wantImportedIDs   []string
+		wantAbsentSecrets []string
+	}{
+		{
+			name:              "active Console oauth selects opencode integration",
+			sourceList:        consoleSource,
+			exportPayload:     `[` + consoleCredential + `,` + otherCredential + `]`,
+			wantIntegration:   "opencode",
+			wantImportedIDs:   []string{"cred_opencode_console"},
+			wantAbsentSecrets: []string{testOpenCodeOtherKeySecret},
+		},
+		{
+			name:              "direct Go key is preserved without active usable Console account",
+			sourceList:        directSource,
+			exportPayload:     `[` + directCredential + `,` + inactiveConsoleCredential + `]`,
+			wantIntegration:   "opencode-go",
+			wantImportedIDs:   []string{"cred_go_direct"},
+			wantAbsentSecrets: []string{testOpenCodeRefreshSecret, testOpenCodeAccessSecret},
+		},
+		{
+			name:              "active Console account wins over direct Go key",
+			sourceList:        bothSource,
+			exportPayload:     `[` + directCredential + `,` + consoleCredential + `]`,
+			wantIntegration:   "opencode",
+			wantImportedIDs:   []string{"cred_opencode_console"},
+			wantAbsentSecrets: []string{testOpenCodeGoKeySecret},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpenCodeTestFixture(t)
+			state := newOpenCodeRunnerState()
+			state.sourceDB = f.sourceDB
+			state.sourceListPayload = tc.sourceList
+			state.exportPayload = tc.exportPayload
+			opts := f.options()
+			opts.Model = "opencode-go/muse-ember-1.1"
+			spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			if err != nil {
+				t.Fatalf("prepareOpenCodeLaunch opencode-go: %v", err)
+			}
+			t.Cleanup(func() { _ = spec.cleanup() })
+
+			if len(state.calls) != 5 {
+				t.Fatalf("calls = %d, want version/source list/export/import/private list", len(state.calls))
+			}
+			wantSource := []string{f.exePath, "auth", "list", "--format", "json", "--standalone", "--log-level", "none"}
+			if !reflect.DeepEqual(state.calls[1].argv, wantSource) {
+				t.Errorf("source list argv = %#v, want %#v", state.calls[1].argv, wantSource)
+			}
+			if parseEnv(t, state.calls[1].env)["OPENCODE_DB"] != f.sourceDB {
+				t.Errorf("source list did not use the source DB")
+			}
+			wantExport := []string{f.exePath, "auth", "export", tc.wantIntegration, "--standalone", "--log-level", "none"}
+			if !reflect.DeepEqual(state.calls[2].argv, wantExport) {
+				t.Errorf("export argv = %#v, want resolved integration %#v", state.calls[2].argv, wantExport)
+			}
+
+			var imported []struct {
+				ID            string `json:"id"`
+				IntegrationID string `json:"integrationID"`
+			}
+			if err := json.Unmarshal(state.calls[3].stdinCopy, &imported); err != nil {
+				t.Fatalf("import stdin is not credential JSON: %v", err)
+			}
+			if len(imported) != len(tc.wantImportedIDs) {
+				t.Fatalf("imported credentials = %#v, want exact IDs %#v", imported, tc.wantImportedIDs)
+			}
+			for i, wantID := range tc.wantImportedIDs {
+				if imported[i].ID != wantID || imported[i].IntegrationID != tc.wantIntegration {
+					t.Errorf("imported credential %d = %q/%q, want %q/%q", i, imported[i].ID, imported[i].IntegrationID, wantID, tc.wantIntegration)
+				}
+			}
+			checkNoSecrets(t, "opencode-go import stdin", string(state.calls[3].stdinCopy), tc.wantAbsentSecrets...)
+			requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
+			requireZeroed(t, "auth export stdout", state.exportLive)
+			requireZeroed(t, "auth import stdin", state.calls[3].stdinLive)
+
+			_, cfg, _ := readOpenCodeSessionConfig(t, filepath.Dir(spec.cwd))
+			if cfg.Model != "opencode-go/muse-ember-1.1" {
+				t.Errorf("config model = %q, want requested provider/model preserved", cfg.Model)
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "opencode-go"); got != "allow" {
+				t.Errorf("requested provider.use effect = %q, want allow", got)
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "opencode"); got != "deny" {
+				t.Errorf("unrequested provider.use effect = %q, want deny", got)
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", tc.wantIntegration); got != "allow" {
+				t.Errorf("resolved bare integration.use effect = %q, want allow", got)
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", tc.wantIntegration+"#acct"); got != "allow" {
+				t.Errorf("resolved account integration.use effect = %q, want allow", got)
+			}
+			otherIntegration := "opencode"
+			if tc.wantIntegration == "opencode" {
+				otherIntegration = "opencode-go"
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", otherIntegration); got != "deny" {
+				t.Errorf("unresolved bare integration.use effect = %q, want deny", got)
+			}
+			if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", otherIntegration+"#acct"); got != "deny" {
+				t.Errorf("unresolved account integration.use effect = %q, want deny", got)
+			}
+
+			importPolicies := readOpenCodeAuthPolicies(t, filepath.Join(filepath.Dir(spec.cwd), "auth-import-config", "opencode.json"))
+			var allows []string
+			for _, policy := range importPolicies {
+				if policy.Action == "integration.connect" && policy.Effect == "allow" {
+					allows = append(allows, policy.Resource)
+				}
+			}
+			if !reflect.DeepEqual(allows, []string{tc.wantIntegration}) {
+				t.Errorf("import connect allows = %#v, want exactly %#v", allows, []string{tc.wantIntegration})
+			}
+		})
+	}
+}
+
+func TestPrepareOpenCodeLaunchOpenCodeGoEnvOnlyHasNoStoredLoginTyped(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	state.sourceDB = f.sourceDB
+	state.sourceListPayload = `[
+		{"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"env","name":"OPENCODE_API_KEY"}]},
+		{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"key"}]}
+	]`
+	state.exportPayload = `[{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}]`
+	opts := f.options()
+	opts.Model = "opencode-go/muse-ember-1.1"
+	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	if err == nil {
+		t.Fatal("prepare succeeded, want typed missing-credential error")
+	}
+	if !errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("err = %v, want errors.Is ErrModelUnavailable", err)
+	}
+	var unavailable *ModelUnavailableError
+	if !errors.As(err, &unavailable) {
+		t.Fatalf("err = %v, want *ModelUnavailableError", err)
+	}
+	if unavailable.Model != opts.Model {
+		t.Errorf("ModelUnavailableError.Model = %q, want original %q", unavailable.Model, opts.Model)
+	}
+	for _, want := range []string{"provider opencode-go", "no stored usable credential", "integration opencode-go"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("typed error %q does not contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "OPENCODE_API_KEY") {
+		t.Errorf("typed error %q contains environment metadata", err)
+	}
+	if len(state.calls) != 3 {
+		t.Fatalf("calls = %d, want version/source list/export; classification must reuse redacted metadata", len(state.calls))
+	}
+	wantExport := []string{f.exePath, "auth", "export", "opencode-go", "--standalone", "--log-level", "none"}
+	if !reflect.DeepEqual(state.calls[2].argv, wantExport) {
+		t.Errorf("export argv = %#v, want direct Go integration %#v", state.calls[2].argv, wantExport)
+	}
+	for _, call := range state.calls {
+		if len(call.argv) >= 3 && call.argv[1] == "auth" && call.argv[2] == "import" {
+			t.Fatal("auth import ran without a stored usable credential")
+		}
+	}
+	checkNoSecrets(t, "typed opencode-go error", err.Error(), testOpenCodeAuthSecrets...)
+	requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
+	requireZeroed(t, "auth export stdout", state.exportLive)
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+}
+
+func TestPrepareOpenCodeLaunchOpenCodeGoMalformedSourceListStaysOrdinary(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	state.sourceDB = f.sourceDB
+	state.sourceListPayload = `[{"id":"opencode-go"`
+	opts := f.options()
+	opts.Model = "opencode-go/muse-ember-1.1"
+	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	if err == nil || !strings.Contains(err.Error(), "auth list") {
+		t.Fatalf("err = %v, want malformed source auth list failure", err)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Errorf("malformed source metadata must not match ErrModelUnavailable: %v", err)
+	}
+	if len(state.calls) != 2 {
+		t.Errorf("calls = %d, want version/source list only; export must not start", len(state.calls))
+	}
+	checkNoSecrets(t, "malformed opencode-go source error", err.Error(), testOpenCodeAuthSecrets...)
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+}
+
+func TestPrepareOpenCodeLaunchOpenCodeGoRejectsUnrelatedExportWithoutFallback(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	state.sourceDB = f.sourceDB
+	state.sourceListPayload = `[
+		{"id":"opencode","name":"OpenCode","connections":[{"type":"credential","id":"cred_opencode_console","label":"Console","method":"oauth"}]},
+		{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"key"}]}
+	]`
+	state.exportPayload = `[{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}]`
+	opts := f.options()
+	opts.Model = "opencode-go/muse-ember-1.1"
+	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	if err == nil || !strings.Contains(err.Error(), "does not match source auth metadata") {
+		t.Fatalf("err = %v, want source/export metadata mismatch", err)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Errorf("unrelated export must not silently become a model fallback: %v", err)
+	}
+	if len(state.calls) != 3 {
+		t.Errorf("calls = %d, want version/source list/export only; import must not start", len(state.calls))
+	}
+	checkNoSecrets(t, "unrelated export error", err.Error(), testOpenCodeAuthSecrets...)
+	requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
+	requireZeroed(t, "auth export stdout", state.exportLive)
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+}
+
+func TestPrepareOpenCodeLaunchOpenCodeGoSourceListTypedFailures(t *testing.T) {
+	cases := []struct {
+		name  string
+		cause error
+		check func(error) bool
+	}{
+		{
+			name:  "context canceled",
+			cause: errors.Join(context.Canceled, errors.New("raw "+testOpenCodeSourceMarker)),
+			check: func(err error) bool { return errors.Is(err, context.Canceled) },
+		},
+		{
+			name:  "group kill failure",
+			cause: errors.Join(errors.New("raw "+testOpenCodeSourceMarker), &tools.GroupKillError{Err: errors.New("kill " + testOpenCodeSourceMarker)}),
+			check: func(err error) bool {
+				var killErr *tools.GroupKillError
+				return errors.As(err, &killErr)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpenCodeTestFixture(t)
+			state := newOpenCodeRunnerState()
+			state.sourceDB = f.sourceDB
+			state.sourceListPayload = testOpenCodeSourceOtherUsable
+			baseRun := state.run(t)
+			listAttempts := 0
+			run := func(ctx context.Context, c tools.Cmd) (tools.CmdResult, error) {
+				if isOpenCodeAuthCall(c, "list") && parseEnv(t, c.Env)["OPENCODE_DB"] == f.sourceDB {
+					listAttempts++
+					return tools.CmdResult{Stdout: []byte(testOpenCodeAccessSecret), Stderr: []byte(testOpenCodeRefreshSecret)}, tc.cause
+				}
+				return baseRun(ctx, c)
+			}
+			opts := f.options()
+			opts.Model = "opencode-go/muse-ember-1.1"
+			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, run)
+			if err == nil {
+				t.Fatal("prepare succeeded, want source list failure")
+			}
+			if errors.Is(err, ErrModelUnavailable) {
+				t.Errorf("source list failure %v must not match ErrModelUnavailable", err)
+			}
+			if !tc.check(err) {
+				t.Errorf("err = %v, want original typed failure preserved", err)
+			}
+			if len(state.calls) != 1 {
+				t.Errorf("recorded calls = %d, want version only; failed metadata probe must not export", len(state.calls))
+			}
+			if listAttempts != 1 {
+				t.Errorf("source list attempts = %d, want exactly one; failed metadata must not be retried", listAttempts)
+			}
+			for _, raw := range []string{testOpenCodeSourceMarker, testOpenCodeAccessSecret, testOpenCodeRefreshSecret} {
+				if strings.Contains(err.Error(), raw) {
+					t.Errorf("error %q contains raw metadata or secret %q", err, raw)
+				}
+			}
+			requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+		})
 	}
 }
 
@@ -1731,7 +2041,9 @@ func TestPrepareOpenCodeLaunchCleanupFailureDisablesModelFallback(t *testing.T) 
 	run := func(ctx context.Context, c tools.Cmd) (tools.CmdResult, error) {
 		if len(c.Argv) >= 3 && c.Argv[1] == "auth" && c.Argv[2] == "list" && parseEnv(t, c.Env)["OPENCODE_DB"] == f.sourceDB {
 			root = filepath.Dir(c.Dir)
-			victim := filepath.Join(root, "config")
+			// auth-read-config always holds its opencode.json before the probe runs, unlike the
+			// session config directory which is written only after credential seeding succeeds.
+			victim := filepath.Join(root, "auth-read-config")
 			if err := os.Chmod(victim, 0); err != nil {
 				t.Fatalf("chmod cleanup victim: %v", err)
 			}
@@ -1742,7 +2054,7 @@ func TestPrepareOpenCodeLaunchCleanupFailureDisablesModelFallback(t *testing.T) 
 		if root == "" {
 			return
 		}
-		_ = os.Chmod(filepath.Join(root, "config"), 0o700)
+		_ = os.Chmod(filepath.Join(root, "auth-read-config"), 0o700)
 		_ = os.RemoveAll(root)
 	}
 	t.Cleanup(restore)
@@ -1758,7 +2070,7 @@ func TestPrepareOpenCodeLaunchCleanupFailureDisablesModelFallback(t *testing.T) 
 	if errors.As(err, &unavailable) {
 		t.Fatalf("unproven prepare cleanup retains typed model unavailable: %v", err)
 	}
-	if !strings.Contains(err.Error(), "OpenCode model provider isn't available") {
+	if !strings.Contains(err.Error(), "no stored usable credential") || !strings.Contains(err.Error(), "provider anthropic") {
 		t.Fatalf("prepare error lost safe missing-provider diagnostic: %v", err)
 	}
 	if !strings.Contains(err.Error(), "clean up OpenCode private session") || !errors.Is(err, unix.EACCES) {
