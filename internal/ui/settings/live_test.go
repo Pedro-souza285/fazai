@@ -59,7 +59,7 @@ func claudeModels() []core.ModelInfo {
 // by keyboard with exactly one segment pressed, a refused draft kept across a
 // reopen, a refused controller write, the retry applying once, overlay and HUD edge saved
 // with Enter, the Setup link, notices, a 540 wide page under a very long notice and the
-// close. Five frames are captured across both appearances, each with positive pixel
+// close. Six frames are captured across both appearances, each with positive pixel
 // checks; every other state is asserted on widgets.
 func TestLiveSettings(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
@@ -135,8 +135,8 @@ func TestLiveSettings(t *testing.T) {
 		t.Error("pressed back to the snapshot, the page is still dirty")
 	}
 
-	scrollIntoView(t, w, p, &segment(t, p.effort, "high").Button)
 	agentChoice := &segment(t, p.agent, string(core.AgentClaude)).Button
+	effortChoice := &segment(t, p.effort, "high").Button
 	optionRow := p.picker.rows[0]
 	requireInside(t, p, "agent selector", agentChoice, p.scroll)
 	requireInside(t, p, "default option", p.picker.defaultRow.btn, p.scroll, p.picker.scroll)
@@ -144,10 +144,15 @@ func TestLiveSettings(t *testing.T) {
 	c := w.Capture("settings-dark")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Dark.Panel)
 	requireSegment(t, c, p, p.agent, string(core.AgentClaude), style.Dark)
-	requireSegment(t, c, p, p.effort, "high", style.Dark)
 	requireText(t, c, p, "named model option", optionRow.title, style.Dark.Base)
 	requireButton(t, c, p, "disabled Save", p.save, false) // clean: both disabled
 	requireButton(t, c, p, "disabled Discard", p.discard, false)
+	// Fitting the agent selector and the effort row in one 500-tall scene is impossible once
+	// the model list shows rows; scroll to the effort segment and prove it in its own frame.
+	scrollIntoView(t, w, p, effortChoice)
+	requireInside(t, p, "effort segment", effortChoice, p.scroll)
+	c = w.Capture("settings-effort-dark")
+	requireSegment(t, c, p, p.effort, "high", style.Dark)
 
 	// ---- segments by keyboard: a repeat keeps the one pressed, a switch moves it ----
 	every := string(core.ApproveEverything)
@@ -459,6 +464,15 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if got, want := p.picker.pageLabel.Text(), copybook.SettingsModelsPage(1, 1); got != want {
 		t.Errorf("shrunk catalog page label %q, want %q", got, want)
 	}
+	// An empty returned list still offers the default row with no nil-widget panic.
+	p.st.cat.pending[core.AgentClaude] = true
+	applyModels(p, core.AgentClaude, "")
+	w.Settle()
+	requireRowCount(t, p, 0)
+	if got := p.picker.catalogStatus.Text(); got != copybook.Text(copybook.SettingsModelsNone) {
+		t.Errorf("empty catalog status %q, want %q", got, copybook.Text(copybook.SettingsModelsNone))
+	}
+	requirePickerViewportShowsOption(t, w, p)
 	p.st.cat.pending[core.AgentClaude] = true
 	applyModels(p, core.AgentClaude, "", huge...)
 	w.Settle()
@@ -1216,9 +1230,6 @@ func boundsIn(t *testing.T, p *Page, w gtk.Widgetter) desktop.Rect {
 
 func requirePickerViewportShowsOption(t *testing.T, w *pagetest.Window, p *Page) {
 	t.Helper()
-	if len(p.picker.rows) == 0 {
-		t.Fatal("picker has no model option to show")
-	}
 	if adj := p.picker.scroll.VAdjustment(); adj != nil && adj.Value() != 0 {
 		adj.SetValue(0)
 		w.Settle()
@@ -1227,11 +1238,14 @@ func requirePickerViewportShowsOption(t *testing.T, w *pagetest.Window, p *Page)
 	if h <= 0 || h > pickerListMaxH {
 		t.Errorf("picker scroll viewport is %d tall, want 1..%d", h, pickerListMaxH)
 	}
+	requireInside(t, p, "default model row", p.picker.defaultRow.btn, p.picker.scroll)
+	if len(p.picker.rows) == 0 {
+		return // no returned options: the default row is the whole list
+	}
 	first := p.picker.rows[0]
 	if strings.TrimSpace(first.title.Text()) == "" {
 		t.Errorf("first model option %q has no visible name", first.id)
 	}
-	requireInside(t, p, "default model row", p.picker.defaultRow.btn, p.picker.scroll)
 	requireInside(t, p, "first named model option", first.btn, p.picker.scroll)
 }
 
