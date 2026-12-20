@@ -93,6 +93,7 @@ export default defineConfig({
           { text: 'Using fazai', link: '/using' },
           { text: 'Settings', link: '/settings' },
           { text: 'Command line', link: '/cli' },
+          { text: 'Browser extension', link: '/browser' },
         ],
       },
       {
