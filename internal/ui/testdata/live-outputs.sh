@@ -30,11 +30,12 @@
 #   shell          ./internal/ui/window        ^TestLiveShell$ (the window shell with fake
 #                  pages; at least 4 PNGs)
 #   conversations  ./internal/ui/conversations ^TestLiveConversations$
-#   settings       ./internal/ui/settings      ^TestLiveSettings$
+#   settings       ./internal/ui/settings      ^TestLiveSettings$ and ^TestLiveSettingsPicker$
 #   setup          ./internal/ui/setup         ^TestLiveSetup$
 #   pages          conversations, settings and setup: all three binaries are
 #                  built before the first compositor starts, then each runs in
-#                  a fresh session
+#                  a fresh session (settings runs the page and picker in separate
+#                  processes)
 #   both     canvas then overlay, each in a fresh runtime with all outputs clean.
 # A run where the named test does not pass (including "no tests to run" and
 # skips) fails; the page and window modes also fail when they export no PNG, and the
@@ -415,6 +416,9 @@ case "$mode" in
 		done
 		for page in "${pages[@]}"; do
 			run_test "$page" "./internal/ui/$page" "TestLive${page^}" 1
+			if [[ $page == settings ]]; then
+				run_test settings ./internal/ui/settings TestLiveSettingsPicker 1
+			fi
 		done
 		;;
 	window)

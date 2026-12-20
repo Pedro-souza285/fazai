@@ -21,13 +21,13 @@ func TestPresentHealthy(t *testing.T) {
 		t.Errorf("notes %q, %q on a healthy report; want none", v.compositor, v.doctor)
 	}
 	titles := []copybook.Key{copybook.SetupCheckClaude, copybook.SetupCheckHex, copybook.SetupCheckTakeover,
-		copybook.SetupCheckInput, copybook.SetupCheckCapture, copybook.SetupCheckA11y}
+		copybook.SetupCheckInput, copybook.SetupCheckCapture, copybook.SetupCheckA11y, copybook.SetupCheckBrowser}
 	for i, r := range v.rows {
 		want := rowView{
 			title:    copybook.Text(titles[i]),
 			mark:     markOK,
 			markName: copybook.Text(copybook.SetupMarkOK),
-			optional: i == int(CheckA11y),
+			optional: i == int(CheckA11y) || i == int(CheckBrowser),
 		}
 		if r != want {
 			t.Errorf("row %d = %+v, want %+v", i, r, want)
@@ -67,6 +67,66 @@ func TestPresentFailures(t *testing.T) {
 	if only.rows[CheckA11y].detail != a11y || only.doctor == "" || only.compositor != "" {
 		t.Errorf("optional failure alone: row %+v doctor %q compositor %q; want the reason and the doctor note only",
 			only.rows[CheckA11y], only.doctor, only.compositor)
+	}
+}
+
+// TestPresentBrowser: a disconnected extension is a dash with its reason and the install
+// link; connected, the link goes away with the failure.
+func TestPresentBrowser(t *testing.T) {
+	v := viewOf(core.Health{Browser: "the browser extension isn't connected"})
+	br := v.rows[CheckBrowser]
+	if br.mark != markOptional || !br.optional || !br.link {
+		t.Errorf("browser row = %+v, want an optional dash with the link", br)
+	}
+	if v.summary != copybook.Text(copybook.SetupHealthy) {
+		t.Errorf("summary %q, want healthy: the extension is optional", v.summary)
+	}
+	for i, r := range v.rows {
+		if i != int(CheckBrowser) && r.link {
+			t.Errorf("row %d shows the browser row's link", i)
+		}
+	}
+
+	v = viewOf(core.Health{})
+	if v.rows[CheckBrowser].link {
+		t.Error("a connected extension keeps the install link")
+	}
+}
+
+// TestPresentPending: the agent row after a switch is a ring with no detail and the
+// checking summary — never the healthy claim — while a required failure elsewhere still
+// outranks it with the problems count.
+func TestPresentPending(t *testing.T) {
+	m := NewModel(core.Status{Settings: core.Settings{Agent: core.AgentClaude}})
+	m.SetAgent(core.AgentCodex)
+
+	v := present(m.View())
+	if v.summary != copybook.Text(copybook.SetupChecking) {
+		t.Errorf("summary %q, want %q", v.summary, copybook.Text(copybook.SetupChecking))
+	}
+	r := v.rows[CheckClaude]
+	if r.mark != markUnchecked || r.markName != copybook.Text(copybook.SetupMarkUnchecked) || r.detail != "" {
+		t.Errorf("agent row = %+v, want the unchecked mark and no detail", r)
+	}
+	if r.title != copybook.Text(copybook.AgentNameCodex) {
+		t.Errorf("agent row title %q, want %q", r.title, copybook.Text(copybook.AgentNameCodex))
+	}
+
+	failing := NewModel(core.Status{
+		Health:   core.Health{Hex: "Hex isn't running"},
+		Settings: core.Settings{Agent: core.AgentClaude},
+	})
+	failing.SetAgent(core.AgentCodex)
+	v = present(failing.View())
+	if want := copybook.SetupProblems(1); v.summary != want {
+		t.Errorf("summary %q, want %q: a pending agent never masks a required failure", v.summary, want)
+	}
+
+	fresh := core.Health{Claude: "codex isn't logged in"}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &fresh})
+	v = present(m.View())
+	if v.rows[CheckClaude].mark != markFailed || v.summary == copybook.Text(copybook.SetupChecking) {
+		t.Errorf("after the report: row %+v summary %q, want the failure shown", v.rows[CheckClaude], v.summary)
 	}
 }
 

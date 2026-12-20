@@ -20,6 +20,7 @@ type stubCtl struct {
 	updates  int
 	reads    int
 	statuses int
+	rechecks int
 	health   core.Health
 }
 
@@ -51,6 +52,8 @@ func (c *stubCtl) Status() core.Status {
 	st.Health = c.health
 	return st
 }
+
+func (c *stubCtl) Recheck() { c.rechecks++ }
 
 // seeded is a fully populated snapshot that differs from the defaults in every field the
 // form edits, with the reserved SpeakReplies set.
@@ -223,6 +226,54 @@ func TestFailedSaveThenRetry(t *testing.T) {
 	}
 }
 
+// TestSaveAgentSwitchRechecksOnce: a successful save that changes the effective agent starts
+// one health recheck, because Setup may never be built. Refused, unchanged and same-agent
+// saves never do.
+func TestSaveAgentSwitchRechecksOnce(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.save() // unchanged
+	if ctl.rechecks != 0 {
+		t.Fatalf("unchanged save started %d rechecks", ctl.rechecks)
+	}
+
+	if !s.setAgent(core.AgentCodex) {
+		t.Fatal("agent switch reported no change")
+	}
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed == "" || ctl.rechecks != 0 {
+		t.Fatalf("refused save: failed %q rechecks %d", s.failed, ctl.rechecks)
+	}
+	ctl.fail = nil
+	s.save()
+	if s.failed != "" || !s.saved {
+		t.Fatalf("agent switch save: failed %q saved %v", s.failed, s.saved)
+	}
+	if ctl.rechecks != 1 {
+		t.Fatalf("agent switch started %d rechecks, want 1", ctl.rechecks)
+	}
+
+	s.save() // now unchanged
+	if ctl.rechecks != 1 {
+		t.Errorf("unchanged save started another recheck: %d", ctl.rechecks)
+	}
+	s.form.Effort = "low"
+	s.edited()
+	s.save()
+	if s.failed != "" || ctl.rechecks != 1 {
+		t.Errorf("same-agent save: failed %q rechecks %d, want no recheck", s.failed, ctl.rechecks)
+	}
+	if !s.setAgent(core.AgentClaude) {
+		t.Fatal("switch back reported no change")
+	}
+	s.save()
+	if ctl.rechecks != 2 {
+		t.Errorf("second agent switch started %d total rechecks, want 2", ctl.rechecks)
+	}
+}
+
 // TestCleanDropsStaleFailure: once the drafts are back to the saved settings — edited
 // back, or met by a rebase — the refusal goes, since Save and Discard are off.
 func TestCleanDropsStaleFailure(t *testing.T) {
@@ -389,8 +440,7 @@ func TestCloseIsPermanent(t *testing.T) {
 func TestSettingsCopy(t *testing.T) {
 	keys := []copybook.Key{
 		copybook.SettingsTitle, copybook.SettingsSave, copybook.SettingsDiscard, copybook.SettingsApplied,
-		copybook.SettingsGroupClaude, copybook.SettingsModel, copybook.SettingsModelHint,
-		copybook.SettingsModelPlaceholder, copybook.SettingsEffort, copybook.SettingsEffortHint,
+		copybook.SettingsEffort, copybook.SettingsEffortHint,
 		copybook.SettingsEffortDefault, copybook.SettingsEffortLow, copybook.SettingsEffortMedium,
 		copybook.SettingsEffortHigh, copybook.SettingsEffortXHigh, copybook.SettingsEffortMax,
 		copybook.SettingsGroupApprovals, copybook.SettingsApprovals, copybook.SettingsApprovalsHint,
@@ -418,5 +468,295 @@ func TestSettingsCopy(t *testing.T) {
 	}
 	if got := copybook.SettingsSaveFailed("disk full"); got != "Couldn't save your settings. disk full" {
 		t.Errorf("SettingsSaveFailed = %q", got)
+	}
+}
+
+// TestExternalSettingsRebasesUntouchedKeepsEdits: EvSettings with no payload reads current
+// Settings, moves untouched fields and the untouched agent/model selection, keeps real unsaved
+// edits, writes nothing, clears Applied and drops a refusal once nothing is left to save.
+func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
+	base := core.DefaultSettings()
+	base.Agent = core.AgentClaude
+	base.Model = "claude-opus-4-7"
+	base.HUDEdge = "top"
+	ctl := newStub(t, base)
+	s := &state{ctl: ctl}
+	s.open()
+
+	// A distinct initial save becomes the snapshot; fields in it are no longer unsaved edits.
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	s.save()
+	if !s.saved || ctl.updates != 1 {
+		t.Fatalf("initial save: saved %v updates %d", s.saved, ctl.updates)
+	}
+
+	// These are real unsaved edits: they were made after the save and must survive rebase.
+	s.form.Effort = "max"
+	s.form.Language = "en-US"
+	s.edited()
+
+	elsewhere := ctl.Controller.Settings()
+	elsewhere.Agent = core.AgentCodex
+	elsewhere.Model = "gpt-6.3-astra"
+	elsewhere.HUDEdge = "top" // saved below, but not edited since: it follows the fresh value
+	elsewhere.ContinueWithin = time.Minute
+	elsewhere.SpeakReplies = true
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	reads := ctl.reads
+	if !s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Fatal("EvSettings reported no change")
+	}
+	if ctl.reads != reads+1 {
+		t.Errorf("EvSettings read Settings %d times, want 1", ctl.reads-reads)
+	}
+	// Agent and Model were untouched since the last save, so both follow the fresh snapshot.
+	if s.form.Agent != core.AgentCodex || s.form.Model != "gpt-6.3-astra" {
+		t.Errorf("untouched selection: Agent %q Model %q", s.form.Agent, s.form.Model)
+	}
+	if s.form.ContinueWithin != "1m0s" {
+		t.Errorf("untouched ContinueWithin = %q, want 1m0s", s.form.ContinueWithin)
+	}
+	if s.form.HUDEdge != "top" {
+		t.Errorf("saved-but-untouched HUDEdge = %q, want it to track the fresh settings", s.form.HUDEdge)
+	}
+	// Unsaved edits survive and Applied clears; no write happens on the event.
+	if s.form.Effort != "max" || s.form.Language != "en-US" {
+		t.Errorf("unsaved edits lost: Effort %q Language %q", s.form.Effort, s.form.Language)
+	}
+	if s.saved || ctl.updates != 1 {
+		t.Errorf("EvSettings: saved %v updates %d, want false and 1", s.saved, ctl.updates)
+	}
+
+	// An external change that brings the settings into line with the edits makes the form
+	// clean and drops the stale refusal.
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed == "" {
+		t.Fatal("refused save left no failure")
+	}
+	ctl.fail = nil
+	matching := ctl.Controller.Settings()
+	matching.Effort = "max"
+	matching.Language = "en-US"
+	if err := ctl.Controller.UpdateSettings(matching); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if s.failed != "" || s.dirty() {
+		t.Errorf("after matching EvSettings: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestEvSettingsOwnSaveEchoPreservesApplied: the controller publishes EvSettings for the
+// page's own successful save too. That echo carries no new settings, so it neither clears
+// Applied nor causes a redraw.
+func TestEvSettingsOwnSaveEchoPreservesApplied(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	s.save()
+	if !s.saved {
+		t.Fatal("setup save did not report Applied")
+	}
+	reads := ctl.reads
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("own-save EvSettings echo reported a visible change")
+	}
+	if ctl.reads != reads+1 {
+		t.Errorf("EvSettings read Settings %d times, want 1", ctl.reads-reads)
+	}
+	if !s.saved || s.dirty() || s.failed != "" {
+		t.Errorf("after own-save echo: saved %v dirty %v failed %q", s.saved, s.dirty(), s.failed)
+	}
+}
+
+// TestEvSettingsUnchangedNotificationIgnored: a payload-less notification whose settings are
+// exactly the ones the form already knows is noise, even while drafts or a refusal are shown.
+func TestEvSettingsUnchangedNotificationIgnored(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.Model = "two words"
+	s.edited()
+	s.save()
+	if s.failed == "" {
+		t.Fatal("setup: invalid model save left no failure")
+	}
+	failed := s.failed
+	reads := ctl.reads
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("unchanged EvSettings reported a visible change")
+	}
+	if ctl.reads != reads+1 {
+		t.Errorf("unchanged EvSettings read Settings %d times, want 1", ctl.reads-reads)
+	}
+	if s.failed != failed || !s.dirty() {
+		t.Errorf("unchanged EvSettings disturbed drafts: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestEvSettingsDefaultAgentSpellingIgnored: the empty setting and explicit claude are the
+// same effective agent, so rewriting only that spelling is another unchanged notification.
+func TestEvSettingsDefaultAgentSpellingIgnored(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	s.save()
+	if !s.saved {
+		t.Fatal("setup save did not report Applied")
+	}
+	explicit := ctl.Controller.Settings()
+	explicit.Agent = core.AgentClaude
+	if err := ctl.Controller.UpdateSettings(explicit); err != nil {
+		t.Fatal(err)
+	}
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("default-agent respelling reported a visible change")
+	}
+	if !s.saved {
+		t.Error("default-agent respelling cleared Applied")
+	}
+}
+
+// TestSaveRebasesUntouchedBeforeWrite: save pulls the current snapshot first, so an
+// external change whose EvSettings was missed still moves untouched fields, while the
+// user's deliberate edits (including the coupled agent/model selection) win.
+func TestSaveRebasesUntouchedBeforeWrite(t *testing.T) {
+	base := core.DefaultSettings()
+	base.Agent = core.AgentClaude
+	base.Model = "claude-opus-4-7"
+	base.HUDEdge = "top"
+	base.SpeakReplies = false
+	ctl := newStub(t, base)
+	s := &state{ctl: ctl}
+	s.open()
+
+	// User edits only Effort; the external change switches agent, model and HUD edge.
+	// The untouched selection and edge follow; Effort stays edited.
+	s.form.Effort = "low"
+	s.edited()
+	elsewhere := base
+	elsewhere.Agent = core.AgentCodex
+	elsewhere.Model = "gpt-6.3-astra"
+	elsewhere.HUDEdge = "bottom"
+	elsewhere.SpeakReplies = true
+	if err := ctl.Controller.UpdateSettings(elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	s.save()
+	if s.failed != "" {
+		t.Fatalf("save failed: %s", s.failed)
+	}
+	want := elsewhere
+	want.Effort = "low"
+	if got := ctl.Controller.Settings(); got != want {
+		t.Errorf("saved %+v, want %+v", got, want)
+	}
+
+	// Now the user edits Model; an external agent switch must not pull the draft model
+	// onto the new agent. The edited selection (old agent + chosen model) wins as a unit.
+	s.form.SetModel("gpt-6.2-sol")
+	s.edited()
+	external := ctl.Controller.Settings()
+	external.Agent = core.AgentOpenCode
+	external.Model = "openai/gpt-6-astra"
+	external.HUDEdge = "top"
+	if err := ctl.Controller.UpdateSettings(external); err != nil {
+		t.Fatal(err)
+	}
+	s.save()
+	want = external
+	want.Agent = core.AgentCodex
+	want.Model = "gpt-6.2-sol"
+	if got := ctl.Controller.Settings(); got != want {
+		t.Errorf("after edited selection save: got %+v, want %+v", got, want)
+	}
+}
+
+// TestSaveRebaseCanBecomeClean: if rebasing makes the edited drafts equal the fresh
+// snapshot, save writes nothing and does not report Applied.
+func TestSaveRebaseCanBecomeClean(t *testing.T) {
+	base := core.DefaultSettings()
+	ctl := newStub(t, base)
+	s := &state{ctl: ctl}
+	s.open()
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	fresh := base
+	fresh.HUDEdge = "bottom"
+	if err := ctl.Controller.UpdateSettings(fresh); err != nil {
+		t.Fatal(err)
+	}
+	s.save()
+	if ctl.updates != 0 || s.saved || s.failed != "" || s.dirty() {
+		t.Errorf("after clean rebase save: updates %d saved %v failed %q dirty %v", ctl.updates, s.saved, s.failed, s.dirty())
+	}
+}
+
+// TestAgentStateMethods: draft agent/model edits clear the right things, mark edited and
+// drive effort visibility; after close they are inert.
+func TestAgentStateMethods(t *testing.T) {
+	set := core.DefaultSettings()
+	set.Model = "claude-opus-4-7"
+	ctl := newStub(t, set)
+	s := &state{ctl: ctl}
+	s.open()
+	if s.agent() != core.AgentClaude {
+		t.Errorf("agent() = %q, want claude", s.agent())
+	}
+	if !s.effortVisible() {
+		t.Error("effort hidden for Claude")
+	}
+	if s.setAgent(core.AgentClaude) || s.setAgent("") {
+		t.Error("no-op agent pick reported a change")
+	}
+	if s.setModel("claude-sonnet-4-7") != true || s.setModel("claude-sonnet-4-7") {
+		t.Error("setModel change detection wrong")
+	}
+	if !s.dirty() {
+		t.Error("setModel did not dirty the form")
+	}
+	// Switching to Codex clears the model and still shows effort.
+	if !s.setAgent(core.AgentCodex) {
+		t.Fatal("switch to Codex reported no change")
+	}
+	if s.form.Agent != core.AgentCodex || s.form.Model != "" {
+		t.Errorf("after switch: Agent %q Model %q", s.form.Agent, s.form.Model)
+	}
+	if !s.effortVisible() {
+		t.Error("effort hidden for Codex")
+	}
+	// OpenCode hides effort.
+	if !s.setAgent(core.AgentOpenCode) || s.effortVisible() {
+		t.Error("OpenCode: switch or effort visibility wrong")
+	}
+	s.close()
+	if s.agent() != "" || s.setAgent(core.AgentClaude) || s.setModel("x") || s.effortVisible() {
+		t.Error("closed state methods reported activity")
+	}
+}
+
+// TestEvSettingsAndModelsIgnoredAfterClose: close is permanent for both event kinds.
+func TestEvSettingsAndModelsIgnoredAfterClose(t *testing.T) {
+	ctl := newStub(t, core.DefaultSettings())
+	s := &state{ctl: ctl}
+	s.open()
+	s.close()
+	reads := ctl.reads
+	if s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Error("EvSettings changed closed state")
+	}
+	if s.apply(core.Event{Kind: core.EvModels, Models: &core.ModelList{Agent: core.AgentClaude}}) {
+		t.Error("EvModels changed closed state")
+	}
+	if ctl.reads != reads {
+		t.Errorf("closed EvSettings read Settings %d times", ctl.reads-reads)
 	}
 }

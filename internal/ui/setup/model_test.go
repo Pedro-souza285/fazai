@@ -10,20 +10,23 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/setup"
 )
 
-// wantRows pins each check to its title key and optionality, in the fixed row order shared
-// with `fazai doctor`: Claude, Hex, takeover, virtual input, screen capture, accessibility.
+// wantRows pins each check to its title key and optionality, in the fixed row order: the
+// six shared with `fazai doctor` — agent, Hex, takeover, virtual input, screen capture,
+// accessibility — then the browser extension. The agent row's title is the shared name
+// mapping's, which reuses the doctor's key for Claude.
 var wantRows = []struct {
 	id       setup.CheckID
 	title    copybook.Key
 	optional bool
 	set      func(*core.Health, string)
 }{
-	{setup.CheckClaude, copybook.SetupCheckClaude, false, func(h *core.Health, s string) { h.Claude = s }},
+	{setup.CheckClaude, copybook.AgentName(core.AgentClaude), false, func(h *core.Health, s string) { h.Claude = s }},
 	{setup.CheckHex, copybook.SetupCheckHex, false, func(h *core.Health, s string) { h.Hex = s }},
 	{setup.CheckTakeover, copybook.SetupCheckTakeover, false, func(h *core.Health, s string) { h.Takeover = s }},
 	{setup.CheckInput, copybook.SetupCheckInput, false, func(h *core.Health, s string) { h.Input = s }},
 	{setup.CheckCapture, copybook.SetupCheckCapture, false, func(h *core.Health, s string) { h.Capture = s }},
 	{setup.CheckA11y, copybook.SetupCheckA11y, true, func(h *core.Health, s string) { h.A11y = s }},
+	{setup.CheckBrowser, copybook.SetupCheckBrowser, true, func(h *core.Health, s string) { h.Browser = s }},
 }
 
 func TestHealthy(t *testing.T) {
@@ -169,6 +172,218 @@ func TestApplyIgnores(t *testing.T) {
 	}
 }
 
+// TestAgentRowTitle: the first row is titled by the shared name mapping for the seeded
+// agent, with the empty agent falling back to Claude.
+func TestAgentRowTitle(t *testing.T) {
+	for agent, want := range map[core.AgentKind]copybook.Key{
+		"":                 copybook.SetupCheckClaude,
+		core.AgentClaude:   copybook.SetupCheckClaude,
+		core.AgentCodex:    copybook.AgentNameCodex,
+		core.AgentOpenCode: copybook.AgentNameOpenCode,
+	} {
+		m := setup.NewModel(core.Status{Settings: core.Settings{Agent: agent}})
+		if got := m.View().Rows[setup.CheckClaude].Title; got != want {
+			t.Errorf("agent %q: row title %q, want %q", agent, got, want)
+		}
+	}
+}
+
+// TestAgentSwitch: a changed agent retitles the row and drops the previous agent's health
+// text — the row is neither working nor failed, shows no detail, counts no problem and
+// keeps the page from claiming health until the next report.
+func TestAgentSwitch(t *testing.T) {
+	m := setup.NewModel(core.Status{
+		Health:   core.Health{Claude: "claude isn't logged in"},
+		Settings: core.Settings{Agent: core.AgentClaude},
+	})
+	if !m.SetAgent(core.AgentCodex) {
+		t.Fatal("SetAgent to a different kind reported no change")
+	}
+	v := m.View()
+	r := v.Rows[setup.CheckClaude]
+	if r.Title != copybook.AgentNameCodex {
+		t.Errorf("title %q, want %q", r.Title, copybook.AgentNameCodex)
+	}
+	if !r.Pending || r.OK || r.Detail != "" {
+		t.Errorf("row = %+v, want pending with no detail and no success", r)
+	}
+	if v.Problems != 0 {
+		t.Errorf("a pending check counted as a problem: Problems = %d", v.Problems)
+	}
+	if !v.Checking || v.Healthy {
+		t.Errorf("Checking=%v Healthy=%v, want checking and not healthy: no false success", v.Checking, v.Healthy)
+	}
+	if v.DoctorNote != "" {
+		t.Errorf("DoctorNote = %q on a bare pending check, want none", v.DoctorNote)
+	}
+
+	fresh := core.Health{Claude: "codex isn't logged in"}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &fresh})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if r.Pending || r.OK || r.Detail != "codex isn't logged in" {
+		t.Errorf("after the report: row = %+v, want the new agent's failure verbatim", r)
+	}
+	if v.Checking || v.Healthy || v.Problems != 1 {
+		t.Errorf("after the report: Checking=%v Healthy=%v Problems=%d, want false false 1",
+			v.Checking, v.Healthy, v.Problems)
+	}
+}
+
+// TestAgentSwitchRecovery: the refreshed report can also clear the agent check; the row
+// is a plain working one under the new name.
+func TestAgentSwitchRecovery(t *testing.T) {
+	m := setup.NewModel(core.Status{
+		Health:   core.Health{Claude: "claude isn't logged in"},
+		Settings: core.Settings{Agent: core.AgentClaude},
+	})
+	m.SetAgent(core.AgentOpenCode)
+	fresh := core.Health{}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &fresh})
+	v := m.View()
+	if !v.Healthy || v.Checking {
+		t.Errorf("Healthy=%v Checking=%v, want healthy and done checking", v.Healthy, v.Checking)
+	}
+	if r := v.Rows[setup.CheckClaude]; !r.OK || r.Pending || r.Title != copybook.AgentNameOpenCode {
+		t.Errorf("row = %+v, want a working OpenCode row", r)
+	}
+}
+
+// TestFirstOpenFromUpdatedStatus pins the first Open after an agent change has landed in
+// Status: the snapshot already carries the new agent and the backend's nonempty checking
+// reason, which replaces the old agent's name and health verbatim until the next report.
+func TestFirstOpenFromUpdatedStatus(t *testing.T) {
+	const (
+		old      = "claude isn't logged in. Run claude and log in."
+		checking = "Checking whether Codex is logged in…"
+	)
+	// A page built before the switch showed the old agent's health.
+	if r := setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentClaude},
+		Health:   core.Health{Claude: old},
+	}).View().Rows[setup.CheckClaude]; r.Title != copybook.AgentName(core.AgentClaude) || r.Detail != old {
+		t.Fatalf("old model row = %+v, want %q with the old failure", r, copybook.AgentName(core.AgentClaude))
+	}
+
+	// First Open after the switch seeds from the updated Status: new name, checking reason
+	// verbatim, and no stale failure from the old agent.
+	m := setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentCodex},
+		Health:   core.Health{Claude: checking},
+	})
+	v := m.View()
+	r := v.Rows[setup.CheckClaude]
+	if r.Title != copybook.AgentName(core.AgentCodex) {
+		t.Errorf("first open title %q, want %q", r.Title, copybook.AgentName(core.AgentCodex))
+	}
+	if r.Detail != checking || r.OK {
+		t.Errorf("first open row = %+v, want the literal checking reason %q", r, checking)
+	}
+	if r.Detail == old {
+		t.Error("the old agent's health survived the updated Status")
+	}
+	if v.Checking || v.Healthy || v.Problems != 1 || v.DoctorNote != copybook.SetupDoctorNote {
+		t.Errorf("first open view: Checking=%v Healthy=%v Problems=%d DoctorNote=%q; want the reason counted as a problem",
+			v.Checking, v.Healthy, v.Problems, v.DoctorNote)
+	}
+
+	// The probe's answer replaces the checking reason verbatim, and a later healthy report
+	// expires it.
+	failed := core.Health{Claude: "codex isn't logged in. Run codex login."}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &failed})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if r.Title != copybook.AgentName(core.AgentCodex) || r.Detail != failed.Claude || r.OK || v.Problems != 1 {
+		t.Errorf("after codex report row = %+v Problems=%d, want the failure under Codex", r, v.Problems)
+	}
+	healthy := core.Health{}
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &healthy})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if !r.OK || r.Detail != "" || r.Pending || r.Title != copybook.AgentName(core.AgentCodex) {
+		t.Errorf("after healthy report row = %+v, want a working Codex row with the reason expired", r)
+	}
+	if !v.Healthy || v.Checking || v.Problems != 0 || v.DoctorNote != "" {
+		t.Errorf("after healthy report: Healthy=%v Checking=%v Problems=%d DoctorNote=%q; want healthy with no notes",
+			v.Healthy, v.Checking, v.Problems, v.DoctorNote)
+	}
+
+	// A healthy report can also arrive directly while the checking reason is shown.
+	m = setup.NewModel(core.Status{
+		Settings: core.Settings{Agent: core.AgentOpenCode},
+		Health:   core.Health{Claude: checking},
+	})
+	m.Apply(core.Event{Kind: core.EvHealth, Health: &healthy})
+	v = m.View()
+	r = v.Rows[setup.CheckClaude]
+	if !r.OK || r.Detail != "" || r.Pending || r.Title != copybook.AgentName(core.AgentOpenCode) || !v.Healthy {
+		t.Errorf("checking reason did not expire on a healthy report: row = %+v Healthy=%v", r, v.Healthy)
+	}
+}
+
+// TestAgentUnchanged: the same agent — including "" and "claude", one kind — changes
+// nothing, so no settings write can stale a report it doesn't touch.
+func TestAgentUnchanged(t *testing.T) {
+	for _, pair := range [][2]core.AgentKind{
+		{"", core.AgentClaude},
+		{core.AgentClaude, ""},
+		{core.AgentClaude, core.AgentClaude},
+		{core.AgentCodex, core.AgentCodex},
+	} {
+		seed, write := pair[0], pair[1]
+		m := setup.NewModel(core.Status{
+			Health:   core.Health{Claude: "the agent's own words"},
+			Settings: core.Settings{Agent: seed},
+		})
+		if m.SetAgent(write) {
+			t.Errorf("seed %q write %q: reported a change", seed, write)
+		}
+		if r := m.View().Rows[setup.CheckClaude]; r.Pending || r.Detail != "the agent's own words" {
+			t.Errorf("seed %q write %q: row = %+v, the report went stale for nothing", seed, write, r)
+		}
+	}
+}
+
+// TestPendingKeepsOtherProblems: an unchecked agent never masks a required failure
+// elsewhere — the failure still counts and the diagnostics note still shows.
+func TestPendingKeepsOtherProblems(t *testing.T) {
+	m := setup.NewModel(core.Status{
+		Health:   core.Health{Hex: "Hex isn't running"},
+		Settings: core.Settings{Agent: core.AgentClaude},
+	})
+	m.SetAgent(core.AgentCodex)
+	v := m.View()
+	if v.Problems != 1 || v.Healthy {
+		t.Errorf("Problems=%d Healthy=%v, want 1 and false: Hex still counts", v.Problems, v.Healthy)
+	}
+	if !v.Checking {
+		t.Error("the agent row lost its pending state to another check's failure")
+	}
+	if v.Rows[setup.CheckHex].OK || v.Rows[setup.CheckHex].Detail != "Hex isn't running" {
+		t.Errorf("hex row = %+v, want its failure verbatim", v.Rows[setup.CheckHex])
+	}
+	if v.DoctorNote != copybook.SetupDoctorNote {
+		t.Errorf("DoctorNote = %q, want %q", v.DoctorNote, copybook.SetupDoctorNote)
+	}
+}
+
+// TestBrowserOptional: the browser check is a second optional row — its failure shows
+// verbatim and counts no problem, exactly like the accessibility bus.
+func TestBrowserOptional(t *testing.T) {
+	text := "the browser extension isn't connected. Install it, then check again."
+	v := setup.NewModel(core.Status{Health: core.Health{Browser: text}}).View()
+	r := v.Rows[setup.CheckBrowser]
+	if r.OK || !r.Optional || r.Detail != text {
+		t.Errorf("browser row = %+v, want an optional failure with the text verbatim", r)
+	}
+	if v.Problems != 0 {
+		t.Errorf("an optional browser failure counted: Problems = %d", v.Problems)
+	}
+	if v.DoctorNote != copybook.SetupDoctorNote {
+		t.Errorf("DoctorNote = %q, want %q", v.DoctorNote, copybook.SetupDoctorNote)
+	}
+}
+
 // TestDetailVerbatim pins that health text arrives on the row byte-identical, including the
 // "what is wrong. how to fix it" shape the backend already writes.
 func TestDetailVerbatim(t *testing.T) {
@@ -266,6 +481,11 @@ var englishSetup = map[copybook.Key]string{
 	copybook.SetupCheckInput:     "Virtual input",
 	copybook.SetupCheckCapture:   "Screen capture",
 	copybook.SetupCheckA11y:      "Accessibility bus",
+	copybook.SetupCheckBrowser:   "Browser extension",
+	copybook.SetupBrowserInstall: "Install the browser extension",
+	copybook.SetupBrowserGuide:   "https://nathabonfim59.github.io/fazai/browser",
+	copybook.SetupMarkUnchecked:  "Not checked yet",
+	copybook.SetupChecking:       "Checking the new agent…",
 	copybook.SetupCompositorNote: "Use niri or sway for virtual input and screen capture.",
 	copybook.SetupDoctorNote:     "Run fazai doctor for diagnostics.",
 	copybook.SetupHealthy:        "Everything fazai needs is working.",

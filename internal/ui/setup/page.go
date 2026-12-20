@@ -65,19 +65,32 @@ func (p *Page) Open() {
 	}
 	if p.model == nil {
 		p.model = NewModel(p.ctl.Status())
-		p.render()
+		p.refresh()
 	}
 	p.copied.SetVisible(false)
 }
 
-// Apply takes every event the window routes; only EvHealth after the first Open changes the
-// page, and only when the shown copy changes.
+// Apply takes every event the window routes. EvHealth refreshes the checks; EvSettings
+// re-reads the saved agent, and a changed one turns the agent row unchecked until the
+// next report rather than show the old agent's health under the new name. The recheck
+// that produces that report belongs to the settings save path: the page never probes.
+// Before the first Open nothing is shown, so events change nothing; Open seeds from the
+// one Status snapshot.
 func (p *Page) Apply(ev core.Event) {
-	if p.closed || p.model == nil || ev.Kind != core.EvHealth {
+	if p.closed || p.model == nil {
 		return
 	}
-	p.model.Apply(ev)
-	p.render()
+	switch ev.Kind {
+	case core.EvHealth:
+		p.model.Apply(ev)
+	case core.EvSettings:
+		if !p.model.SetAgent(p.ctl.Settings().Agent) {
+			return
+		}
+	default:
+		return
+	}
+	p.refresh()
 }
 
 // Close releases the page's callbacks for good: buttons stop reaching the controller, marks
@@ -116,25 +129,67 @@ func (p *Page) onCopy() {
 	p.copy.Announce(copybook.Text(copybook.SetupBindsCopied), gtk.AccessibleAnnouncementPriorityMedium)
 }
 
-// render brings the widgets in line with the model, touching nothing when the shown copy is
-// unchanged.
-func (p *Page) render() {
+// refresh runs on Open and on the event path: it resolves the model's view once, records
+// it when it changed, and hands the old and new views to the widget-only paint.
+func (p *Page) refresh() {
 	v := present(p.model.View())
-	if v == p.shown {
+	old := p.shown
+	if v == old {
 		return
 	}
 	p.shown = v
-	p.summary.SetText(v.summary)
 	for i, rv := range v.rows {
-		p.rows[i].show(rv)
+		if old.rows[i] == rv {
+			continue
+		}
+		if old.rows[i].detail != "" && rv.detail == "" {
+			d := p.rows[i].detail
+			d.SelectRegion(0, 0)
+			if d.IsFocus() {
+				p.recheck.GrabFocus()
+			}
+		}
+		if link := p.rows[i].link; link != nil && old.rows[i].link && !rv.link && link.IsFocus() {
+			p.recheck.GrabFocus()
+		}
 	}
-	setNote(p.compositor, v.compositor)
-	setNote(p.doctor, v.doctor)
+	p.paint(old, v)
 }
 
-func setNote(l *gtk.Label, s string) {
+// paint brings the widgets in line with a changed view, touching only fields that differ
+// from what the page showed before.
+func (p *Page) paint(old, v pageView) {
+	if old.summary != v.summary {
+		p.summary.SetText(v.summary)
+	}
+	for i, rv := range v.rows {
+		if old.rows[i] != rv {
+			p.rows[i].show(old.rows[i], rv)
+		}
+	}
+	if old.compositor != v.compositor {
+		setNote(p.compositor, old.compositor, v.compositor)
+	}
+	if old.doctor != v.doctor {
+		setNote(p.doctor, old.doctor, v.doctor)
+	}
+}
+
+// setNote shows, hides or retypes a note from its old and new copy; a hidden note keeps
+// its text cached so a repeated note reappears without a new layout.
+func setNote(l *gtk.Label, old, s string) {
+	if s == "" {
+		l.SetVisible(false)
+		return
+	}
+	if old == "" {
+		if l.Text() != s {
+			l.SetText(s)
+		}
+		l.SetVisible(true)
+		return
+	}
 	l.SetText(s)
-	l.SetVisible(s != "")
 }
 
 func (p *Page) connect(b *gtk.Button, fn func()) {
@@ -185,7 +240,7 @@ func (p *Page) checksSection() *gtk.Box {
 		if i > 0 {
 			card.Append(hairline())
 		}
-		p.rows[i] = newCheckRow()
+		p.rows[i] = newCheckRow(CheckID(i) == CheckBrowser)
 		card.Append(p.rows[i].box)
 	}
 	p.compositor = wrapped("", style.ClassDescription)
@@ -289,15 +344,18 @@ func hairline() *gtk.Separator {
 }
 
 // checkRow is one health check: mark, title, optional tag and the failing check's text.
+// The browser row also carries the install link, shown only while the extension is
+// disconnected.
 type checkRow struct {
 	box    *gtk.Box
 	mark   *mark
 	title  *gtk.Label
 	tag    *gtk.Label
 	detail *gtk.Label
+	link   *gtk.LinkButton // nil except on the browser row
 }
 
-func newCheckRow() *checkRow {
+func newCheckRow(browser bool) *checkRow {
 	r := &checkRow{mark: newMark()}
 	r.title = wrapped("", style.ClassRowTitle)
 	r.title.SetHExpand(true)
@@ -306,6 +364,7 @@ func newCheckRow() *checkRow {
 	r.tag.SetVisible(false)
 	r.detail = selectable(wrapped("", style.ClassDescription))
 	r.detail.SetVisible(false)
+	r.detail.SetCanFocus(false)
 	// The detail's text lines up under the title, past the mark column.
 	r.detail.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
 
@@ -325,6 +384,19 @@ func newCheckRow() *checkRow {
 	inner.SetVExpand(true)
 	inner.Append(line)
 	inner.Append(r.detail)
+	if browser {
+		// A real link: keyboard-focusable, activated with Enter or Space, and announced
+		// in the link role. The window's own button rule fills it like every other
+		// action; the page connects no activate-link handler, so activation opens the
+		// guide in the user's browser.
+		r.link = gtk.NewLinkButtonWithLabel(copybook.Text(copybook.SetupBrowserGuide),
+			copybook.Text(copybook.SetupBrowserInstall))
+		r.link.SetVisible(false)
+		r.link.SetHAlign(gtk.AlignStart)
+		r.link.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
+		r.link.SetMarginBottom(style.Space4)
+		inner.Append(r.link)
+	}
 	r.box.Append(inner)
 	return r
 }
@@ -332,10 +404,43 @@ func newCheckRow() *checkRow {
 // markGap separates the mark column from the row's text.
 const markGap = style.Space12
 
-func (r *checkRow) show(v rowView) {
-	r.title.SetText(v.title)
-	r.tag.SetVisible(v.optional)
-	r.detail.SetText(v.detail)
-	r.detail.SetVisible(v.detail != "")
-	r.mark.set(v.mark, v.markName)
+// show updates a changed row from the row the page showed before. The detail is selectable
+// once from construction: hiding drops its focusability and unmaps it, while its cached
+// text lets the same reason show again without new layout; re-showing restores
+// focusability. Selection clear and focus handoff run earlier in refresh. A title change
+// or pending mark clears the prior agent's text even while hidden.
+func (r *checkRow) show(old, v rowView) {
+	if old.title != v.title {
+		r.title.SetText(v.title)
+	}
+	if old.optional != v.optional {
+		r.tag.SetVisible(v.optional)
+	}
+	if r.link != nil && old.link != v.link {
+		r.link.SetVisible(v.link)
+	}
+	if old.mark != v.mark || old.markName != v.markName {
+		r.mark.set(old.mark, old.markName, v.mark, v.markName)
+	}
+	oldShown, shown := old.detail != "", v.detail != ""
+	switch {
+	case oldShown && !shown:
+		r.detail.SetVisible(false)
+		r.detail.SetCanFocus(false)
+		if (old.title != v.title || v.mark == markUnchecked) && r.detail.Text() != "" {
+			r.detail.SetText("")
+		}
+	case !oldShown && shown:
+		if r.detail.Text() != v.detail {
+			r.detail.SetText(v.detail)
+		}
+		r.detail.SetCanFocus(true)
+		r.detail.SetVisible(true)
+	case shown && old.detail != v.detail:
+		r.detail.SetText(v.detail)
+	case !shown && (old.title != v.title || v.mark == markUnchecked):
+		if r.detail.Text() != "" {
+			r.detail.SetText("")
+		}
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"testing"
 
+	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
@@ -22,12 +23,18 @@ import (
 type liveCtl struct {
 	core.Controller
 	status   core.Status
+	settings core.Settings
 	statuses int
 	rechecks int
+	reads    int // Settings() reads
 }
 
 func (c *liveCtl) Status() core.Status { c.statuses++; return c.status }
 func (c *liveCtl) Recheck()            { c.rechecks++ }
+func (c *liveCtl) Settings() core.Settings {
+	c.reads++
+	return c.settings
+}
 
 // Long fixes, as a backend may phrase them: one unbroken path, and markup-like text that
 // must show literally.
@@ -37,13 +44,24 @@ var liveFailing = core.Health{
 	Takeover: "Can't read the keyboard or mouse at /dev/input/by-path/" +
 		"platform-i8042-serio-0-event-kbd-with-a-very-long-device-name-and-no-spaces. " +
 		"Add yourself to the input group: sudo usermod -aG input $USER, then log in again.",
-	Input: "compositor has no virtual input (<b>zwlr_virtual_pointer_v1</b> & zwp_virtual_keyboard_v1)",
-	A11y:  "accessibility bus unavailable. Install at-spi2-core so fazai can read widget names.",
+	Input:   "compositor has no virtual input (<b>zwlr_virtual_pointer_v1</b> & zwp_virtual_keyboard_v1)",
+	A11y:    "accessibility bus unavailable. Install at-spi2-core so fazai can read widget names.",
+	Browser: "the fazai browser extension isn't connected. Install it in your browser, then check again.",
 }
 
-// TestLiveSetup shows the page with failing checks, at full and narrow width, rechecks to a
-// healthy report, then copies the bindings: dark and light frames at 2x with pixel checks.
+// TestLiveSetup is the page's live suite: the harness's anchored regex matches the parent,
+// so every chapter is a subtest — each with its own page and window on the one private
+// compositor, run in order.
 func TestLiveSetup(t *testing.T) {
+	t.Run("Checks", testLiveChecks)
+	t.Run("Agent", testLiveAgent)
+	t.Run("Browser", testLiveBrowser)
+	t.Run("Updates", testLiveUpdates)
+}
+
+// testLiveChecks shows the page with failing checks, at full and narrow width, rechecks to
+// a healthy report, then copies the bindings: dark and light frames at 2x with pixel checks.
+func testLiveChecks(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 	ctl := &liveCtl{status: core.Status{Health: liveFailing}}
 	p := New(ctl, w.Post)
@@ -191,12 +209,435 @@ func TestLiveSetup(t *testing.T) {
 	}
 }
 
+// testLiveAgent switches the saved agent under an open page: the row retitles and
+// goes unchecked until the next health report, the page never probes itself, and a
+// required failure elsewhere still counts. Dark and light frames at 2x with pixel checks.
+func testLiveAgent(t *testing.T) {
+	w := pagetest.New(t, style.WindowClass)
+	seed := core.Health{
+		Claude: "claude isn't logged in. Run claude and log in.",
+		Hex:    "Hex isn't running. Start Hex.",
+	}
+	ctl := &liveCtl{
+		status:   core.Status{Health: seed, Settings: core.Settings{Agent: core.AgentClaude}},
+		settings: core.Settings{Agent: core.AgentClaude},
+	}
+	p := New(ctl, w.Post)
+	t.Cleanup(p.Close)
+	p.Open()
+	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
+	w.Until("the failing rows", func() bool {
+		return p.rows[CheckHex].detail.Mapped() && p.rows[CheckHex].detail.Height() > 0
+	})
+	if got := p.rows[CheckClaude].title.Text(); got != copybook.Text(copybook.SetupCheckClaude) {
+		t.Fatalf("agent row title %q, want %q", got, copybook.Text(copybook.SetupCheckClaude))
+	}
+
+	// A settings event that doesn't touch the agent reads once and redraws nothing.
+	before := p.shown
+	reads := ctl.reads
+	p.Apply(core.Event{Kind: core.EvSettings})
+	if ctl.reads != reads+1 {
+		t.Errorf("EvSettings caused %d Settings reads, want 1", ctl.reads-reads)
+	}
+	if p.shown != before {
+		t.Error("an unchanged agent redrew the page")
+	}
+
+	// Switch the saved agent: the row retitles and goes unchecked — no stale text, no
+	// false success — and the page never runs a probe itself: the settings save path
+	// owns the one recheck.
+	ctl.settings.Agent = core.AgentCodex
+	p.Apply(core.Event{Kind: core.EvSettings})
+	if ctl.rechecks != 0 {
+		t.Errorf("the page probed %d times on the switch, want none", ctl.rechecks)
+	}
+	ar := p.rows[CheckClaude]
+	if got := ar.title.Text(); got != copybook.Text(copybook.AgentNameCodex) {
+		t.Errorf("agent row title %q, want %q", got, copybook.Text(copybook.AgentNameCodex))
+	}
+	if ar.mark.kind != markUnchecked || ar.detail.Visible() {
+		t.Errorf("agent row mark %d detail visible %v, want the unchecked ring and no detail",
+			ar.mark.kind, ar.detail.Visible())
+	}
+	// Hex still fails: its problem outranks the checking line.
+	if got, want := p.summary.Text(), copybook.SetupProblems(1); got != want {
+		t.Errorf("summary %q, want %q: a pending agent masks no required failure", got, want)
+	}
+	w.Settle()
+	c := w.Capture("setup-pending-dark")
+	requireMark(t, c, p, CheckClaude, style.Dark.Muted, style.Dark)
+	requireMark(t, c, p, CheckHex, style.Dark.Text, style.Dark)
+
+	// The fresh report covers the new agent: its failure lands verbatim under the new name.
+	fresh := core.Health{Claude: "codex isn't logged in. Run codex login.", Hex: seed.Hex}
+	if !w.Post(func() { p.Apply(core.Event{Kind: core.EvHealth, Health: &fresh}) }) {
+		t.Fatal("post refused the health event")
+	}
+	w.Until("the codex failure", func() bool { return p.rows[CheckClaude].detail.Visible() })
+	if got := p.rows[CheckClaude].detail.Text(); got != "codex isn't logged in. Run codex login." {
+		t.Errorf("agent detail %q, want the fresh report verbatim", got)
+	}
+	if p.rows[CheckClaude].mark.kind != markFailed {
+		t.Errorf("agent row mark %d, want %d (failed)", p.rows[CheckClaude].mark.kind, markFailed)
+	}
+	if got, want := p.summary.Text(), copybook.SetupProblems(2); got != want {
+		t.Errorf("summary %q, want %q", got, want)
+	}
+	w.Style(style.WindowCSS(true))
+	w.Settle()
+	c = w.Capture("setup-agent-light")
+	requireMark(t, c, p, CheckClaude, style.Light.Text, style.Light)
+
+	// A recovery under the new agent is a plain working row.
+	recovered := core.Health{}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &recovered})
+	if r := p.rows[CheckClaude]; r.mark.kind != markOK || r.title.Text() != copybook.Text(copybook.AgentNameCodex) {
+		t.Errorf("recovered agent row: mark %d title %q, want a working Codex row", r.mark.kind, r.title.Text())
+	}
+
+	// Close is final: a settings event reaches neither the controller nor the widgets.
+	p.Close()
+	reads = ctl.reads
+	p.Apply(core.Event{Kind: core.EvSettings})
+	if ctl.reads != reads {
+		t.Error("a closed page still reads settings")
+	}
+}
+
+// testLiveBrowser: a disconnected extension shows its reason with the install link —
+// keyboard-focusable, bound to Part W's guide — and a connected one hides it. Activation
+// is proven with the launch suppressed: the test's activate-link handler answers true, so
+// no browser ever opens.
+func testLiveBrowser(t *testing.T) {
+	w := pagetest.New(t, style.WindowClass)
+	ctl := &liveCtl{status: core.Status{Health: core.Health{Browser: liveFailing.Browser}}}
+	p := New(ctl, w.Post)
+	t.Cleanup(p.Close)
+	p.Open()
+	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
+
+	link := p.rows[CheckBrowser].link
+	if link == nil {
+		t.Fatal("the browser row has no install link")
+	}
+	w.Until("the failing rows laid out", func() bool {
+		return p.rows[CheckBrowser].detail.Mapped() && p.rows[CheckBrowser].detail.Height() > 0
+	})
+	scrollTo(t, w, p, link)
+	w.Until("the install link", func() bool { return link.Mapped() && link.Height() > 0 })
+
+	// Only the browser row carries a link.
+	for i, r := range p.rows {
+		if i != int(CheckBrowser) && r.link != nil {
+			t.Errorf("row %d carries a link", i)
+		}
+	}
+	if got, want := link.URI(), copybook.Text(copybook.SetupBrowserGuide); got != want {
+		t.Errorf("link URI %q, want %q", got, want)
+	}
+	if got := link.URI(); got != "https://nathabonfim59.github.io/fazai/browser" {
+		t.Errorf("the approved guide moved: %q", got)
+	}
+	if got, want := link.Label(), copybook.Text(copybook.SetupBrowserInstall); got != want {
+		t.Errorf("link label %q, want %q", got, want)
+	}
+	if !gtk.TestAccessibleHasRole(link, gtk.AccessibleRoleLink) {
+		t.Error("the install link is not announced in the link role")
+	}
+	if !link.GrabFocus() {
+		t.Error("the install link does not take keyboard focus")
+	}
+
+	// Activation reaches activate-link; answering true keeps the launch from happening.
+	activated := 0
+	link.ConnectActivateLink(func() bool { activated++; return true })
+	if !link.Activate() {
+		t.Error("the install link did not activate")
+	}
+	w.Until("the link activation", func() bool { return activated == 1 })
+
+	c := w.Capture("setup-browser-dark")
+	requireNear(t, c, "the install link fill", fill(t, c, &link.Button, p), style.Dark.Button, true)
+	requireText(t, c, "the install link", rect(t, c, link, p), style.Dark.Button)
+
+	w.Style(style.WindowCSS(true))
+	w.Settle()
+	c = w.Capture("setup-browser-light")
+	requireNear(t, c, "the install link fill", fill(t, c, &link.Button, p), style.Light.Button, true)
+	requireText(t, c, "the install link", rect(t, c, link, p), style.Light.Button)
+
+	// A connected extension hides the focused link, hands focus to Check again, and clears
+	// the row.
+	if !link.GrabFocus() || !link.IsFocus() {
+		t.Fatal("install link does not take keyboard focus before recovery")
+	}
+	healthy := core.Health{}
+	if !w.Post(func() { p.Apply(core.Event{Kind: core.EvHealth, Health: &healthy}) }) {
+		t.Fatal("post refused the health event")
+	}
+	w.Until("the connected extension", func() bool { return !link.Visible() })
+	if !p.recheck.IsFocus() {
+		t.Error("hiding the focused install link did not hand focus to Check again")
+	}
+	if r := p.rows[CheckBrowser]; r.mark.kind != markOK || r.detail.Visible() {
+		t.Errorf("connected browser row: mark %d detail visible %v, want a working row",
+			r.mark.kind, r.detail.Visible())
+	}
+}
+
+// testLiveUpdates pins the event-time widget work: initial details are hidden and
+// unselectable, unchanged rows/titles/notes and repeated failure texts do no label work,
+// hidden details keep their cached text but cannot be selected, changed text updates once,
+// and an agent switch clears the prior agent's detail even while hidden.
+func testLiveUpdates(t *testing.T) {
+	w := pagetest.New(t, style.WindowClass)
+	failing := liveFailing
+	failing.Claude = "claude isn't logged in. Run claude login, then press Check again."
+	ctl := &liveCtl{
+		status:   core.Status{Health: failing, Settings: core.Settings{Agent: core.AgentClaude}},
+		settings: core.Settings{Agent: core.AgentClaude},
+	}
+	p := New(ctl, w.Post)
+	t.Cleanup(p.Close)
+	for id := CheckID(0); id < numChecks; id++ {
+		d := p.rows[id].detail
+		_, _, selected := d.SelectionBounds()
+		if d.Visible() || d.Mapped() || selected || d.IsFocus() {
+			t.Errorf("built row %d detail visible=%v mapped=%v selected=%v focused=%v; want hidden, unmapped, unselected and unfocused",
+				id, d.Visible(), d.Mapped(), selected, d.IsFocus())
+		}
+	}
+	p.Open()
+	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
+	w.Until("the failing details laid out", func() bool {
+		return p.rows[CheckClaude].detail.Mapped() && p.rows[CheckBrowser].link.Mapped()
+	})
+
+	// Expected widget copy comes from the model's own presentation, not a mirrored table.
+	view := func(h core.Health) pageView {
+		return present(NewModel(core.Status{Health: h, Settings: ctl.settings}).View())
+	}
+	pendingView := func(agent core.AgentKind) pageView {
+		m := NewModel(core.Status{Settings: core.Settings{Agent: core.AgentClaude}})
+		m.SetAgent(agent)
+		return present(m.View())
+	}
+	checkPage := func(step string, want pageView) {
+		t.Helper()
+		if got := p.summary.Text(); got != want.summary {
+			t.Errorf("%s: summary %q, want %q", step, got, want.summary)
+		}
+		if p.doctor.Visible() != (want.doctor != "") || p.compositor.Visible() != (want.compositor != "") {
+			t.Errorf("%s: note visible doctor=%v compositor=%v, want doctor=%v compositor=%v",
+				step, p.doctor.Visible(), p.compositor.Visible(), want.doctor != "", want.compositor != "")
+		}
+		if want.doctor != "" && p.doctor.Text() != want.doctor {
+			t.Errorf("%s: doctor text %q, want %q", step, p.doctor.Text(), want.doctor)
+		}
+		if want.compositor != "" && p.compositor.Text() != want.compositor {
+			t.Errorf("%s: compositor text %q, want %q", step, p.compositor.Text(), want.compositor)
+		}
+		for id := CheckID(0); id < numChecks; id++ {
+			r, w := p.rows[id], want.rows[id]
+			if got := r.title.Text(); got != w.title {
+				t.Errorf("%s: row %d title %q, want %q", step, id, got, w.title)
+			}
+			if r.tag.Visible() != w.optional {
+				t.Errorf("%s: row %d optional tag visible=%v, want %v", step, id, r.tag.Visible(), w.optional)
+			}
+			if r.detail.Visible() != (w.detail != "") {
+				t.Errorf("%s: row %d detail visible=%v, want %v", step, id, r.detail.Visible(), w.detail != "")
+			}
+			if r.detail.Mapped() != (w.detail != "") {
+				t.Errorf("%s: row %d detail mapped=%v, want %v", step, id, r.detail.Mapped(), w.detail != "")
+			}
+			if w.detail != "" {
+				if !r.detail.Selectable() || r.detail.Text() != w.detail {
+					t.Errorf("%s: row %d detail selectable=%v text=%q, want %q", step, id, r.detail.Selectable(), r.detail.Text(), w.detail)
+				}
+			} else {
+				_, _, selected := r.detail.SelectionBounds()
+				if selected {
+					t.Errorf("%s: hidden row %d detail kept a selection", step, id)
+				}
+				if r.detail.IsFocus() {
+					t.Errorf("%s: hidden row %d detail kept keyboard focus", step, id)
+				}
+				if r.detail.GrabFocus() {
+					t.Errorf("%s: hidden row %d detail took keyboard focus", step, id)
+				}
+			}
+			if r.mark.kind != w.mark {
+				t.Errorf("%s: row %d mark %d, want %d", step, id, r.mark.kind, w.mark)
+			}
+			if muted := r.mark.area.HasCSSClass(style.ClassMuted); muted != (w.mark != markFailed) {
+				t.Errorf("%s: row %d mark muted=%v for mark %d", step, id, muted, w.mark)
+			}
+			if r.link != nil && r.link.Visible() != w.link {
+				t.Errorf("%s: browser link visible=%v, want %v", step, r.link.Visible(), w.link)
+			}
+		}
+	}
+	failView, healthyView := view(failing), view(core.Health{})
+	checkPage("initial", failView)
+	claudeDetail := p.rows[CheckClaude].detail
+	if !claudeDetail.Selectable() || !claudeDetail.GrabFocus() || !claudeDetail.IsFocus() {
+		t.Fatal("failing detail is not selectable or does not take keyboard focus")
+	}
+	claudeDetail.SelectRegion(0, 4)
+	if start, end, ok := claudeDetail.SelectionBounds(); !ok || start != 0 || end != 4 {
+		t.Fatalf("failing detail selection bounds = %d,%d ok=%v, want 0,4", start, end, ok)
+	}
+
+	// Count every label text and selectable property change through public GTK signals.
+	type labelNotifier interface {
+		NotifyProperty(string, func()) coreglib.SignalHandle
+	}
+	name := func(prefix string, id CheckID) string { return fmt.Sprintf("%s-%d", prefix, id) }
+	counts := map[string]*int{}
+	watch := func(key string, l labelNotifier) {
+		n := 0
+		counts[key] = &n
+		l.NotifyProperty("label", func() { n++ })
+	}
+	for id := CheckID(0); id < numChecks; id++ {
+		watch(name("title", id), p.rows[id].title)
+		watch(name("detail", id), p.rows[id].detail)
+		n := 0
+		counts[name("selectable", id)] = &n
+		p.rows[id].detail.NotifyProperty("selectable", func() { n++ })
+	}
+	watch("summary", p.summary)
+	watch("doctor", p.doctor)
+	watch("compositor", p.compositor)
+	reset := func() {
+		for _, n := range counts {
+			*n = 0
+		}
+	}
+	expectOnly := func(step string, changed ...string) {
+		t.Helper()
+		ok := map[string]bool{}
+		for _, k := range changed {
+			ok[k] = true
+		}
+		for k, n := range counts {
+			if *n != 0 && !ok[k] {
+				t.Errorf("%s: %s changed %d times, want unchanged", step, k, *n)
+			}
+		}
+	}
+	expectCount := func(step, key string, want int) {
+		t.Helper()
+		if got := *counts[key]; got != want {
+			t.Errorf("%s: %s label changed %d times, want %d", step, key, got, want)
+		}
+	}
+
+	// Healthy hides details and notes without clearing their cached text.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}})
+	checkPage("healthy", healthyView)
+	expectOnly("healthy", "summary")
+	expectCount("healthy", "summary", 1)
+	if p.doctor.Text() != failView.doctor || p.compositor.Text() != failView.compositor ||
+		claudeDetail.Text() != failView.rows[CheckClaude].detail {
+		t.Error("healthy cleared hidden detail or note text instead of caching it")
+	}
+	if !p.recheck.IsFocus() {
+		t.Error("hiding the focused detail did not hand focus to Check again")
+	}
+
+	// The same failing report reappears from the cache without label text work, and the
+	// detail takes keyboard focus and selection again.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &failing})
+	checkPage("failing", failView)
+	expectOnly("failing", "summary")
+	expectCount("failing", "summary", 1)
+	if !claudeDetail.Selectable() || !claudeDetail.GrabFocus() || !claudeDetail.IsFocus() {
+		t.Error("re-shown detail is not selectable or does not take keyboard focus")
+	}
+	claudeDetail.SelectRegion(0, 4)
+	if start, end, ok := claudeDetail.SelectionBounds(); !ok || start != 0 || end != 4 {
+		t.Errorf("re-shown detail selection bounds = %d,%d ok=%v, want 0,4", start, end, ok)
+	}
+
+	// A changed fix updates only that detail label.
+	reset()
+	changed := failing
+	changed.Hex = "Hex isn't running. Start Hex, then press Check again."
+	changedView := view(changed)
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &changed})
+	checkPage("changed", changedView)
+	expectOnly("changed", name("detail", CheckHex))
+	expectCount("changed", name("detail", CheckHex), 1)
+
+	// Hide again, then switch the agent while the page is healthy: the hidden cached
+	// prior-agent detail is cleared, other rows keep their cached text, and no probe runs.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}})
+	checkPage("healthy again", healthyView)
+	expectOnly("healthy again", "summary")
+	reset()
+	ctl.settings.Agent = core.AgentCodex
+	p.Apply(core.Event{Kind: core.EvSettings})
+	checkPage("pending hidden", pendingView(core.AgentCodex))
+	if ctl.rechecks != 0 {
+		t.Errorf("pending switch probed %d times, want none", ctl.rechecks)
+	}
+	expectOnly("pending hidden", "summary", name("title", CheckClaude), name("detail", CheckClaude))
+	expectCount("pending hidden", name("detail", CheckClaude), 1)
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Mapped() || r.detail.IsFocus() {
+		t.Errorf("pending hidden agent detail text=%q visible=%v mapped=%v focused=%v; want cleared, hidden, unmapped and unfocused",
+			r.detail.Text(), r.detail.Visible(), r.detail.Mapped(), r.detail.IsFocus())
+	}
+	if _, _, selected := p.rows[CheckClaude].detail.SelectionBounds(); selected {
+		t.Error("pending hidden agent detail kept a selection")
+	}
+	for id := CheckID(1); id < numChecks; id++ {
+		if got, want := p.rows[id].detail.Text(), changedView.rows[id].detail; got != want {
+			t.Errorf("pending switch changed cached row %d detail to %q, want %q", id, got, want)
+		}
+	}
+
+	// The fresh agent report shows its failure and reuses the cached doctor note.
+	reset()
+	codexFail := core.Health{Claude: "codex isn't logged in. Run codex login."}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &codexFail})
+	checkPage("codex", view(codexFail))
+	expectOnly("codex", "summary", name("detail", CheckClaude))
+	expectCount("codex", name("detail", CheckClaude), 1)
+	if p.doctor.Text() != failView.doctor || !p.doctor.Visible() {
+		t.Error("codex failure did not show the cached doctor note")
+	}
+
+	// Switching while the prior agent's failure is visible hides and clears it too.
+	reset()
+	ctl.settings.Agent = core.AgentOpenCode
+	p.Apply(core.Event{Kind: core.EvSettings})
+	checkPage("pending visible", pendingView(core.AgentOpenCode))
+	if ctl.rechecks != 0 {
+		t.Errorf("second pending switch probed %d times, want none", ctl.rechecks)
+	}
+	expectOnly("pending visible", "summary", name("title", CheckClaude), name("detail", CheckClaude))
+	expectCount("pending visible", name("detail", CheckClaude), 1)
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Mapped() || r.detail.IsFocus() {
+		t.Errorf("pending visible agent detail text=%q visible=%v mapped=%v focused=%v; want cleared, hidden, unmapped and unfocused",
+			r.detail.Text(), r.detail.Visible(), r.detail.Mapped(), r.detail.IsFocus())
+	}
+	if _, _, selected := p.rows[CheckClaude].detail.SelectionBounds(); selected {
+		t.Error("pending visible agent detail kept a selection")
+	}
+}
+
 // checkStructure: fixed row order with aligned marks, header and scroll metrics, one
 // primary action, literal labels and selectable monospaced code.
 func checkStructure(t *testing.T, p *Page) {
 	t.Helper()
 	titles := []copybook.Key{copybook.SetupCheckClaude, copybook.SetupCheckHex, copybook.SetupCheckTakeover,
-		copybook.SetupCheckInput, copybook.SetupCheckCapture, copybook.SetupCheckA11y}
+		copybook.SetupCheckInput, copybook.SetupCheckCapture, copybook.SetupCheckA11y, copybook.SetupCheckBrowser}
 	var markX, lastY float64
 	for i, r := range p.rows {
 		if got := r.title.Text(); got != copybook.Text(titles[i]) {
@@ -273,6 +714,7 @@ func checkFailing(t *testing.T, p *Page) {
 		CheckInput:    {liveFailing.Input, markFailed},
 		CheckCapture:  {"", markOK},
 		CheckA11y:     {liveFailing.A11y, markOptional},
+		CheckBrowser:  {liveFailing.Browser, markOptional},
 	}
 	for id, wr := range want {
 		r := p.rows[id]
@@ -285,7 +727,7 @@ func checkFailing(t *testing.T, p *Page) {
 		if wr.detail != "" && (!r.detail.Wrap() || !r.detail.Selectable()) {
 			t.Errorf("row %d detail wrap=%v selectable=%v, want both", id, r.detail.Wrap(), r.detail.Selectable())
 		}
-		if r.tag.Visible() != (id == CheckA11y) {
+		if r.tag.Visible() != (id == CheckA11y || id == CheckBrowser) {
 			t.Errorf("row %d optional tag visible=%v", id, r.tag.Visible())
 		}
 	}
@@ -305,6 +747,9 @@ func checkHealthy(t *testing.T, p *Page) {
 		if r.mark.kind != markOK || r.detail.Visible() {
 			t.Errorf("healthy row %d: mark %d, detail visible %v", i, r.mark.kind, r.detail.Visible())
 		}
+	}
+	if p.rows[CheckBrowser].link.Visible() {
+		t.Error("the install link shows on a connected extension")
 	}
 	if p.compositor.Visible() || p.doctor.Visible() {
 		t.Error("a note stays visible on a healthy report")

@@ -57,11 +57,15 @@ type ptrSlot struct {
 // even one whose confirmation failed, since its region may have been
 // applied before the failure was reported. Concurrent and nested calls
 // share one suppression session. PassThrough returns the acquisition or
-// restoration failure, ctx.Err on cancellation, or ErrShutdown on or after
-// Close. Suppression is independent of the visibility suppression done by
-// HideForCapture and needs no compositor roundtrip: every changed mapped
-// surface acknowledges individually. It must be called off the UI main
-// loop; fn should observe ctx when it may block.
+// restoration failure. Cancellation or shutdown before fn runs returns
+// ctx.Err or ErrShutdown. Once fn ran and returned nil, that performed
+// success is preserved: a later cancellation or shutdown only bounds the
+// restore wait and is not itself returned, though a restoration failure
+// that settled in time still propagates. Suppression is independent of the
+// visibility suppression done by HideForCapture and needs no compositor
+// roundtrip: every changed mapped surface acknowledges individually. It
+// must be called off the UI main loop; fn should observe ctx when it may
+// block.
 func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -85,8 +89,9 @@ func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) (retErr 
 	// The release is deferred so even a panicking fn cannot wedge the
 	// coordinator. Its failure joins any earlier one instead of being
 	// swallowed, unless it is already represented.
+	performed := false
 	defer func() {
-		relErr := c.releasePointer(ctx)
+		relErr := c.releasePointer(ctx, performed)
 		switch {
 		case relErr == nil:
 		case retErr == nil:
@@ -119,16 +124,8 @@ func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) (retErr 
 		}
 	}
 	if retErr == nil && fn != nil {
-		if err := fn(); err != nil {
-			retErr = err
-		}
-	}
-	if retErr == nil {
-		if err := ctx.Err(); err != nil {
-			retErr = err
-		} else if c.isClosed() {
-			retErr = ErrShutdown
-		}
+		retErr = fn()
+		performed = retErr == nil
 	}
 	return retErr
 }
@@ -171,11 +168,13 @@ func (c *Coordinator) suppressPass(session *ptrBarrier) {
 
 // releasePointer drops one acquisition. The last release queues one restore
 // pass and waits for its acknowledgments, bounded by ctx and shutdown, so a
-// restoration failure can propagate to the caller. The decrement happens
-// before the dispatch under no lock, so a new acquisition can interleave:
-// the restore pass re-reads the intent at execution time and never applies
-// over a newer suppression.
-func (c *Coordinator) releasePointer(ctx context.Context) error {
+// restoration failure can propagate to the caller. When preserveSuccess is
+// true the interruption itself is not an error after the wait was cut short,
+// but a barrier failure that already settled still wins unchanged. The
+// decrement happens before the dispatch under no lock, so a new acquisition
+// can interleave: the restore pass re-reads the intent at execution time and
+// never applies over a newer suppression.
+func (c *Coordinator) releasePointer(ctx context.Context, preserveSuccess bool) error {
 	c.mu.Lock()
 	if c.ptrActive == 0 {
 		c.mu.Unlock()
@@ -200,11 +199,15 @@ func (c *Coordinator) releasePointer(ctx context.Context) error {
 	case <-c.done:
 	}
 	// The wait was cut short: a barrier that still settled in time reports
-	// its failure; otherwise the interruption itself is the result.
+	// its failure unchanged. Otherwise a performed success keeps its result;
+	// without one, the interruption itself is the result.
 	select {
 	case <-rs.ready:
 		return rs.err
 	default:
+	}
+	if preserveSuccess {
+		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return err
