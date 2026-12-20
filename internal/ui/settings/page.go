@@ -87,7 +87,7 @@ func (p *Page) Open() {
 // Apply shows the events the page cares about: every EvNotice in the notice strip, health
 // for the setup line, model-list answers and external settings rebases. Anything else is
 // ignored without work. Only the events that change the picker's view refresh it; a notice
-// repaint uses the cached state.
+// updates only the strips and never repaints the form or picker.
 func (p *Page) Apply(ev core.Event) {
 	if !p.st.apply(ev) {
 		return
@@ -97,10 +97,15 @@ func (p *Page) Apply(ev core.Event) {
 		p.load()
 		p.requestModelsForDraft()
 		p.refresh()
+		p.render()
 	case core.EvModels, core.EvHealth:
 		p.refresh()
+		p.render()
+	case core.EvNotice:
+		p.renderStrips()
+	default:
+		p.render()
 	}
-	p.render()
 }
 
 // Close releases the callbacks for good; the widgets stop responding.
@@ -452,7 +457,7 @@ func (p *Page) onDiscard() {
 func (p *Page) onDismiss() {
 	p.st.dismiss()
 	p.refresh()
-	p.render()
+	p.renderStrips()
 }
 
 func (p *Page) onSetup() {
@@ -503,11 +508,7 @@ func (p *Page) render() {
 	p.discard.SetSensitive(dirty)
 	p.status.SetVisible(p.st.saved)
 
-	p.failure.SetText(copybook.SettingsSaveFailed(p.st.failed))
-	p.failure.SetVisible(p.st.failed != "")
-	p.noticeMsg.SetText(p.st.notice)
-	p.notice.SetVisible(p.st.notice != "")
-	p.strips.SetVisible(p.failure.Visible() || p.notice.Visible())
+	p.renderStrips()
 
 	hint := copybook.Text(copybook.SettingsSetupLinkHint)
 	if p.st.hex != "" {
@@ -518,6 +519,16 @@ func (p *Page) render() {
 		describe(p.setup, copybook.Text(copybook.SettingsSetupLink), hint)
 	}
 	p.renderAgent()
+}
+
+// renderStrips applies the failure line, the notice text and the one rule for strip
+// visibility. Full renders, notice-only events and dismissal all share it.
+func (p *Page) renderStrips() {
+	setLabelText(p.failure, copybook.SettingsSaveFailed(p.st.failed))
+	setShown(p.failure, p.st.failed != "")
+	setLabelText(p.noticeMsg, p.st.notice)
+	setShown(p.notice, p.st.notice != "")
+	setShown(p.strips, p.st.failed != "" || p.st.notice != "")
 }
 
 // refresh is the event-time state step: it moves the draft view into the picker cache and
