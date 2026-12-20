@@ -34,6 +34,17 @@ type CodexSession struct {
 	nextRPCID        int64
 	continuity       []Entry
 	interruptTimeout time.Duration
+
+	// Held by the turn semaphore.
+	turnSem            chan struct{}
+	continuityUsed     bool
+	initSent           bool
+	fallbackSent       bool
+	lastTurnID         string
+	usageTotal         codexTokenBreakdown
+	seenTurnIDs        map[string]struct{}
+	maxSeenTurnIDs     int
+	assistantTextLimit int64
 }
 
 type codexModelFallback struct {
@@ -45,6 +56,10 @@ type codexModelFallback struct {
 // startup RPC sequence is bounded; any protocol, account, model, thread or MCP mismatch closes
 // the process group and removes the private tree before an error is returned.
 func NewCodex(ctx context.Context, opts Options) (*CodexSession, error) {
+	return newCodexWithProcessStarter(ctx, opts, startRPCProcess)
+}
+
+func newCodexWithProcessStarter(ctx context.Context, opts Options, startProc func(context.Context, rpcLaunch) (*rpcProcess, error)) (*CodexSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -59,7 +74,7 @@ func NewCodex(ctx context.Context, opts Options) (*CodexSession, error) {
 		cwd:     spec.cwd,
 		cleanup: spec.cleanup,
 	}
-	proc, err := startRPCProcess(ctx, launch)
+	proc, err := startProc(ctx, launch)
 	if err != nil {
 		return nil, err
 	}
@@ -187,16 +202,20 @@ func runCodexStartup(ctx context.Context, proc *rpcProcess, opts Options, spec *
 		interruptTimeout = defaultInterruptTimeout
 	}
 	return &CodexSession{
-		proc:             proc,
-		threadID:         thread.id,
-		cwd:              spec.cwd,
-		model:            thread.effectiveModel,
-		effort:           effort,
-		fallback:         fallback,
-		init:             in,
-		nextRPCID:        c.nextID,
-		continuity:       append([]Entry(nil), opts.Continuity...),
-		interruptTimeout: interruptTimeout,
+		proc:               proc,
+		threadID:           thread.id,
+		cwd:                spec.cwd,
+		model:              thread.effectiveModel,
+		effort:             effort,
+		fallback:           fallback,
+		init:               in,
+		nextRPCID:          c.nextID,
+		continuity:         append([]Entry(nil), opts.Continuity...),
+		interruptTimeout:   interruptTimeout,
+		turnSem:            make(chan struct{}, 1),
+		seenTurnIDs:        make(map[string]struct{}),
+		maxSeenTurnIDs:     codexMaxSeenTurnIDs,
+		assistantTextLimit: maxLineBytes,
 	}, nil
 }
 
@@ -378,6 +397,28 @@ var codexAccountUpdateReasons = map[string]bool{
 
 var codexManagedChatGPTAuthMode = map[string]bool{"chatgpt": true}
 
+// validCodexAccountUpdate verifies advisory account metadata without copying any of its
+// server-controlled values. Missing or null metadata is legitimate workspace-routing noise;
+// an explicit authentication mode must remain the managed ChatGPT login selected at launch.
+func validCodexAccountUpdate(params json.RawMessage) bool {
+	var p struct {
+		AuthMode json.RawMessage `json:"authMode"`
+		PlanType json.RawMessage `json:"planType"`
+		Reason   json.RawMessage `json:"reason"`
+	}
+	return json.Unmarshal(params, &p) == nil &&
+		rawNullableEnum(p.AuthMode, codexManagedChatGPTAuthMode) &&
+		rawNullableEnum(p.PlanType, codexAccountPlanTypes) &&
+		rawNullableEnum(p.Reason, codexAccountUpdateReasons)
+}
+
+func validCodexRateLimitsUpdate(params json.RawMessage) bool {
+	var p struct {
+		RateLimits json.RawMessage `json:"rateLimits"`
+	}
+	return json.Unmarshal(params, &p) == nil && rawObject(p.RateLimits)
+}
+
 func (c *codexStartup) observeThreadID(id string) error {
 	if id == "" {
 		return codexInitError("startup notification carried an invalid thread id")
@@ -465,27 +506,13 @@ func (c *codexStartup) notification(m rpcMessage) error {
 		}
 		return nil
 	case "account/updated":
-		// This notification is advisory initial or workspace-routing metadata, never proof of
-		// login; account/read remains authoritative. Missing or null authMode is legitimate for
-		// those routing updates, but any explicit mode must be the managed ChatGPT mode selected
-		// by this launch. External token, API-key and provider modes are contract violations.
-		var p struct {
-			AuthMode json.RawMessage `json:"authMode"`
-			PlanType json.RawMessage `json:"planType"`
-			Reason   json.RawMessage `json:"reason"`
-		}
-		if json.Unmarshal(m.Params, &p) != nil ||
-			!rawNullableEnum(p.AuthMode, codexManagedChatGPTAuthMode) ||
-			!rawNullableEnum(p.PlanType, codexAccountPlanTypes) ||
-			!rawNullableEnum(p.Reason, codexAccountUpdateReasons) {
+		// Advisory metadata is never proof of login; account/read remains authoritative.
+		if !validCodexAccountUpdate(m.Params) {
 			return codexInitError("account update notification was not valid managed ChatGPT metadata")
 		}
 		return nil
 	case "account/rateLimits/updated":
-		var p struct {
-			RateLimits json.RawMessage `json:"rateLimits"`
-		}
-		if json.Unmarshal(m.Params, &p) != nil || !rawObject(p.RateLimits) {
+		if !validCodexRateLimitsUpdate(m.Params) {
 			return codexInitError("account rate-limit notification was malformed")
 		}
 		return nil

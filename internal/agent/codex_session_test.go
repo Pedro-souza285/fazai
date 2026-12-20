@@ -405,6 +405,10 @@ func fakeCodexHandleMCPList(scenario string, params map[string]any) map[string]a
 }
 
 func runFakeCodex(scenario string) {
+	if strings.HasPrefix(scenario, fakeCodexTurnScriptPrefix) {
+		runFakeCodexTurnScript(scenario)
+		return
+	}
 	record := os.Getenv(fakeCodexRecordEnv)
 	cwd, _ := os.Getwd()
 	fakeCodexLog(record, map[string]any{
