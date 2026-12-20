@@ -1,0 +1,1062 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/tools"
+)
+
+const (
+	openCodeAuthCommandTimeout = 15 * time.Second
+	openCodeAuthMaxBytes       = 1 << 20
+	openCodeMCPStartupMS       = 10000
+	openCodeMCPCatalogMS       = 10000
+	openCodeMCPExecutionMS     = 600000
+)
+
+var (
+	openCodeStableVersionOutput = regexp.MustCompile(`^(opencode[[:space:]]+)?v?[0-9]+\.[0-9]+\.[0-9]+$`)
+	openCodeProviderID          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+)
+
+// openCodeLaunchSpec is the isolated process launch prepared for OpenCode's ACP endpoint. The
+// ACP transport owns starting and reaping the process; cleanup removes the private tmpfs tree,
+// including the copied session login database, so a saved OpenCode session cannot outlive it.
+type openCodeLaunchSpec struct {
+	exe     string
+	args    []string
+	env     []string
+	cwd     string
+	effort  string
+	cleanup func() error
+}
+
+type openCodeProcessFunc func(context.Context, tools.Cmd) (tools.CmdResult, error)
+
+// prepareOpenCodeLaunch prepares OpenCode's isolated configuration, login copy and memory-backed
+// directory tree. It runs only short CLI metadata/auth commands while preparing; the returned spec
+// is for `opencode acp` and no ACP server is started here. Stored credentials are exported from the
+// user's SQLite login database and imported into a private tmpfs database over bounded in-memory
+// pipes. Environment credentials are never consulted or copied.
+func prepareOpenCodeLaunch(ctx context.Context, opts Options) (*openCodeLaunchSpec, error) {
+	return prepareOpenCodeLaunchWithProcess(ctx, opts, tools.RunProcess)
+}
+
+func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run openCodeProcessFunc) (spec *openCodeLaunchSpec, retErr error) {
+	kind := NormalizeKind(opts.Kind)
+	if kind != core.AgentOpenCode {
+		return nil, fmt.Errorf("agent: %s isn't supported by the OpenCode backend", kind)
+	}
+	// Invalid model shapes are a positively unusable selection, not an auth/process failure:
+	// fall back on the CLI default before any private state or child process exists.
+	var provider, model string
+	if opts.Model != "" {
+		if !validToken(opts.Model) {
+			return nil, &ModelUnavailableError{Model: opts.Model, Err: errors.New("agent: invalid OpenCode model reference")}
+		}
+		var err error
+		provider, model, err = openCodeModelReference(opts.Model)
+		if err != nil {
+			return nil, &ModelUnavailableError{Model: opts.Model, Err: err}
+		}
+	}
+	if err := opts.validate(); err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("agent: no OpenCode process runner")
+	}
+
+	// Resolve executables before any private working directory exists, so a relative executable
+	// or PATH lookup can never change meaning once the child has a new cwd.
+	opencodeExe, err := resolveExecutable(opts.Executable, "opencode")
+	if err != nil {
+		return nil, err
+	}
+	mcpExe := opts.MCPExecutable
+	if mcpExe == "" {
+		self, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("find the fazai executable: %w", err)
+		}
+		mcpExe = self
+	}
+	mcpExe, err = resolveExecutable(mcpExe, "")
+	if err != nil {
+		return nil, err
+	}
+
+	baseEnv := opts.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	sourceDB, err := openCodeSessionSourceDB(baseEnv)
+	if err != nil {
+		return nil, err
+	}
+	runtimeRoot := envValue(baseEnv, "XDG_RUNTIME_DIR")
+	if runtimeRoot == "" {
+		return nil, fmt.Errorf("agent: OpenCode sessions require XDG_RUNTIME_DIR on a verified tmpfs")
+	}
+	// Unlike one-shot metadata probes, a session receives copied credentials. There is deliberately
+	// no /dev/shm fallback here: the private database must be under the user's verified runtime tmpfs.
+	priv, err := newPrivateDirIn([]string{runtimeRoot}, openCodeSessionMemoryPrefix)
+	if err != nil {
+		return nil, err
+	}
+	// Lock the session root before any config write or auth command. Stale cleanup only removes
+	// unlocked marked roots, so the held lock protects preparation and the copied login database
+	// until the removed root is released by cleanup.
+	releaseLock, err := lockOpenCodeSession(priv)
+	if err != nil {
+		if removeErr := priv.remove(); removeErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("clean up OpenCode private session: %w", removeErr))
+		}
+		return nil, err
+	}
+	cleanup := func() error {
+		removeErr := priv.remove()
+		releaseErr := releaseLock()
+		return errors.Join(removeErr, releaseErr)
+	}
+	success := false
+	defer func() {
+		if !success {
+			if err := cleanup(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("clean up OpenCode private session: %w", err))
+			}
+		}
+	}()
+
+	dirs, err := privateSubdirs(priv,
+		"cwd", "home", "config-home", "config", "auth-read-config", "auth-import-config", "data-home", "cache-home", "state-home", "runtime", "tmp",
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	// The working directory must start empty: no project instructions, skills or files from the
+	// user's tree can be discovered from it. This also avoids V2 project-config discovery bugs.
+	entries, err := os.ReadDir(dirs["cwd"])
+	if err != nil {
+		return nil, fmt.Errorf("verify OpenCode working directory: %w", err)
+	}
+	if len(entries) != 0 {
+		return nil, fmt.Errorf("agent: OpenCode working directory is not empty")
+	}
+
+	sessionConfigPath := filepath.Join(dirs["config"], "opencode.json")
+	sessionConfig, err := openCodeSessionConfig(mcpExe, dirs["cwd"], opts.Socket, opts.SessionCapability, provider, model, systemPromptWithSuffix(opts.PromptSuffix))
+	if err != nil {
+		return nil, err
+	}
+	if err := writeOpenCodeConfig(sessionConfigPath, sessionConfig); err != nil {
+		return nil, err
+	}
+	// Auth commands use separate global config directories containing no fazai MCP server. Read-only
+	// metadata commands use a config without any integration.connect statement because v2.5 filters
+	// denied integrations from integration.list. The write-capable import config is created only
+	// after credential scoping, with literal connect exceptions for exactly the exported integrations.
+	readConfigPath := filepath.Join(dirs["auth-read-config"], "opencode.json")
+	readConfig := openCodeAuthReadConfig()
+	if err := writeOpenCodeConfig(readConfigPath, readConfig); err != nil {
+		return nil, err
+	}
+	importConfigPath := filepath.Join(dirs["auth-import-config"], "opencode.json")
+
+	privateDB := filepath.Join(dirs["data-home"], "opencode", "opencode.db")
+	exportEnv := catalogEnv(baseEnv, openCodeEnvOverrides(dirs, dirs["auth-read-config"], readConfigPath, sourceDB))
+	readPrivateEnv := catalogEnv(baseEnv, openCodeEnvOverrides(dirs, dirs["auth-read-config"], readConfigPath, privateDB))
+	importEnv := catalogEnv(baseEnv, openCodeEnvOverrides(dirs, dirs["auth-import-config"], importConfigPath, privateDB))
+	sessionEnv := catalogEnv(baseEnv, openCodeEnvOverrides(dirs, dirs["config"], sessionConfigPath, privateDB))
+	if err := prepareOpenCodePrivateDB(privateDB); err != nil {
+		return nil, err
+	}
+
+	// Even the version probe is confined to the private database. The source login database is
+	// opened only for the credential export below, never for conversation or unrelated metadata.
+	versionOut, err := runOpenCodeCommand(ctx, run, opencodeExe, []string{"--version"}, readPrivateEnv, dirs["cwd"], nil, "version check")
+	if err != nil {
+		return nil, err
+	}
+	stable := openCodeStableVersionOutput.Match(bytes.TrimSpace(versionOut))
+	version, parsed := parseOpenCodeVersion(versionOut)
+	zeroBytes(versionOut)
+	if !stable || !parsed {
+		return nil, fmt.Errorf("agent: OpenCode version isn't supported")
+	}
+	if !openCodeVersionAtLeast(version, openCodeMinPolicyVersion) {
+		return nil, fmt.Errorf("agent: OpenCode v%d.%d.%d or newer is required", openCodeMinPolicyVersion[0], openCodeMinPolicyVersion[1], openCodeMinPolicyVersion[2])
+	}
+
+	prepareImport := func(credentials []openCodeScopedCredential) error {
+		importConfig, err := openCodeAuthImportConfig(credentials)
+		if err != nil {
+			return err
+		}
+		return writeOpenCodeConfig(importConfigPath, importConfig)
+	}
+	exportStage, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], provider, prepareImport)
+	if err != nil {
+		if exportStage {
+			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], provider, opts.Model, err)
+		}
+		return nil, err
+	}
+	if err := verifyOpenCodePrivateDB(privateDB); err != nil {
+		return nil, err
+	}
+
+	success = true
+	return &openCodeLaunchSpec{
+		exe:     opencodeExe,
+		args:    []string{"acp", "--log-level", "none"},
+		env:     sessionEnv,
+		cwd:     dirs["cwd"],
+		effort:  opts.Effort,
+		cleanup: cleanup,
+	}, nil
+}
+
+// openCodeSessionSourceDB locates the user's existing V2 credential database. Unlike the catalog
+// probe there is no private fallback: a missing or in-memory source means there is no stored login
+// authorized for the session.
+func openCodeSessionSourceDB(base []string) (string, error) {
+	source := openCodeSourceDB(base)
+	if source == "" || source == ":memory:" {
+		return "", fmt.Errorf("agent: OpenCode isn't logged in: run opencode auth login")
+	}
+	abs, err := filepath.Abs(source)
+	if err != nil {
+		return "", fmt.Errorf("resolve OpenCode login database: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("agent: OpenCode isn't logged in: run opencode auth login")
+		}
+		return "", fmt.Errorf("agent: cannot access OpenCode login database: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("agent: OpenCode login database is not a regular file")
+	}
+	return abs, nil
+}
+
+// openCodeModelReference converts the settings model to OpenCode's provider/model base form.
+// Effort and other generation options are deliberately not encoded as an unverified #variant here:
+// the ACP turn runner validates and applies them per model. The provider is also the credential
+// integration scope when explicit, so it is restricted to a conservative glob-safe ID alphabet.
+func openCodeModelReference(model string) (provider, selection string, err error) {
+	if model == "" {
+		return "", "", nil
+	}
+	base, variant, hash := strings.Cut(model, "#")
+	if hash && (variant == "" || strings.Contains(variant, "#")) {
+		return "", "", fmt.Errorf("agent: invalid OpenCode model variant")
+	}
+	provider, modelID, slash := strings.Cut(base, "/")
+	if !slash || provider == "" || modelID == "" {
+		return "", "", fmt.Errorf("agent: OpenCode model must be provider/model")
+	}
+	if !openCodeProviderID.MatchString(provider) {
+		return "", "", fmt.Errorf("agent: OpenCode provider isn't a safe integration ID")
+	}
+	return provider, provider + "/" + modelID, nil
+}
+
+type openCodePolicyRule struct {
+	Action   string `json:"action"`
+	Resource string `json:"resource"`
+	Effect   string `json:"effect"`
+}
+
+// openCodeAuthReadConfig is for read-only CLI metadata commands. It reuses the shared metadata
+// policy config directly: v2.5 integration.list filters integrations denied integration.connect,
+// and the read-only version/export/list commands need that metadata, so they omit the connect
+// deny. They do not create credentials; the write-capable import command uses
+// openCodeAuthImportConfig instead.
+func openCodeAuthReadConfig() []byte {
+	return []byte(openCodeCatalogConfig)
+}
+
+// openCodeAuthImportConfig starts from the shared read-only metadata policy, then denies every
+// new integration connection and re-allows only literal integration IDs present in the scoped
+// credential transfer. v2.5 server/src/handlers/credential.ts:30-36 authorizes
+// integration.connect against exactly ctx.payload.integrationID, and server/src/handlers/
+// integration.ts:26-31 matches the resource unchanged, so these entries cannot widen to
+// unselected integrations. Later matching rules win in upstream policy evaluation.
+func openCodeAuthImportConfig(credentials []openCodeScopedCredential) ([]byte, error) {
+	ids := make([]string, 0, len(credentials))
+	seen := make(map[string]bool, len(credentials))
+	for _, credential := range credentials {
+		if !openCodeGlobSafeIntegrationID(credential.integrationID) {
+			return nil, fmt.Errorf("agent: OpenCode login integration cannot be safely isolated")
+		}
+		if seen[credential.integrationID] {
+			continue
+		}
+		seen[credential.integrationID] = true
+		ids = append(ids, credential.integrationID)
+	}
+	var cfg struct {
+		Schema   string               `json:"$schema"`
+		Update   string               `json:"update"`
+		Policies []openCodePolicyRule `json:"policies"`
+	}
+	if err := json.Unmarshal([]byte(openCodeCatalogConfig), &cfg); err != nil {
+		return nil, fmt.Errorf("decode shared OpenCode metadata policy: %w", err)
+	}
+	cfg.Policies = append(cfg.Policies, openCodePolicyRule{Action: "integration.connect", Resource: "*", Effect: "deny"})
+	for _, id := range ids {
+		cfg.Policies = append(cfg.Policies, openCodePolicyRule{Action: "integration.connect", Resource: id, Effect: "allow"})
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encode OpenCode auth config: %w", err)
+	}
+	return out, nil
+}
+
+// openCodeGlobSafeIntegrationID accepts exact policy resources that cannot become patterns or
+// change meaning under upstream wildcard matching. Integration IDs may be URLs, so this is not the
+// provider/model ID alphabet; it rejects wildcard/brace glob metacharacters, backslash normalization
+// ambiguity, whitespace and controls while permitting ordinary URL punctuation.
+func openCodeGlobSafeIntegrationID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case '*', '?', '[', ']', '{', '}', '\\':
+			return false
+		}
+	}
+	return true
+}
+
+// openCodeEnvOverrides is the complete set of fazai-controlled roots and feature switches. The
+// explicit config file is also the only opencode.json in its private global config directory, so
+// user global config, project config, compatibility instructions and logs cannot come from the
+// user's tree.
+func openCodeEnvOverrides(dirs map[string]string, configDir, configFile, dbPath string) map[string]string {
+	return map[string]string{
+		"HOME":                            dirs["home"],
+		"XDG_CONFIG_HOME":                 dirs["config-home"],
+		"XDG_DATA_HOME":                   dirs["data-home"],
+		"XDG_CACHE_HOME":                  dirs["cache-home"],
+		"XDG_STATE_HOME":                  dirs["state-home"],
+		"XDG_RUNTIME_DIR":                 dirs["runtime"],
+		"TMPDIR":                          dirs["tmp"],
+		"OPENCODE_CONFIG_DIR":             configDir,
+		"OPENCODE_CONFIG":                 configFile,
+		"OPENCODE_DB":                     dbPath,
+		"OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+		"OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+		"OPENCODE_DISABLE_CLAUDE_CODE":    "1",
+		"OPENCODE_DISABLE_AUTOUPDATE":     "1",
+		"OPENCODE_DISABLE_FILEWATCHER":    "1",
+		"OPENCODE_FILEWATCHER_DISABLE":    "1",
+		"OPENCODE_DISABLE_FFF":            "1",
+		"NO_COLOR":                        "1",
+	}
+}
+
+// openCodeSessionConfig builds the exact V2.5 JSON config shape. Policies first deny every tool,
+// plugin, skill, MCP server, web-search provider and new integration connection, then name narrow
+// exceptions for fazai's MCP tools and, when the selected model names one, its provider integration.
+// Permissions independently deny every model tool before allowing that same narrow family, so a
+// native tool or an unexpectedly named MCP tool fails closed even if policy evaluation changes.
+func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, model, prompt string) ([]byte, error) {
+	permissionRules := []map[string]string{
+		{"action": "*", "resource": "*", "effect": "deny"},
+		{"action": "fazai_*", "resource": "*", "effect": "allow"},
+	}
+	policies := []map[string]string{
+		// v2.5 core/src/tool/mcp.ts asserts MCP permission action <normalized-server>_<tool> with
+		// resources ["*"], and core/src/managed-policy.ts evaluates tool.use as <action>:<resource>.
+		// The approved exception below is exactly fazai_*:*, never a broader bare tool prefix.
+		{"action": "tool.use", "resource": "*", "effect": "deny"},
+		{"action": "tool.use", "resource": "fazai_*:*", "effect": "allow"},
+		{"action": "plugin.use", "resource": "*", "effect": "deny"},
+		{"action": "skill.use", "resource": "*", "effect": "deny"},
+		{"action": "mcp.use", "resource": "*", "effect": "deny"},
+		{"action": "mcp.use", "resource": "fazai", "effect": "allow"},
+		{"action": "websearch.use", "resource": "*", "effect": "deny"},
+		{"action": "integration.connect", "resource": "*", "effect": "deny"},
+	}
+	if provider != "" {
+		// v2.5 packages/schema/src/config/policy.ts documents provider.use as a provider ID and
+		// integration.use as <integration>#<account>, or the bare integration for connectionless use;
+		// core/src/managed-policy.ts builds that same account-qualified resource.
+		policies = append(policies,
+			map[string]string{"action": "provider.use", "resource": "*", "effect": "deny"},
+			map[string]string{"action": "provider.use", "resource": provider, "effect": "allow"},
+			map[string]string{"action": "integration.use", "resource": "*", "effect": "deny"},
+			map[string]string{"action": "integration.use", "resource": provider, "effect": "allow"},
+			map[string]string{"action": "integration.use", "resource": provider + "#*", "effect": "allow"},
+		)
+	}
+	mcpServer := map[string]any{
+		"type":     "local",
+		"command":  []string{mcpExe, "mcp"},
+		"cwd":      cwd,
+		"codemode": false,
+		"protocol": "legacy",
+		"pool":     false,
+		"environment": map[string]string{
+			"FAZAI_SOCKET":      socket,
+			"FAZAI_MCP_SESSION": capability,
+		},
+		"timeout": map[string]int{
+			"startup":   openCodeMCPStartupMS,
+			"catalog":   openCodeMCPCatalogMS,
+			"execution": openCodeMCPExecutionMS,
+		},
+	}
+	agents := map[string]any{
+		"fazai": map[string]any{
+			"system":      prompt,
+			"description": "Operate the desktop through fazai's verified tools",
+			"mode":        "primary",
+			"permissions": permissionRules,
+		},
+		"build":   map[string]any{"hidden": true},
+		"general": map[string]any{"hidden": true},
+		"explore": map[string]any{"hidden": true},
+	}
+	cfg := map[string]any{
+		"$schema":       "https://opencode.ai/config.json",
+		"update":        "disable",
+		"share":         "disabled",
+		"automations":   false,
+		"snapshots":     false,
+		"formatter":     false,
+		"lsp":           false,
+		"websearch":     false,
+		"warming":       false,
+		"compaction":    map[string]any{"auto": false, "background": false},
+		"skills":        []string{},
+		"commands":      map[string]any{},
+		"instructions":  []string{},
+		"plugins":       []string{},
+		"permissions":   permissionRules,
+		"policies":      policies,
+		"default_agent": "fazai",
+		"agents":        agents,
+		"mcp": map[string]any{
+			"servers": map[string]any{"fazai": mcpServer},
+		},
+		"experimental": map[string]any{
+			"all_flags": false,
+			"todo":      false,
+			// v2.5 core/src/session/blob.ts uses media_blob only to externalize inline media to
+			// SQLite; off keeps data: media inline. core/src/tool/mcp.ts lowers MCP image parts to
+			// data: file content independently. rich_media is read only by packages/tui for display.
+			"media_blob":            false,
+			"artifacts":             false,
+			"console_watches":       false,
+			"full_codemode":         false,
+			"codemode_repl":         false,
+			"codemode_agents":       false,
+			"machines":              false,
+			"machine_relays":        false,
+			"home_memory":           false,
+			"project_overlay":       false,
+			"opencode_api":          false,
+			"mcp_skills":            false,
+			"compaction_jobs":       false,
+			"sqlite_fts":            false,
+			"google_ai_plan":        false,
+			"browser_stream_tunnel": false,
+			"rich_media":            false,
+			"mcp_apps":              false,
+			"video_generate":        false,
+			"image_generate":        false,
+		},
+	}
+	if model != "" {
+		cfg["model"] = model
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encode OpenCode config: %w", err)
+	}
+	return out, nil
+}
+
+// writeOpenCodeConfig creates a config exclusively with mode 0600 and verifies the resulting
+// regular file before returning. The caller's private directory cleanup removes it on error.
+func writeOpenCodeConfig(path string, content []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create OpenCode config: %w", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("secure OpenCode config: %w", err)
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write OpenCode config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close OpenCode config: %w", err)
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("verify OpenCode config: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		return fmt.Errorf("OpenCode config has mode %v, want regular 0600", st.Mode())
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("OpenCode config owner information unavailable")
+	}
+	if int(sys.Uid) != os.Geteuid() {
+		return fmt.Errorf("OpenCode config is owned by uid %d, want %d", sys.Uid, os.Geteuid())
+	}
+	return nil
+}
+
+// prepareOpenCodePrivateDB creates the database parent and an empty database before any CLI
+// process runs. SQLite otherwise creates it through the process umask, commonly 0644; OpenCode
+// chmods it later, but credentials must never exist at that mode even transiently.
+func prepareOpenCodePrivateDB(path string) error {
+	parent := filepath.Dir(path)
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		return fmt.Errorf("create OpenCode private database directory: %w", err)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		return fmt.Errorf("secure OpenCode private database directory: %w", err)
+	}
+	if err := verifyPrivateRoot(parent); err != nil {
+		return fmt.Errorf("verify OpenCode private database directory: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create OpenCode private login database: %w", err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("secure OpenCode private login database: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close OpenCode private login database: %w", err)
+	}
+	return verifyOpenCodePrivateDB(path)
+}
+
+// seedOpenCodeAuth performs the exact V2.5 export/import transfer. The export command reads the
+// source database; the import command reads JSON only from stdin and writes the private database.
+// Stdout and stdin both stay in memory and are bounded by the process runner. Credential buffers
+// are zeroed after use. No command output is included in errors because it can contain raw secrets.
+// exportStage reports that export or export scoping failed, before import could run.
+func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (exportStage bool, err error) {
+	// The optional target reduces how many source credentials enter memory when a provider is
+	// selected. Local scope validation remains mandatory because target resolution is metadata,
+	// not a security boundary, and because modelless sessions intentionally export unscoped.
+	exportArgs := []string{"auth", "export"}
+	if provider != "" {
+		exportArgs = append(exportArgs, provider)
+	}
+	exportArgs = append(exportArgs, "--standalone", "--log-level", "none")
+	exportOut, err := runOpenCodeCommand(ctx, run, exe, exportArgs, exportEnv, cwd, nil, "auth export")
+	if err != nil {
+		return true, err
+	}
+	scoped, metadata, scopeErr := scopeOpenCodeAuthExport(exportOut, provider)
+	zeroBytes(exportOut)
+	if scopeErr != nil {
+		return true, scopeErr
+	}
+	defer zeroBytes(scoped)
+	if prepareImport == nil {
+		return false, fmt.Errorf("agent: no OpenCode auth import configurator")
+	}
+	if err := prepareImport(metadata); err != nil {
+		return false, err
+	}
+	importOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "import", "--standalone", "--log-level", "none"}, importEnv, cwd, scoped, "auth import")
+	zeroBytes(importOut)
+	if err != nil {
+		return false, err
+	}
+	listOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, listEnv, cwd, nil, "auth list")
+	if err != nil {
+		zeroBytes(listOut)
+		return false, err
+	}
+	verifyErr := verifyOpenCodeAuthList(listOut, metadata)
+	zeroBytes(listOut)
+	return false, verifyErr
+}
+
+// openCodeMissingProviderError returns the final preparation error after an explicit
+// provider/model's scoped export failure. It classifies model unavailability only when a
+// successful redacted source auth-list query proves that the selected integration has no usable
+// key/oauth credential and another integration has a usable stored account. Context, timeout and
+// failed-group-kill export errors stay ordinary without running an extra query. A probe failure
+// keeps the original error, joined with the sanitized typed probe error when cancellation,
+// deadline or a failed group kill occurred so a possibly leaked child is never hidden; generic
+// probe failures, malformed or unknown source schemas and missing logins leave the original error.
+func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, exe string, sourceEnv []string, cwd, provider, requestedModel string, cause error) error {
+	if provider == "" || requestedModel == "" || ctx.Err() != nil {
+		return cause
+	}
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	var killErr *tools.GroupKillError
+	if errors.As(cause, &killErr) {
+		return cause
+	}
+	out, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, sourceEnv, cwd, nil, "source auth list")
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return errors.Join(cause, err)
+		}
+		var probeKillErr *tools.GroupKillError
+		if errors.As(err, &probeKillErr) {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
+	defer zeroBytes(out)
+	if ctx.Err() != nil {
+		return errors.Join(cause, ctx.Err())
+	}
+	if !openCodeSourceAuthListProvesMissingProvider(out, provider) {
+		return cause
+	}
+	return &ModelUnavailableError{Model: requestedModel, Err: errors.New("agent: OpenCode model provider isn't available")}
+}
+
+// openCodeSourceAuthListProvesMissingProvider validates the redacted V2 source auth-list schema
+// without retaining metadata and reports whether it positively proves that the selected
+// integration has no key/oauth credential while another integration has a usable stored account.
+// Unknown connection types or methods, missing fields and malformed lists never prove absence.
+func openCodeSourceAuthListProvesMissingProvider(data []byte, provider string) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var list []*struct {
+		ID          *string `json:"id"`
+		Name        *string `json:"name"`
+		Connections *[]*struct {
+			Type   *string `json:"type"`
+			ID     *string `json:"id"`
+			Label  *string `json:"label"`
+			Method *string `json:"method"`
+			Name   *string `json:"name"`
+		} `json:"connections"`
+	}
+	if err := decodeCatalogJSON(trimmed, &list); err != nil {
+		return false
+	}
+	selectedUsable := false
+	otherUsable := false
+	for _, integration := range list {
+		if integration == nil || integration.ID == nil || *integration.ID == "" ||
+			integration.Name == nil || *integration.Name == "" || integration.Connections == nil {
+			return false
+		}
+		usable := false
+		for _, connection := range *integration.Connections {
+			if connection == nil || connection.Type == nil {
+				return false
+			}
+			switch *connection.Type {
+			case "credential":
+				if connection.ID == nil || *connection.ID == "" || connection.Label == nil || connection.Method == nil {
+					return false
+				}
+				switch *connection.Method {
+				case "key", "oauth":
+					usable = true
+				case "external":
+				default:
+					return false
+				}
+			case "env":
+				if connection.Name == nil || *connection.Name == "" {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		if usable {
+			if *integration.ID == provider {
+				selectedUsable = true
+			} else {
+				otherUsable = true
+			}
+		}
+	}
+	return !selectedUsable && otherUsable
+}
+
+// runOpenCodeCommand runs one bounded CLI command through the reviewed process supervisor. The
+// stdin byte slice is already bounded by the caller; stdout/stderr use the same cap. Nonzero exit
+// details stay generic because OpenCode writes auth errors (and possibly credential material) to stderr.
+func runOpenCodeCommand(ctx context.Context, run openCodeProcessFunc, exe string, args, env []string, cwd string, stdin []byte, action string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("agent: OpenCode %s: %w", action, err)
+	}
+	if len(stdin) > openCodeAuthMaxBytes {
+		return nil, fmt.Errorf("agent: OpenCode %s input is too large", action)
+	}
+	cctx, cancel := context.WithTimeout(ctx, openCodeAuthCommandTimeout)
+	defer cancel()
+	argv := append([]string{exe}, args...)
+	res, err := run(cctx, tools.Cmd{
+		Argv:      argv,
+		Env:       env,
+		Dir:       cwd,
+		Stdin:     stdin,
+		MaxOutput: openCodeAuthMaxBytes,
+		ReapGroup: true,
+	})
+	zeroBytes(res.Stderr)
+	if err != nil {
+		zeroBytes(res.Stdout)
+		// RunProcess errors carry context causes and *tools.GroupKillError, never process output.
+		// Preserve exactly those typed causes but do not wrap arbitrary runner error text: tests inject
+		// runners, and an unknown implementation must not be able to place auth diagnostics in ours.
+		cause := openCodeRunnerCause(err)
+		// Context state is typed and ours, not arbitrary runner text. Preserve it even when a
+		// runner returns a plain error without wrapping the context cause (injected runners, or
+		// a partial kill failure joined without the context).
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(cause, ctxErr) {
+			cause = errors.Join(cause, ctxErr)
+		} else if ctxErr == nil {
+			if timeoutErr := cctx.Err(); timeoutErr != nil && !errors.Is(cause, timeoutErr) {
+				cause = errors.Join(cause, timeoutErr)
+			}
+		}
+		if ctx.Err() == nil && cctx.Err() != nil {
+			if cause != nil {
+				return nil, fmt.Errorf("agent: OpenCode %s timed out: %w", action, cause)
+			}
+			return nil, fmt.Errorf("agent: OpenCode %s timed out", action)
+		}
+		if cause != nil {
+			return nil, fmt.Errorf("agent: OpenCode %s did not complete: %w", action, cause)
+		}
+		return nil, fmt.Errorf("agent: OpenCode %s did not complete", action)
+	}
+	if res.OutputIncomplete || res.StdoutDropped > 0 {
+		zeroBytes(res.Stdout)
+		return nil, fmt.Errorf("agent: OpenCode %s output is incomplete or too large", action)
+	}
+	if res.ExitCode != 0 {
+		zeroBytes(res.Stdout)
+		return nil, fmt.Errorf("agent: OpenCode %s failed with exit status %d", action, res.ExitCode)
+	}
+	return res.Stdout, nil
+}
+
+func openCodeRunnerCause(err error) error {
+	var causes []error
+	if errors.Is(err, context.Canceled) {
+		causes = append(causes, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		causes = append(causes, context.DeadlineExceeded)
+	}
+	var killErr *tools.GroupKillError
+	if errors.As(err, &killErr) {
+		// Keep the typed failure without copying an arbitrary underlying runner diagnostic.
+		causes = append(causes, &tools.GroupKillError{Err: errors.New("process group could not be stopped")})
+	}
+	return errors.Join(causes...)
+}
+
+// scopeOpenCodeAuthExport validates the exact exported credential envelope and keeps stored
+// account credentials only. External credentials are references to outside secret stores and are
+// never imported. When provider is explicit, entries for every other integration are dropped.
+func scopeOpenCodeAuthExport(data []byte, provider string) ([]byte, []openCodeScopedCredential, error) {
+	var entries []json.RawMessage
+	// Every array element is a mutable copy of the export. Scrub all of them, including entries
+	// decoded before a later syntax error, skipped external/other-provider credentials and partially
+	// validated entries, on every return path.
+	defer func() {
+		for _, raw := range entries {
+			zeroBytes(raw)
+		}
+	}()
+	if err := decodeCatalogJSON(data, &entries); err != nil {
+		return nil, nil, fmt.Errorf("agent: OpenCode auth export is not valid credential JSON")
+	}
+	scoped := make([]json.RawMessage, 0, len(entries))
+	metadata := make([]openCodeScopedCredential, 0, len(entries))
+	active := false
+	for _, raw := range entries {
+		meta, valueType, err := inspectOpenCodeCredential(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		if valueType == "external" || (provider != "" && meta.integrationID != provider) {
+			continue
+		}
+		scoped = append(scoped, raw)
+		metadata = append(metadata, openCodeScopedCredential{id: meta.id, integrationID: meta.integrationID, method: valueType})
+		active = active || meta.active
+	}
+	if len(scoped) == 0 {
+		if provider != "" {
+			return nil, nil, fmt.Errorf("agent: no stored OpenCode login for the selected provider")
+		}
+		return nil, nil, fmt.Errorf("agent: OpenCode isn't logged in: run opencode auth login")
+	}
+	if !active {
+		return nil, nil, fmt.Errorf("agent: the stored OpenCode login has no active account")
+	}
+	out, err := json.Marshal(scoped)
+	for _, raw := range scoped {
+		zeroBytes(raw)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("agent: encode scoped OpenCode login")
+	}
+	return out, metadata, nil
+}
+
+// verifyOpenCodeAuthList checks the isolated auth list metadata after import. The JSON shape is
+// v2.5 cli auth list --format json: [{id,name,connections}] (packages/cli/src/commands/handlers/
+// auth/list.ts:21-33). schema/src/connection.ts:18-38 permits exactly {type:"credential",id,label,
+// method:key|oauth|external,status?} and {type:"env",name,status?}; core/src/integration.ts:384-397
+// emits method from credential.value.type and uses "env" in JSON (the human table alone says
+// "environment"). The empty private database starts with no conflicting IDs, so imported stored
+// credentials must be exactly the scoped set and no environment connection may appear.
+func verifyOpenCodeAuthList(data []byte, want []openCodeScopedCredential) error {
+	var integrations []struct {
+		ID          *string `json:"id"`
+		Name        *string `json:"name"`
+		Connections []struct {
+			Type   *string `json:"type"`
+			ID     *string `json:"id"`
+			Label  *string `json:"label"`
+			Method *string `json:"method"`
+			Name   *string `json:"name"`
+		} `json:"connections"`
+	}
+	if err := decodeCatalogJSON(data, &integrations); err != nil {
+		return fmt.Errorf("agent: OpenCode auth list is not valid metadata JSON")
+	}
+	seen := make(map[int]bool, len(want))
+	credentialCount := 0
+	for _, integration := range integrations {
+		if integration.ID == nil || integration.Name == nil {
+			return fmt.Errorf("agent: OpenCode auth list has malformed integration metadata")
+		}
+		for _, connection := range integration.Connections {
+			if connection.Type == nil {
+				return fmt.Errorf("agent: OpenCode auth list has malformed connection metadata")
+			}
+			switch *connection.Type {
+			case "env":
+				return fmt.Errorf("agent: OpenCode isolated login unexpectedly uses an environment credential")
+			case "credential":
+				if connection.ID == nil || connection.Label == nil || connection.Method == nil {
+					return fmt.Errorf("agent: OpenCode auth list has malformed credential metadata")
+				}
+				credentialCount++
+				matched := false
+				for i, expected := range want {
+					if seen[i] || expected.id != *connection.ID || expected.integrationID != *integration.ID || expected.method != *connection.Method {
+						continue
+					}
+					seen[i] = true
+					matched = true
+					break
+				}
+				if !matched {
+					return fmt.Errorf("agent: OpenCode auth import created unexpected credential metadata")
+				}
+			default:
+				return fmt.Errorf("agent: OpenCode auth list has an unsupported connection type")
+			}
+		}
+	}
+	if credentialCount != len(want) || len(seen) != len(want) {
+		return fmt.Errorf("agent: OpenCode auth import credential count does not match the scoped login")
+	}
+	return nil
+}
+
+type openCodeCredentialMeta struct {
+	id            string
+	integrationID string
+	active        bool
+}
+
+type openCodeScopedCredential struct {
+	id            string
+	integrationID string
+	method        string
+}
+
+func inspectOpenCodeCredential(raw json.RawMessage) (openCodeCredentialMeta, string, error) {
+	var wire struct {
+		ID            *string         `json:"id"`
+		IntegrationID *string         `json:"integrationID"`
+		Label         *string         `json:"label"`
+		Active        *bool           `json:"active"`
+		Value         json.RawMessage `json:"value"`
+	}
+	fields := map[string]json.RawMessage(nil)
+	// Decoding creates a second mutable copy of value and one copy per value field. Scrub those
+	// copies before returning; the entry itself is scrubbed by scopeOpenCodeAuthExport after import
+	// encoding, while credential strings are never decoded into immutable Go strings.
+	defer func() {
+		zeroBytes(wire.Value)
+		for _, field := range fields {
+			zeroBytes(field)
+		}
+	}()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
+	}
+	if rest := raw[dec.InputOffset():]; !openCodeJSONWhitespaceOnly(rest) {
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
+	}
+	if wire.ID == nil || wire.IntegrationID == nil || wire.Label == nil || wire.Active == nil || len(bytes.TrimSpace(wire.Value)) == 0 {
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
+	}
+	if err := json.Unmarshal(wire.Value, &fields); err != nil || len(fields) == 0 {
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has malformed credential value")
+	}
+	typeRaw, ok := fields["type"]
+	if !ok {
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has malformed credential value")
+	}
+	var valueType string
+	switch {
+	case bytes.Equal(bytes.TrimSpace(typeRaw), []byte(`"oauth"`)):
+		valueType = "oauth"
+	case bytes.Equal(bytes.TrimSpace(typeRaw), []byte(`"key"`)):
+		valueType = "key"
+	case bytes.Equal(bytes.TrimSpace(typeRaw), []byte(`"external"`)):
+		valueType = "external"
+	default:
+		return openCodeCredentialMeta{}, "", fmt.Errorf("agent: OpenCode auth export has an unsupported credential type")
+	}
+	if valueType != "external" {
+		if err := validateOpenCodeCredentialValue(fields, valueType); err != nil {
+			return openCodeCredentialMeta{}, "", err
+		}
+	}
+	return openCodeCredentialMeta{id: *wire.ID, integrationID: *wire.IntegrationID, active: *wire.Active}, valueType, nil
+}
+
+func validateOpenCodeCredentialValue(fields map[string]json.RawMessage, valueType string) error {
+	var allowed map[string]bool
+	var required []string
+	switch valueType {
+	case "oauth":
+		allowed = map[string]bool{"type": true, "methodID": true, "refresh": true, "access": true, "expires": true, "metadata": true}
+		required = []string{"type", "methodID", "refresh", "access", "expires"}
+	case "key":
+		// configuration is the pre-v2.1 form-answer shape accepted by V2.5 auth import.
+		allowed = map[string]bool{"type": true, "key": true, "metadata": true, "configuration": true}
+		required = []string{"type", "key"}
+	default:
+		return fmt.Errorf("agent: OpenCode auth export has an unsupported credential type")
+	}
+	for name := range fields {
+		if !allowed[name] {
+			return fmt.Errorf("agent: OpenCode auth export has an unexpected credential field")
+		}
+	}
+	for _, name := range required {
+		if _, ok := fields[name]; !ok {
+			return fmt.Errorf("agent: OpenCode auth export is missing credential data")
+		}
+	}
+	for _, name := range []string{"type", "methodID", "refresh", "access", "key"} {
+		raw, ok := fields[name]
+		if !ok {
+			continue
+		}
+		// Do not unmarshal credential strings into immutable Go strings: refresh/access/key are
+		// secrets that cannot be zeroed afterward. The enclosing JSON decoder has already proven
+		// each RawMessage syntactically valid, so a leading quote is the complete type check here.
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			return fmt.Errorf("agent: OpenCode auth export has malformed credential value")
+		}
+	}
+	if raw, ok := fields["expires"]; ok {
+		var expires int64
+		if err := json.Unmarshal(raw, &expires); err != nil || expires < 0 {
+			return fmt.Errorf("agent: OpenCode auth export has malformed credential expiry")
+		}
+	}
+	for _, name := range []string{"metadata", "configuration"} {
+		raw, ok := fields[name]
+		if !ok {
+			continue
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
+		}
+	}
+	return nil
+}
+
+func verifyOpenCodePrivateDB(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("agent: OpenCode private login database was not created")
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		return fmt.Errorf("agent: OpenCode private login database has mode %v, want regular 0600", st.Mode())
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("agent: OpenCode private login database owner information unavailable")
+	}
+	if int(sys.Uid) != os.Geteuid() {
+		return fmt.Errorf("agent: OpenCode private login database is owned by uid %d, want %d", sys.Uid, os.Geteuid())
+	}
+	return nil
+}
+
+func openCodeJSONWhitespaceOnly(rest []byte) bool {
+	for _, b := range rest {
+		switch b {
+		case ' ', '\n', '\r', '\t':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}

@@ -473,18 +473,9 @@ func runCatalogProgram(ctx context.Context, deps catalogDeps, cli, exe string, a
 }
 
 func decodeCatalogJSON(data []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(v); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return errors.New("trailing JSON data")
-		}
-		return err
-	}
-	return nil
+	// json.Unmarshal validates the complete input as one JSON value without decoding trailing
+	// data into interface{}, so malformed credential bytes cannot be copied there as secrets.
+	return json.Unmarshal(data, v)
 }
 
 type codexCatalog struct {
