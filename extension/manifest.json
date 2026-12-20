@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "fazai browser",
+  "version": "0.1.0",
+  "description": "Lets fazai see and act in the active browser tab.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA28jfefvhy2rivLrYWxZ7a/2sNTcNg+cMHn6r7FbuItWdHgK0dvMWLz2C2pnSBsHKhCS7osZIwMPsTEVNJ+i3/qyewJa68JGJjC5TmHdMFCPy/h6KunDI54kBND6HeZa0yMrNHUkqL/Ulhv6rmdIzNImJTGkyV/TaLi0P+ARTEnmTrRoW9Dsh/DzrMOMLHTN2oNHr4LK86bbYl205lSxCTzyyBM2g7C9L0pYiLCs8PA2+Gi65fNGFsk28BjMolomGNYZs/Xe1u9fQr2HYVTxWDOOYIcGllGegl+wbRO+3+uM27k+YV99Ggl/aiPZ2VwMxSCEgOY/3qc5d5108a/9yMwIDAQAB",
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "snapshot.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}
