@@ -12,8 +12,8 @@ import (
 )
 
 // settingsTestCtl counts host reads of the current settings and can refuse writes without
-// storing them. The embedded fake still owns the memory image; its own event bus is not the
-// one the app subscribes to, so tests publish EvSettings explicitly after store.
+// storing them. The embedded fake owns the memory image but publishes on its own bus, so a
+// successful update is republished on the test bus the app subscribes to; store writes silently.
 type settingsTestCtl struct {
 	*testController
 
@@ -35,7 +35,11 @@ func (c *settingsTestCtl) UpdateSettings(s core.Settings) error {
 	if err != nil {
 		return err
 	}
-	return c.testController.Controller.UpdateSettings(s)
+	if err := c.testController.Controller.UpdateSettings(s); err != nil {
+		return err
+	}
+	c.Publish(core.Event{Kind: core.EvSettings})
+	return nil
 }
 
 func (c *settingsTestCtl) failUpdates(err error) {
@@ -64,10 +68,11 @@ func startSettingsRig(t *testing.T, st core.Status) (*windowRig, *settingsTestCt
 	return r, ctl, stop
 }
 
-func publishStoredSettings(t *testing.T, ctl *settingsTestCtl, s core.Settings) {
+func updateSettings(t *testing.T, ctl *settingsTestCtl, s core.Settings) {
 	t.Helper()
-	ctl.store(t, s)
-	ctl.Publish(core.Event{Kind: core.EvSettings})
+	if err := ctl.UpdateSettings(s); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
 }
 
 func publishActiveTurn(r *windowRig) {
@@ -193,7 +198,7 @@ func TestAppEvSettingsUpdatesYoloIdleAndActive(t *testing.T) {
 			on := core.DefaultSettings()
 			on.Approvals = core.ApproveYolo
 			reads := ctl.settingsReads()
-			publishStoredSettings(t, ctl, on)
+			updateSettings(t, ctl, on)
 			waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
 			after, _, _, _, _ := h.snapshot()
@@ -210,7 +215,7 @@ func TestAppEvSettingsUpdatesYoloIdleAndActive(t *testing.T) {
 			off := core.DefaultSettings()
 			reads = ctl.settingsReads()
 			_, refreshes, _, _, _ = h.snapshot()
-			publishStoredSettings(t, ctl, off)
+			updateSettings(t, ctl, off)
 			waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 			after, _, _, _, _ = h.snapshot()
 			if after.Yolo {
@@ -233,10 +238,9 @@ func TestAppEvSettingsAppliesEdgeAndOverlayOnce(t *testing.T) {
 	changed := core.DefaultSettings()
 	changed.HUDEdge = "bottom"
 	changed.ShowOverlay = false
-	ctl.store(t, changed)
 	reads := ctl.settingsReads()
 	_, refreshes, _, _, _ := h.snapshot()
-	ctl.Publish(core.Event{Kind: core.EvSettings})
+	updateSettings(t, ctl, changed)
 	ctl.Publish(core.Event{Kind: core.EvSettings})
 	waitSettingsFlush(t, r, ctl, reads, 2, refreshes)
 
@@ -250,7 +254,7 @@ func TestAppEvSettingsAppliesEdgeAndOverlayOnce(t *testing.T) {
 	restore := core.DefaultSettings()
 	reads = ctl.settingsReads()
 	_, refreshes, _, _, _ = h.snapshot()
-	publishStoredSettings(t, ctl, restore)
+	updateSettings(t, ctl, restore)
 	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom", "top"}) {
 		t.Fatalf("SetEdge calls after restore = %v, want [bottom top]", got)
@@ -273,10 +277,9 @@ func TestAppSuccessfulSaveAndLocalEchoApplyOnce(t *testing.T) {
 	saved.HUDEdge = "bottom"
 	saved.ShowOverlay = false
 	saved.Approvals = core.ApproveYolo
-	ctl.store(t, saved)
 	reads := ctl.settingsReads()
 	_, refreshes, _, _, _ := h.snapshot()
-	ctl.Publish(core.Event{Kind: core.EvSettings})
+	updateSettings(t, ctl, saved)
 	r.onMain(t, func() { w.hooks.applied(saved) })
 	ctl.Publish(core.Event{Kind: core.EvSettings})
 	waitSettingsFlush(t, r, ctl, reads, 2, refreshes)
@@ -296,10 +299,9 @@ func TestAppSuccessfulSaveAndLocalEchoApplyOnce(t *testing.T) {
 	unrelated.Model = "claude-sonnet-4-7"
 	unrelated.Effort = "high"
 	unrelated.Language = "en-US"
-	ctl.store(t, unrelated)
 	reads = ctl.settingsReads()
 	_, refreshes, _, _, _ = h.snapshot()
-	ctl.Publish(core.Event{Kind: core.EvSettings})
+	updateSettings(t, ctl, unrelated)
 	r.onMain(t, func() { w.hooks.applied(unrelated) })
 	waitSettingsFlush(t, r, ctl, reads, 1, refreshes)
 
