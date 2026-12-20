@@ -28,11 +28,11 @@ The model list contains only entries for which fazai has positive evidence of im
 
 - **Claude Code** has no model-listing command. The list is its documented portable aliases: `opus`, `sonnet`, `haiku` and `fable`. None is marked as the default because the CLI doesn't report one.
 - **Codex** entries come from the catalog bundled with the installed CLI, filtered to visible entries whose input modalities include images. That catalog is picker evidence, not proof that your account can use the model. When a session starts, fazai checks Codex's live provider catalog and accepts the effective model only when that catalog shows image input. If a requested model isn't usable there and the live catalog positively identifies one image-capable default, that default is used before the first paid turn and the capsule says so. Without such a default, startup fails.
-- **OpenCode** entries are the installation's `provider/model` list intersected with fresh [models.dev](https://models.dev/) v2 catalog metadata. An entry is included only when that metadata explicitly lists image input and the model's effective route uses a protocol that carries images in tool results (Responses, Messages or Interactions).
+- **OpenCode** entries are the installation's `provider/model` list intersected with fresh [models.dev](https://models.dev/) metadata. An entry is included only when that metadata positively says the model accepts images.
 
 A missing model is therefore not proof that the model is invalid or that your account lacks it, and a listed model is not a promise of account access. Prefer a listed model, or leave **Model** empty for the agent's own default.
 
-OpenCode's list needs the fixed public v2 models.dev catalog request. That fixed URL includes only a static query, with no cookies, credentials, chosen model, account or task data. If you are offline, the request times out or the metadata is missing, too large or malformed, the list fails with “image-capable models cannot be verified” instead of guessing. That error affects reading the list. It does not by itself mean an already selected model or the default can't run.
+OpenCode's list needs the network request for models.dev metadata. If you are offline, the request times out or the metadata is missing, too large or malformed, the list fails with “image-capable models cannot be verified” instead of guessing. That error affects reading the list. It does not by itself mean an already selected model or the default can't run.
 
 ### Empty models and stale choices
 

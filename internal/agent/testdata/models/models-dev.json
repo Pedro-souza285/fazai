@@ -1,380 +1,84 @@
 {
-  "opencode-go": {
-    "id": "opencode-go",
-    "name": "OpenCode Go",
-    "env": [],
-    "models": {
-      "kimi-k3.1-pro": {
-        "id": "kimi-k3.1-pro",
-        "type": "chat",
-        "name": "Kimi K3.1 Pro",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/jpeg", "image/png"], "output": ["text"]},
-        "api": {
-          "chat-completions": {
-            "base_url": "https://opencode.ai/inference/go/openai/v1",
-            "sdk": {
-              "aisdk": "@ai-sdk/openai-compatible",
-              "opencodeai": "@opencode/ai/providers/openai-compatible"
-            }
-          }
-        },
-        "recommended_api": "chat-completions"
-      },
-      "muse-ember-1.1": {
-        "id": "muse-ember-1.1",
-        "type": "chat",
-        "name": "Muse Ember 1.1",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/jpeg", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "base_url": "https://opencode.ai/inference/go/openai/v1",
-            "sdk": {
-              "aisdk": "@ai-sdk/openai",
-              "opencodeai": "@opencode/ai/providers/openai/responses"
-            }
-          }
-        },
-        "recommended_api": "responses"
-      }
-    }
-  },
   "providera": {
     "id": "providera",
     "name": "Provider A",
-    "env": [],
     "models": {
-      "attach": {
-        "id": "attach",
-        "type": "chat",
-        "name": "Provider A Attachment",
-        "release_date": "2026-01-01",
-        "attachment": true,
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "cap-object": {
-        "id": "cap-object",
-        "type": "chat",
-        "name": "Provider A Capability Object",
-        "release_date": "2026-01-01",
-        "capabilities": {"input": {"text": true, "image": true}},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "fallback": {
-        "id": "fallback",
-        "type": "chat",
-        "name": "Provider A Fallback",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "chat-completions": {
-            "sdk": {}
-          },
-          "messages": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/anthropic"}
-          }
-        }
-      },
-      "recommended-unknown": {
-        "id": "recommended-unknown",
-        "type": "chat",
-        "name": "Provider A Recommended Unknown",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "future"
-      },
-      "route-modalities-text": {
-        "id": "route-modalities-text",
-        "type": "chat",
-        "name": "Provider A Route Text Only",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"},
-            "modalities": {"input": ["text"], "output": ["text"]}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "malformed-alternate": {
-        "id": "malformed-alternate",
-        "type": "chat",
-        "name": "Provider A Malformed Alternate",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          },
-          "chat-completions": {
-            "sdk": "opencodeai"
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "group/model": {
-        "id": "group/model",
-        "type": "chat",
-        "name": "Provider A Nested Model",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/amazon-bedrock/mantle/responses"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "interactions": {
-        "id": "interactions",
-        "type": "chat",
-        "name": "Provider A Interactions",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/webp"], "output": ["text"]},
-        "api": {
-          "interactions": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/google-vertex/interactions"}
-          }
-        },
-        "recommended_api": "interactions"
-      },
-      "malformed-route": {
-        "id": "malformed-route",
-        "type": "chat",
-        "name": "Provider A Malformed Route",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": null
-        },
-        "recommended_api": "responses"
-      },
-      "malformed-sdk": {
-        "id": "malformed-sdk",
-        "type": "chat",
-        "name": "Provider A Malformed SDK",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": "opencodeai"
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "messages": {
-        "id": "messages",
-        "type": "chat",
-        "name": "Provider A Messages",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "messages": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/vercel-ai-gateway/messages"}
-          }
-        },
-        "recommended_api": "messages"
-      },
-      "ambiguous-cloudflare": {
-        "id": "ambiguous-cloudflare",
-        "type": "chat",
-        "name": "Provider A Ambiguous Cloudflare",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/cloudflare-ai-gateway"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "malformed-fields-alternate": {
-        "id": "malformed-fields-alternate",
-        "type": "chat",
-        "name": "Provider A Malformed Fields Alternate",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "base_url": 7,
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          },
-          "chat-completions": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "mime": {
-        "id": "mime",
-        "type": "chat",
-        "name": "Provider A MIME Image",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "messages": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/anthropic-compatible"}
-          }
-        },
-        "recommended_api": "messages"
-      },
-      "mismatched-sdk": {
-        "id": "mismatched-sdk",
-        "type": "chat",
-        "name": "Provider A Mismatched SDK",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "missing-sdk": {
-        "id": "missing-sdk",
-        "type": "chat",
-        "name": "Provider A Missing SDK",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {}
-        },
-        "recommended_api": "responses"
-      },
-      "nonchat": {
-        "id": "nonchat",
-        "type": "image",
-        "name": "Provider A Image Generator",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["image/png"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "recommended-after-chat": {
-        "id": "recommended-after-chat",
-        "type": "chat",
-        "name": "Provider A Recommended After Chat",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "chat-completions": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}
-          },
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
-      },
-      "recommended-chat": {
-        "id": "recommended-chat",
-        "type": "chat",
-        "name": "Provider A Recommended Chat",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          },
-          "chat-completions": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai-compatible"}
-          }
-        },
-        "recommended_api": "chat-completions"
+      "vision": {
+        "id": "vision",
+        "name": "Provider A Vision",
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
       },
       "text": {
         "id": "text",
-        "type": "chat",
         "name": "Provider A Text",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
+        "attachment": true,
+        "modalities": {"input": ["text"], "output": ["text"]}
       },
-      "unknown-protocol": {
-        "id": "unknown-protocol",
-        "type": "chat",
-        "name": "Provider A Unknown Protocol",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "mystery": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "mystery"
+      "attach": {
+        "id": "attach",
+        "name": "Provider A Attachment",
+        "attachment": true
       },
-      "unproven-aisdk": {
-        "id": "unproven-aisdk",
-        "type": "chat",
-        "name": "Provider A Unproven AI SDK",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "messages": {
-            "sdk": {"aisdk": "gitlab-ai-provider"}
-          }
-        },
-        "recommended_api": "messages"
+      "cap-object": {
+        "id": "cap-object",
+        "name": "Provider A Capability Object",
+        "attachment": false,
+        "capabilities": {"input": {"text": true, "image": true}}
       },
-      "vision": {
-        "id": "vision",
-        "type": "chat",
-        "name": "Provider A Vision",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/png"], "output": ["text"]},
-        "api": {
-          "responses": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/openai/responses"}
-          }
-        },
-        "recommended_api": "responses"
+      "cap-array": {
+        "id": "cap-array",
+        "name": "Provider A Capability Array",
+        "attachment": false,
+        "capabilities": {"input": ["text", "image"]}
+      },
+      "cap-text": {
+        "id": "cap-text",
+        "name": "Provider A Capability Text",
+        "attachment": true,
+        "capabilities": {"input": {"text": true, "image": false}}
+      },
+      "cap-malformed": {
+        "id": "cap-malformed",
+        "name": "Provider A Capability Malformed",
+        "attachment": true,
+        "capabilities": "not-an-object"
+      },
+      "cap-bad-input": {
+        "id": "cap-bad-input",
+        "name": "Provider A Capability Bad Input",
+        "attachment": true,
+        "capabilities": {"input": 7}
+      },
+      "cap-missing-image": {
+        "id": "cap-missing-image",
+        "name": "Provider A Capability Missing Image",
+        "attachment": true,
+        "capabilities": {"input": {"text": true}}
+      },
+      "mime": {
+        "id": "mime",
+        "name": "Provider A MIME Image",
+        "attachment": false,
+        "modalities": {"input": ["text", "image/png"], "output": ["text"]}
+      },
+      "group/model": {
+        "id": "group/model",
+        "name": "Provider A Nested Model",
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
       }
     }
   },
   "other": {
     "id": "other",
-    "name": "Other",
-    "env": [],
+    "name": "Other Provider",
     "models": {
       "vision": {
         "id": "vision",
-        "type": "chat",
         "name": "Other Vision",
-        "release_date": "2026-01-01",
-        "modalities": {"input": ["text", "image/jpeg"], "output": ["text"]},
-        "api": {
-          "messages": {
-            "sdk": {"opencodeai": "@opencode/ai/providers/anthropic"}
-          }
-        },
-        "recommended_api": "messages"
+        "attachment": false,
+        "modalities": {"input": ["text", "image"], "output": ["text"]}
       }
     }
   }

@@ -457,9 +457,7 @@ func catalogResponseWithBody(status int, body io.ReadCloser) *http.Response {
 	return resp
 }
 
-const openCodeVisionModelJSON = `{"id":"vision","type":"chat","name":"Provider A Vision","release_date":"2026-01-01","modalities":{"input":["text","image/png"],"output":["text"]},"api":{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}},"recommended_api":"responses"}`
-
-const openCodeMetadataOneVision = `{"providera":{"id":"providera","name":"Provider A","env":[],"models":{"vision":` + openCodeVisionModelJSON + `}}}`
+const openCodeMetadataOneVision = `{"providera":{"models":{"vision":{"name":"Provider A Vision","attachment":true}}}}`
 
 func metadataFastDeps(t *testing.T, doer catalogHTTPDoer) catalogDeps {
 	t.Helper()
@@ -747,28 +745,14 @@ func opencodeTestOutput() string {
 		"providera/text",
 		"providera/attach",
 		"providera/cap-object",
-		"providera/fallback",
-		"providera/messages",
-		"providera/interactions",
-		"providera/ambiguous-cloudflare",
-		"providera/malformed-fields-alternate",
+		"providera/cap-array",
+		"providera/cap-text",
+		"providera/cap-malformed",
+		"providera/cap-bad-input",
+		"providera/cap-missing-image",
 		"providera/mime",
 		"providera/group/model",
-		"providera/recommended-after-chat",
-		"providera/recommended-chat",
-		"providera/recommended-unknown",
-		"providera/route-modalities-text",
-		"providera/malformed-alternate",
-		"providera/mismatched-sdk",
-		"providera/unknown-protocol",
-		"providera/unproven-aisdk",
-		"providera/malformed-sdk",
-		"providera/malformed-route",
-		"providera/missing-sdk",
-		"providera/nonchat",
 		"providera/unknown",
-		"opencode-go/kimi-k3.1-pro",
-		"opencode-go/muse-ember-1.1",
 		"other/vision",
 		"missing/vision",
 		"providera/vision",
@@ -794,14 +778,12 @@ func TestListModelsOpenCodeDispatchIntersectsMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []core.ModelInfo{
-		{ID: "opencode-go/muse-ember-1.1", Name: "Muse Ember 1.1"},
 		{ID: "other/vision", Name: "Other Vision"},
-		{ID: "providera/fallback", Name: "Provider A Fallback"},
+		{ID: "providera/attach", Name: "Provider A Attachment"},
+		{ID: "providera/cap-array", Name: "Provider A Capability Array"},
+		{ID: "providera/cap-object", Name: "Provider A Capability Object"},
 		{ID: "providera/group/model", Name: "Provider A Nested Model"},
-		{ID: "providera/interactions", Name: "Provider A Interactions"},
-		{ID: "providera/messages", Name: "Provider A Messages"},
 		{ID: "providera/mime", Name: "Provider A MIME Image"},
-		{ID: "providera/recommended-after-chat", Name: "Provider A Recommended After Chat"},
 		{ID: "providera/vision", Name: "Provider A Vision"},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -947,8 +929,8 @@ func TestFetchOpenCodeMetadataUsesFixedPublicGETWithoutUserData(t *testing.T) {
 	if gotReq.URL.String() != modelsDevAPIURL {
 		t.Errorf("URL = %q, want fixed public catalog %q", gotReq.URL.String(), modelsDevAPIURL)
 	}
-	if gotReq.URL.RawQuery != "type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt" {
-		t.Errorf("metadata request query = %q, want fixed v2 catalog query", gotReq.URL.RawQuery)
+	if gotReq.URL.RawQuery != "" {
+		t.Errorf("metadata request query = %q, want empty", gotReq.URL.RawQuery)
 	}
 	if gotReq.Body != nil {
 		t.Errorf("metadata GET carried a body")
@@ -1467,148 +1449,41 @@ func TestParseOpenCodeVersion(t *testing.T) {
 }
 
 func TestOpenCodeVisionEvidence(t *testing.T) {
-	imageModalities := `{"input":["text","image/png"],"output":["text"]}`
-	textModalities := `{"input":["text"],"output":["text"]}`
-	responsesAPI := `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}}`
-	messagesAPI := `{"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/anthropic"}}}`
-	interactionsAPI := `{"interactions":{"sdk":{"opencodeai":"@opencode/ai/providers/google/interactions"}}}`
-	model := func(kind, modalities, api, recommended string) string {
-		rec := ""
-		if recommended != "" {
-			rec = `,"recommended_api":` + recommended
-		}
-		return fmt.Sprintf(`{"id":"test","name":"Test Model","type":%q,"modalities":%s,"api":%s%s}`, kind, modalities, api, rec)
+	modalities := func(input ...string) *openCodeModalities {
+		return &openCodeModalities{Input: input}
 	}
 	tests := []struct {
-		name     string
-		provider string
-		raw      string
-		want     bool
+		name  string
+		model openCodeModelMetadata
+		want  bool
 	}{
-		{name: "responses carries image", raw: model("chat", imageModalities, responsesAPI, `"responses"`), want: true},
-		{name: "messages carries image", raw: model("chat", `{"input":["text","image/jpeg"],"output":["text"]}`, messagesAPI, `"messages"`), want: true},
-		{name: "interactions carries image", raw: model("chat", `{"input":["text","image/webp"],"output":["text"]}`, interactionsAPI, `"interactions"`), want: true},
-		{name: "ambiguous cloudflare wrapper messages rejected", raw: model("chat", imageModalities, `{"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/cloudflare-ai-gateway"}}}`, `"messages"`), want: false},
-		{name: "ambiguous cloudflare wrapper responses rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/cloudflare-ai-gateway"}}}`, `"responses"`), want: false},
-		{name: "fixed xai wrapper responses", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/xai"}}}`, `"responses"`), want: true},
-		{name: "text only rejected", raw: model("chat", textModalities, responsesAPI, `"responses"`), want: false},
-		{name: "empty input rejected", raw: model("chat", `{"input":[],"output":["text"]}`, responsesAPI, `"responses"`), want: false},
-		{name: "legacy attachment has no v2 fallback", raw: `{"id":"test","name":"Test","type":"chat","attachment":true,"api":` + responsesAPI + `,"recommended_api":"responses"}`, want: false},
-		{name: "legacy capabilities has no v2 fallback", raw: `{"id":"test","name":"Test","type":"chat","capabilities":{"input":{"image":true}},"api":` + responsesAPI + `,"recommended_api":"responses"}`, want: false},
-		{name: "non-chat rejected", raw: model("image", imageModalities, responsesAPI, `"responses"`), want: false},
-		{name: "recommended chat drops despite responses first", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"chat-completions"`), want: false},
-		{name: "recommended responses wins over earlier chat", raw: model("chat", imageModalities, `{"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}},"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}}`, `"responses"`), want: true},
-		{name: "ineligible recommended rejected", raw: model("chat", imageModalities, `{"chat-completions":{"sdk":{}},"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/anthropic"}}}`, `"chat-completions"`), want: false},
-		{name: "missing recommended uses first eligible", raw: model("chat", imageModalities, `{"chat-completions":{"sdk":{}},"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/anthropic"}}}`, ``), want: true},
-		{name: "malformed recommended rejected without fallback", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/anthropic"}}}`, `7`), want: false},
-		{name: "unknown recommended rejected without fallback", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"messages":{"sdk":{"opencodeai":"@opencode/ai/providers/anthropic"}}}`, `"future"`), want: false},
-		{name: "google-vertex ignores recommendation", provider: "google-vertex", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/google-vertex/responses"}},"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"chat-completions"`), want: true},
-		{name: "route modalities image", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":["text","image/png"],"output":["text"]}}}`, `"responses"`), want: true},
-		{name: "route modalities text rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":["text"],"output":["text"]}}}`, `"responses"`), want: false},
-		{name: "route modalities empty rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":[],"output":["text"]}}}`, `"responses"`), want: false},
-		{name: "route modalities malformed rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":"image/png","output":["text"]}}}`, `"responses"`), want: false},
-		{name: "route modalities missing input rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"output":["text"]}}}`, `"responses"`), want: false},
-		{name: "unknown protocol rejected", raw: model("chat", imageModalities, `{"mystery":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}}`, `"mystery"`), want: false},
-		{name: "mismatched sdk rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"responses"`), want: false},
-		{name: "unknown sdk rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/future/responses"}}}`, `"responses"`), want: false},
-		{name: "ai sdk only rejected", raw: model("chat", imageModalities, `{"messages":{"sdk":{"aisdk":"gitlab-ai-provider"}}}`, `"messages"`), want: false},
-		{name: "malformed sdk rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":"opencodeai"}}`, `"responses"`), want: false},
-		{name: "malformed route entry rejected", raw: model("chat", imageModalities, `{"responses":null}`, `"responses"`), want: false},
-		{name: "malformed base_url rejects native route and alternate", raw: model("chat", imageModalities, `{"responses":{"base_url":7,"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"responses"`), want: false},
-		{name: "malformed capabilities rejects native route and alternate", raw: model("chat", imageModalities, `{"responses":{"capabilities":"bad","sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"responses"`), want: false},
-		{name: "malformed compatibility rejects native route and alternate", raw: model("chat", imageModalities, `{"responses":{"compatibility":[],"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"chat-completions":{"sdk":{"opencodeai":"@opencode/ai/providers/openai-compatible"}}}`, `"responses"`), want: false},
-		{name: "malformed capabilities inner field rejects route", raw: model("chat", imageModalities, `{"responses":{"capabilities":{"tools":{"freeform":"bad"}},"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}}`, `"responses"`), want: false},
-		{name: "malformed compatibility inner field rejects route", raw: model("chat", imageModalities, `{"responses":{"compatibility":{"media_input":7},"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}}`, `"responses"`), want: false},
-		{name: "malformed alternate route fails closed", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"chat-completions":{"sdk":"bad"}}`, `"responses"`), want: false},
-		{name: "missing sdk rejected", raw: model("chat", imageModalities, `{"responses":{}}`, `"responses"`), want: false},
-		{name: "malformed model modalities output rejected", raw: `{"id":"test","name":"Test","type":"chat","modalities":{"input":["text","image/png"],"output":"text"},"api":` + responsesAPI + `,"recommended_api":"responses"}`, want: false},
-		{name: "missing model modalities output rejected", raw: `{"id":"test","name":"Test","type":"chat","modalities":{"input":["text","image/png"]},"api":` + responsesAPI + `,"recommended_api":"responses"}`, want: false},
-		{name: "malformed model modalities input rejected", raw: `{"id":"test","name":"Test","type":"chat","modalities":{"input":"image/png","output":["text"]},"api":` + responsesAPI + `,"recommended_api":"responses"}`, want: false},
-		{name: "route modalities optional output accepted", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":["text","image/png"]}}}`, `"responses"`), want: true},
-		{name: "route modalities malformed output rejected", raw: model("chat", imageModalities, `{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"},"modalities":{"input":["text","image/png"],"output":"text"}}}`, `"responses"`), want: false},
-		{name: "duplicate route key rejected", raw: `{"id":"test","name":"Test","type":"chat","modalities":` + imageModalities + `,"api":{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}},"responses":{"sdk":{}}},"recommended_api":"responses"}`, want: false},
+		{name: "modalities image", model: openCodeModelMetadata{Modalities: modalities("text", "image")}, want: true},
+		{name: "modalities image MIME", model: openCodeModelMetadata{Modalities: modalities("text", "image/png")}, want: true},
+		{name: "text only overrides attachment", model: openCodeModelMetadata{Attachment: true, Modalities: modalities("text")}, want: false},
+		{name: "empty modalities override attachment", model: openCodeModelMetadata{Attachment: true, Modalities: &openCodeModalities{Input: []string{}}}, want: false},
+		{name: "attachment without input evidence", model: openCodeModelMetadata{Attachment: true}, want: true},
+		{name: "attachment false without input evidence", model: openCodeModelMetadata{}, want: false},
+		{name: "null capabilities are absent", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`null`)}, want: true},
+		{name: "capability object image", model: openCodeModelMetadata{Capabilities: []byte(`{"input":{"text":true,"image":true}}`)}, want: true},
+		{name: "capability object text overrides attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":{"text":true,"image":false}}`)}, want: false},
+		{name: "capability array image", model: openCodeModelMetadata{Capabilities: []byte(`{"input":["text","image"]}`)}, want: true},
+		{name: "capability array text", model: openCodeModelMetadata{Capabilities: []byte(`{"input":["text"]}`)}, want: false},
+		{name: "malformed capabilities JSON rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":`)}, want: false},
+		{name: "array capabilities rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`[]`)}, want: false},
+		{name: "scalar capabilities rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`"image"`)}, want: false},
+		{name: "numeric capability input rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":7}`)}, want: false},
+		{name: "capability object missing image rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":{"text":true}}`)}, want: false},
+		{name: "capability object bad bool rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":{"image":true,"text":"yes"}}`)}, want: false},
+		{name: "capability array bad element rejects attachment", model: openCodeModelMetadata{Attachment: true, Capabilities: []byte(`{"input":["text",1]}`)}, want: false},
+		{name: "malformed capabilities override modalities image", model: openCodeModelMetadata{Modalities: modalities("image"), Capabilities: []byte(`[]`)}, want: false},
+		{name: "conflicting explicit input evidence fails closed", model: openCodeModelMetadata{Modalities: modalities("text"), Capabilities: []byte(`{"input":{"image":true}}`)}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var m openCodeModelMetadata
-			if err := json.Unmarshal([]byte(tt.raw), &m); err != nil {
-				t.Fatalf("decode test metadata: %v", err)
-			}
-			provider := tt.provider
-			if provider == "" {
-				provider = "providera"
-			}
-			if got := openCodeModelSupportsVision(provider, m); got != tt.want {
-				t.Errorf("openCodeModelSupportsVision = %v, want %v", got, tt.want)
+			if got := openCodeModelHasImageInput(tt.model); got != tt.want {
+				t.Errorf("openCodeModelHasImageInput = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestOpenCodeKimiDroppedMuseKept(t *testing.T) {
-	var metadata map[string]openCodeProviderMetadata
-	if err := json.Unmarshal([]byte(catalogFixture(t, "models-dev.json")), &metadata); err != nil {
-		t.Fatal(err)
-	}
-	ids, err := parseOpenCodeIDs([]byte("opencode-go/kimi-k3.1-pro\nopencode-go/muse-ember-1.1\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := intersectOpenCodeModels(ids, metadata)
-	want := []core.ModelInfo{{ID: "opencode-go/muse-ember-1.1", Name: "Muse Ember 1.1"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("models = %#v, want %#v", got, want)
-	}
-}
-
-func TestOpenCodeDeclaredIdentityMustMatchCLI(t *testing.T) {
-	modelJSON := func(id string) string {
-		return fmt.Sprintf(`{"id":%q,"type":"chat","name":"Muse Ember 1.1","release_date":"2026-01-01","modalities":{"input":["text","image/png"],"output":["text"]},"api":{"responses":{"sdk":{"opencodeai":"@opencode/ai/providers/openai/responses"}}},"recommended_api":"responses"}`, id)
-	}
-	ids, err := parseOpenCodeIDs([]byte("opencode-go/muse-ember-1.1\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name       string
-		providerID string
-		modelKey   string
-		modelID    string
-		want       []core.ModelInfo
-	}{
-		{name: "matching declared ids", providerID: "opencode-go", modelKey: "muse-ember-1.1", modelID: "muse-ember-1.1", want: []core.ModelInfo{{ID: "opencode-go/muse-ember-1.1", Name: "Muse Ember 1.1"}}},
-		{name: "provider id mismatch", providerID: "other", modelKey: "muse-ember-1.1", modelID: "muse-ember-1.1", want: []core.ModelInfo{}},
-		{name: "provider id missing", providerID: "", modelKey: "muse-ember-1.1", modelID: "muse-ember-1.1", want: []core.ModelInfo{}},
-		{name: "model id mismatch", providerID: "opencode-go", modelKey: "muse-ember-1.1", modelID: "kimi-k3.1-pro", want: []core.ModelInfo{}},
-		{name: "borrowed model key", providerID: "opencode-go", modelKey: "kimi-k3.1-pro", modelID: "muse-ember-1.1", want: []core.ModelInfo{}},
-		{name: "model id empty", providerID: "opencode-go", modelKey: "muse-ember-1.1", modelID: "", want: []core.ModelInfo{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := fmt.Sprintf(`{"opencode-go":{"id":%q,"name":"OpenCode Go","env":[],"models":{%q:%s}}}`, tc.providerID, tc.modelKey, modelJSON(tc.modelID))
-			var metadata map[string]openCodeProviderMetadata
-			if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-				t.Fatal(err)
-			}
-			if got := intersectOpenCodeModels(ids, metadata); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("models = %#v, want %#v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestOpenCodeMalformedModelDoesNotDropCatalog(t *testing.T) {
-	raw := `{"providera":{"id":"providera","name":"Provider A","env":[],"models":{` +
-		`"broken":{"name":"Broken","type":"chat","modalities":{"input":"image/png","output":["text"]}},` +
-		`"vision":` + openCodeVisionModelJSON + `}}}`
-	var metadata map[string]openCodeProviderMetadata
-	if err := json.Unmarshal([]byte(raw), &metadata); err != nil {
-		t.Fatal(err)
-	}
-	ids := []openCodeID{{provider: "providera", model: "broken", full: "providera/broken"}, {provider: "providera", model: "vision", full: "providera/vision"}}
-	got := intersectOpenCodeModels(ids, metadata)
-	want := []core.ModelInfo{{ID: "providera/vision", Name: "Provider A Vision"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("models = %#v, want %#v", got, want)
 	}
 }
 
@@ -1909,27 +1784,11 @@ func TestModelDisplayNamesSanitizedAndBounded(t *testing.T) {
 		{provider: "p", model: "blob", full: "p/blob"},
 		{provider: "p", model: "words", full: "p/words"},
 	}
-	visionModel := func(id, name string) openCodeModelMetadata {
-		return openCodeModelMetadata{
-			ID:         id,
-			Name:       name,
-			Type:       "chat",
-			Modalities: &openCodeModalities{Input: []string{"text", "image/png"}},
-			Routes: []openCodeAPIRoute{{
-				protocol: "responses",
-				entry: openCodeAPIEntry{SDK: openCodeAPISDK{
-					OpenCodeAI: "@opencode/ai/providers/openai/responses",
-				}},
-			}},
-			RecommendedAPI: json.RawMessage(`"responses"`),
-			valid:          true,
-		}
-	}
-	metadata := map[string]openCodeProviderMetadata{"p": {ID: "p", Models: map[string]openCodeModelMetadata{
-		"ctrl":  visionModel("ctrl", "bad\x1b[31m\nname\x00"),
-		"empty": visionModel("empty", "\x00\x1b[0m \t\n"),
-		"blob":  visionModel("blob", strings.Repeat("z", 96)),
-		"words": visionModel("words", longWords),
+	metadata := map[string]openCodeProviderMetadata{"p": {Models: map[string]openCodeModelMetadata{
+		"ctrl":  {Name: "bad\x1b[31m\nname\x00", Attachment: true},
+		"empty": {Name: "\x00\x1b[0m \t\n", Attachment: true},
+		"blob":  {Name: strings.Repeat("z", 96), Attachment: true},
+		"words": {Name: longWords, Attachment: true},
 	}}}
 	openCode := intersectOpenCodeModels(ids, metadata)
 	if len(openCode) != 4 {
