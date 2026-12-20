@@ -1699,27 +1699,142 @@ func TestNewCodexOnInitRejectionKillsStartup(t *testing.T) {
 	requireFakeCodexCleanup(t, rec)
 }
 
+type newCodexStartupResult struct {
+	sess *CodexSession
+	err  error
+}
+
+// fakeCodexInitializeReceived scans only complete NDJSON record lines. The fake appends the
+// request before deciding not to answer it, while a concurrent reader can observe a missing file
+// or a final partial line during an append.
+func fakeCodexInitializeReceived(rec string) (pid int, ok bool) {
+	content, err := os.ReadFile(rec)
+	if err != nil {
+		return 0, false
+	}
+	end := bytes.LastIndexByte(content, '\n')
+	if end < 0 {
+		return 0, false
+	}
+	for _, line := range bytes.Split(content[:end], []byte("\n")) {
+		var entry fakeCodexRecordEntry
+		if json.Unmarshal(line, &entry) != nil {
+			continue
+		}
+		if entry.Kind == "start" {
+			pid = entry.PID
+			continue
+		}
+		if entry.Kind != "line" {
+			continue
+		}
+		var req struct {
+			Method string `json:"method"`
+		}
+		if json.Unmarshal([]byte(entry.Line), &req) == nil && req.Method == "initialize" && pid != 0 {
+			return pid, true
+		}
+	}
+	return 0, false
+}
+
+func requireFakeCodexPIDReaped(t *testing.T, pid int, startTime string) {
+	t.Helper()
+	got, err := rpcProcStartTime(pid)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err == nil && got != startTime {
+		// The numeric pid was reused; the fake child itself is therefore gone.
+		return
+	}
+	if err != nil {
+		t.Fatalf("inspect fake Codex process %d: %v", pid, err)
+	}
+	t.Fatalf("fake Codex process %d still exists after startup cleanup", pid)
+}
+
 func TestNewCodexStartupContextIsBounded(t *testing.T) {
 	fixture := newCodexTestFixture(t)
 	exe, rec := newFakeCodex(t, "silent")
 	opts := fixture.options()
 	opts.Executable = exe
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	resultCh := make(chan newCodexStartupResult, 1)
+	go func() {
+		sess, err := NewCodex(ctx, opts)
+		resultCh <- newCodexStartupResult{sess: sess, err: err}
+	}()
+
+	var result newCodexStartupResult
+	joined := false
+	joinConstructor := func(d time.Duration) bool {
+		if joined {
+			return true
+		}
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case result = <-resultCh:
+			joined = true
+			return true
+		case <-timer.C:
+			return false
+		}
+	}
+	t.Cleanup(func() {
+		cancel()
+		if !joinConstructor(10 * time.Second) {
+			t.Error("NewCodex constructor did not return after startup cancellation")
+			return
+		}
+		if result.sess != nil {
+			_ = result.sess.Close()
+		}
+	})
+
+	const readinessTimeout = 10 * time.Second
+	deadline := time.Now().Add(readinessTimeout)
+	ready := false
+	pid := 0
+	for !ready {
+		select {
+		case result = <-resultCh:
+			joined = true
+			t.Fatalf("NewCodex returned before the silent fake recorded initialize: session=%v error=%v", result.sess != nil, result.err)
+		default:
+		}
+		pid, ready = fakeCodexInitializeReceived(rec)
+		if ready {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("silent fake did not record initialize within %v", readinessTimeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	startTime, err := rpcProcStartTime(pid)
+	if err != nil {
+		t.Fatalf("silent fake initialize was recorded by pid %d, but its start time could not be read: %v", pid, err)
+	}
+
 	started := time.Now()
-	sess, err := NewCodex(ctx, opts)
-	if sess != nil {
-		t.Cleanup(func() { _ = sess.Close() })
+	cancel()
+	if !joinConstructor(3 * time.Second) {
+		t.Fatalf("startup cancellation did not return within 3s")
 	}
-	if err == nil || sess != nil {
-		t.Fatalf("NewCodex = %v, %v; want timeout", sess, err)
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("error = %v, want context deadline", err)
-	}
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
+	elapsed := time.Since(started)
+	if elapsed > 3*time.Second {
 		t.Fatalf("startup cancellation took %v", elapsed)
 	}
+	if result.err == nil || result.sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want cancellation", result.sess, result.err)
+	}
+	if !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("error = %v, want context cancellation", result.err)
+	}
+	requireFakeCodexPIDReaped(t, pid, startTime)
 	requireFakeCodexCleanup(t, rec)
 }
 
