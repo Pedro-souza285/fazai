@@ -47,6 +47,8 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case "live-target":
+		os.Exit(runLiveTarget())
 	}
 	os.Exit(m.Run())
 }
