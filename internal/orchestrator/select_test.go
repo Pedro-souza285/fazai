@@ -108,9 +108,10 @@ func TestStartAgentDispatchUsesSelectedConstructor(t *testing.T) {
 				t.Fatalf("session interface is non-nil (%T); constructor failure returned a typed nil or process", sess)
 			}
 			if tc.kind == core.AgentOpenCode {
-				want := "agent: OpenCode version check did not complete"
-				if err == nil || err.Error() != want {
-					t.Fatalf("err = %v, want OpenCode's redacted missing-executable failure %q", err, want)
+				want := "check opencode version for model catalog: opencode model catalog: start " + executable + ": fork/exec " + executable + ":"
+				if err == nil || !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "no such file or directory") ||
+					strings.Contains(err.Error(), opts.SessionCapability) {
+					t.Fatalf("err = %v, want OpenCode catalog preflight missing-executable failure with the absolute path and no capability, prefix %q", err, want)
 				}
 				return
 			}

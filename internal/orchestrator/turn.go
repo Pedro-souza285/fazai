@@ -446,10 +446,12 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 	}
 }
 
-// useModelFallback performs the one safe retry of a positively verified stale model on the
-// CLI default. It is deliberately conservative: anything the agent may already have said or
-// caused (text, a tool event or admitted call, a step or effect), a pause, cancellation, or a
-// settings change makes the original failure terminal rather than a candidate for replay.
+// useModelFallback performs the one safe retry of a positively verified stale model. Claude
+// and Codex retry on the CLI default; OpenCode retries on another positively image-capable
+// catalog model chosen by its adapter. The retry is deliberately conservative: anything the
+// agent may already have said or caused (text, a tool event or admitted call, a step or
+// effect), a pause, cancellation, or a settings change makes the original failure terminal
+// rather than a candidate for replay.
 func (c *Controller) useModelFallback(tr *turn, sub *subturn, s *session, res agent.Result, err error, firstTurn bool) bool {
 	var groupKill *tools.GroupKillError
 	unsafeCleanup := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &groupKill)
@@ -523,6 +525,9 @@ func (c *Controller) fallbackSelectionCurrentLocked(retry *fallbackRetry) bool {
 func modelFallbackNotice(kind core.AgentKind, requested, effective string) string {
 	requested = fallbackModelName(requested)
 	if effective == "" {
+		if agent.NormalizeKind(kind) == core.AgentOpenCode {
+			return "The model \"" + requested + "\" isn't available; trying another image-capable OpenCode model"
+		}
 		return "The model \"" + requested + "\" isn't available; using " + agentDisplayName(kind) + "'s default model"
 	}
 	return "The model \"" + requested + "\" isn't available; using \"" + fallbackModelName(effective) + "\""
@@ -544,16 +549,24 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 	requested := c.settings.Model
 	effort := c.settings.Effort
 	effective := requested
+	openCodeFallbackFrom := ""
+	fallbackUsed := false
 	if retry != nil {
 		kind = retry.selection.kind
 		requested = retry.selection.requested
 		effort = retry.selection.effort
-		effective = "" // a verified fallback always uses the CLI default
+		fallbackUsed = true
 	} else if fallback := c.modelFallback; fallback != nil {
 		if fallback.kind == kind && fallback.requested == requested && fallback.effort == effort {
-			effective = ""
+			fallbackUsed = true
 		} else {
 			c.modelFallback = nil
+		}
+	}
+	if fallbackUsed {
+		effective = "" // the backend-specific verified substitute; OpenCode chooses it in the adapter
+		if kind == core.AgentOpenCode {
+			openCodeFallbackFrom = requested
 		}
 	}
 	browserConnected := c.browserStatus() == ""
@@ -589,6 +602,7 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 	opts := c.deps.Agent
 	opts.SessionCapability = s.capability
 	opts.Kind, opts.Model, opts.Effort = s.kind, s.model, s.effort
+	opts.OpenCodeFallbackFrom = openCodeFallbackFrom
 	opts.KnownTools = nil
 	if s.kind != core.AgentClaude {
 		opts.KnownTools = inventoryBare

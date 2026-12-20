@@ -7,7 +7,7 @@ Change settings on the Settings page of the fazai window (`fazai ctl show window
 | setting | default | what it does |
 |---|---|---|
 | **Agent** | Claude Code | Which agent CLI does the work: Claude Code, Codex or OpenCode. Empty or `claude` means Claude Code. |
-| **Model** | The selected agent's default | A model name for the selected agent. Empty uses that CLI's own default. OpenCode model names are `provider/model`. An explicit effort variant can be written `provider/model#variant`. See [Agent, model and effort](#agent-model-and-effort). |
+| **Model** | The default model | A model name for the selected agent. Empty uses the default described in [Agent, model and effort](#agent-model-and-effort). OpenCode model names are `provider/model`. An explicit effort variant can be written `provider/model#variant`. |
 | **Effort** | Default | How long the agent thinks before acting: Low, Medium, High, X-high or Max. Empty uses the CLI default. |
 | **Ask before** | Important steps | When to stop for your OK. See [Approvals](./using.md#approvals). Commands always ask, unless yolo is on (`fazai ctl yolo on`). |
 | **Require takeover detection** | on | Act only while fazai can tell when you touch the mouse or keyboard. Turn off only if you can't join the `input` group. |
@@ -28,17 +28,19 @@ The model list contains only entries for which fazai has positive evidence of im
 
 - **Claude Code** has no model-listing command. The list is its documented portable aliases: `opus`, `sonnet`, `haiku` and `fable`. None is marked as the default because the CLI doesn't report one.
 - **Codex** entries come from the catalog bundled with the installed CLI, filtered to visible entries whose input modalities include images. That catalog is picker evidence, not proof that your account can use the model. When a session starts, fazai checks Codex's live provider catalog and accepts the effective model only when that catalog shows image input. If a requested model isn't usable there and the live catalog positively identifies one image-capable default, that default is used before the first paid turn and the capsule says so. Without such a default, startup fails.
-- **OpenCode** entries are the installation's `provider/model` list intersected with fresh [models.dev](https://models.dev/) metadata. An entry is included only when that metadata positively says the model accepts images.
+- **OpenCode** entries are the installation's `provider/model` list intersected with fresh [models.dev](https://models.dev/) metadata. An entry is included only when that metadata positively says the model accepts images. The first entry is marked Default. An explicit `provider/model` is checked against this catalog when a session starts. For `provider/model#variant`, the `provider/model` base is checked. If the catalog loads successfully but omits that model, fazai may try one other listed model before any action. If no listed model is available, startup ends with a clear error.
 
-A missing model is therefore not proof that the model is invalid or that your account lacks it, and a listed model is not a promise of account access. Prefer a listed model, or leave **Model** empty to use the model marked Default (for OpenCode, the first listed vision model, so fazai never runs a model that can't see the screen).
+A missing model is not proof that the model is invalid or that your account lacks it. For OpenCode it means only that image input isn't positively verified. A listed model is positive evidence of image input, not a guarantee of vision support or account access. Prefer a listed model, or leave **Model** empty to use the model marked Default (for OpenCode, the first listed vision model, so fazai never runs a model that can't see the screen).
 
-OpenCode's list needs the network request for models.dev metadata. If you are offline, the request times out or the metadata is missing, too large or malformed, the list fails with “image-capable models cannot be verified” instead of guessing. That error affects reading the list. It does not by itself mean an already selected model or the default can't run.
+OpenCode's list needs the network request for models.dev metadata. If you are offline, the request times out or the metadata is missing, too large or malformed, the list fails with “image-capable models cannot be verified” instead of guessing. Because startup uses the same positive evidence, that failure also stops an OpenCode session from starting. It is not proof that your account or the model itself is down. It means image input could not be verified.
 
 ### Empty models and stale choices
 
-Leave **Model** empty unless you know you want another one. Empty means the selected CLI's own default, not a model chosen by fazai.
+Leave **Model** empty unless you know you want another one. For Claude Code and Codex, empty means the CLI's own default, subject to the vision checks above. For OpenCode, empty means the first entry marked Default in the positive-image catalog, chosen by fazai rather than OpenCode's unverified CLI default.
 
-A saved model can go stale after an update, an account change or an edit to `settings.json`. fazai does not treat absence from a picker catalog as proof of that. Only when the backend positively verifies before the turn acts that the requested model isn't available does fazai use the CLI default and show a notice such as `The model "old-model" isn't available; using Claude's default model`. Ambiguous startup, network or provider failures are reported as errors rather than silently retried on another model.
+A saved model can go stale after an update, an account change or an edit to `settings.json`. For Claude Code and Codex, absence from a picker catalog is not proof of that. OpenCode checks the explicit base before any `#variant` against its positive catalog. A catalog or metadata error stops startup before any action.
+
+Only when the backend positively verifies before the turn acts that the requested model isn't available does fazai substitute another model and show a notice. Claude Code and Codex use the CLI default, as in `The model "old-model" isn't available; using Claude's default model`. OpenCode tries one other listed `provider/model` base instead of its CLI default. If no listed model with positive image evidence remains, the turn fails with a clear error. Ambiguous startup, network or provider failures are reported as errors rather than silently retried on another model.
 
 ### Effort
 
