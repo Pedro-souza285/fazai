@@ -3,6 +3,7 @@ package uitest
 import (
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -62,7 +63,7 @@ func TestPrivateTrayBusPathRefusesUnsafeAddresses(t *testing.T) {
 }
 
 func TestValidatePrivateTrayBusSocket(t *testing.T) {
-	path := directTempPath(t, "dbus-uitest-")
+	path := filepath.Join(t.TempDir(), "dbus-test")
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -74,30 +75,11 @@ func TestValidatePrivateTrayBusSocket(t *testing.T) {
 }
 
 func TestValidatePrivateTrayBusSocketRefusesNonSocket(t *testing.T) {
-	path := directTempPath(t, "dbus-uitest-")
+	path := filepath.Join(t.TempDir(), "dbus-test")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := validatePrivateTrayBusSocket(path); err == nil || !strings.Contains(err.Error(), "real unix socket") {
 		t.Fatalf("plain file error = %v, want real unix socket refusal", err)
 	}
-}
-
-// directTempPath reserves a direct /tmp/dbus-* name, then removes the placeholder so a unix
-// socket or test file can take exactly that path. The guard requires this flat shape.
-func directTempPath(t *testing.T, pattern string) string {
-	t.Helper()
-	f, err := os.CreateTemp("/tmp", pattern)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := f.Name()
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Remove(path) })
-	return path
 }

@@ -136,7 +136,7 @@ func validatePrivateTrayBusSocket(path string) error {
 		return fmt.Errorf("private bus socket %q must be a real unix socket (mode %v)", path, info.Mode())
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
+	if !ok || int64(st.Uid) != int64(os.Getuid()) {
 		return fmt.Errorf("private bus socket %q is not owned by uid %d", path, os.Getuid())
 	}
 	return nil
