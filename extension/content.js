@@ -163,6 +163,44 @@
     return ["a", "area"].includes(tagName(element)) && typeof element.hasAttribute === "function" && element.hasAttribute("href");
   }
 
+  function assertSafeLink(element) {
+    if (!isLink(element)) return;
+    if (element.hasAttribute("download")) fail("download links are not supported");
+    let href;
+    try {
+      href = element.href;
+    } catch (_) {
+      fail("link destination must be http or https");
+    }
+    if (typeof href !== "string" || href.length === 0) fail("link destination must be http or https");
+    let parsed;
+    try {
+      parsed = new URL(href);
+    } catch (_) {
+      fail("link destination must be http or https");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      fail("link destination must be http or https");
+    }
+  }
+
+  function validRuntimeId(value) {
+    return typeof value === "string" && value.length > 0 && value.trim() === value;
+  }
+
+  function resolveRuntimeId(env) {
+    if (hasOwn(env, "runtimeId")) return validRuntimeId(env.runtimeId) ? env.runtimeId : "";
+    const chromeFromEnv = env.chrome;
+    if (chromeFromEnv && chromeFromEnv.runtime && validRuntimeId(chromeFromEnv.runtime.id)) {
+      return chromeFromEnv.runtime.id;
+    }
+    const chromeGlobal = typeof globalThis !== "undefined" ? globalThis.chrome : null;
+    if (chromeGlobal && chromeGlobal.runtime && validRuntimeId(chromeGlobal.runtime.id)) {
+      return chromeGlobal.runtime.id;
+    }
+    return "";
+  }
+
   function keyActivation(element, key) {
     if (key === "Enter") {
       if (isNativeButtonLike(element) || isLink(element) || tagName(element) === "summary") return "click";
@@ -209,6 +247,7 @@
       throw new Error("snapshot helper is not available");
     }
     const snapshots = snapshotApi.createSnapshotState();
+    const runtimeId = resolveRuntimeId(env);
     const now = typeof env.now === "function" ? env.now : () => Date.now();
     const setTimeoutFn = typeof env.setTimeout === "function" ? env.setTimeout : (callback, delay) => {
       if (win && typeof win.setTimeout === "function") return win.setTimeout(callback, delay);
@@ -266,8 +305,24 @@
     }
 
     function assertLive(operation, deadline) {
-      if (operation.cancelled) fail("Canceled");
-      if (now() >= deadline) fail("Command deadline exceeded");
+      if (operation.cancelled) {
+        if (operation.effectDispatched) fail("Browser action outcome unknown");
+        fail("Canceled");
+      }
+      if (now() >= deadline) {
+        if (operation.effectDispatched) fail("Browser action outcome unknown");
+        fail("Command deadline exceeded");
+      }
+    }
+
+    function performEffect(operation, deadline, effect) {
+      assertLive(operation, deadline);
+      operation.effectDispatched = true;
+      return effect();
+    }
+
+    function dispatchEffect(element, event, operation, deadline) {
+      return performEffect(operation, deadline, () => dispatch(element, event));
     }
 
     function validateID(id) {
@@ -360,7 +415,7 @@
 
     function focusAndRevalidate(element, pair, operation, deadline) {
       if (typeof element.focus !== "function") fail("element cannot be focused");
-      element.focus({ preventScroll: true });
+      performEffect(operation, deadline, () => element.focus({ preventScroll: true }));
       return revalidateSame(pair, operation, deadline, element);
     }
 
@@ -379,10 +434,11 @@
       const pair = refPair(args, true);
       let element = resolveRef(pair, operation, deadline);
       requireClickable(element);
+      assertSafeLink(element);
       element = focusAndRevalidate(element, pair, operation, deadline);
       requireClickable(element);
-      assertLive(operation, deadline);
-      element.click();
+      assertSafeLink(element);
+      performEffect(operation, deadline, () => element.click());
       return makeResult(`Clicked ${pair.ref}.`, pair.snapshotID);
     }
 
@@ -431,21 +487,21 @@
       validateFillTarget(element, pair);
       element = focusAndRevalidate(element, pair, operation, deadline);
       validateFillTarget(element, pair);
-      assertLive(operation, deadline);
 
       const tag = tagName(element);
       if (tag === "input" || tag === "textarea") {
-        setNativeValue(element, tag === "input" ? "HTMLInputElement" : "HTMLTextAreaElement", args.text);
+        performEffect(operation, deadline, () => {
+          setNativeValue(element, tag === "input" ? "HTMLInputElement" : "HTMLTextAreaElement", args.text);
+        });
         if (element.value !== args.text) fail("the field did not accept the requested value");
-        dispatch(element, createInputEvent(args.text));
-        element = revalidateSame(pair, operation, deadline, element);
-        validateFillTarget(element, pair);
-        assertLive(operation, deadline);
-        dispatch(element, createEvent("change"));
       } else {
-        element.textContent = args.text;
-        dispatch(element, createInputEvent(args.text));
+        performEffect(operation, deadline, () => { element.textContent = args.text; });
       }
+      dispatchEffect(element, createInputEvent(args.text), operation, deadline);
+      element = revalidateSame(pair, operation, deadline, element);
+      validateFillTarget(element, pair);
+      assertLive(operation, deadline);
+      dispatchEffect(element, createEvent("change"), operation, deadline);
       return makeResult(`Filled ${pair.ref}.`, pair.snapshotID);
     }
 
@@ -494,13 +550,14 @@
       element = focusAndRevalidate(element, pair, operation, deadline);
       if (tagName(element) !== "select") fail(`element ${pair.ref} is not a select control`);
       const option = chooseOption(element, args.value);
-      assertLive(operation, deadline);
-      setNativeValue(element, "HTMLSelectElement", optionValue(option));
-      dispatch(element, createInputEvent(""));
+      performEffect(operation, deadline, () => {
+        setNativeValue(element, "HTMLSelectElement", optionValue(option));
+      });
+      dispatchEffect(element, createInputEvent(""), operation, deadline);
       element = revalidateSame(pair, operation, deadline, element);
       if (tagName(element) !== "select") fail(`element ${pair.ref} is not a select control`);
       assertLive(operation, deadline);
-      dispatch(element, createEvent("change"));
+      dispatchEffect(element, createEvent("change"), operation, deadline);
       return makeResult(`Selected an option on ${pair.ref}.`, pair.snapshotID);
     }
 
@@ -548,14 +605,14 @@
       return tagName(control) === "input" && TEXT_INPUT_TYPES.has(inputType(control));
     }
 
-    function submitForm(element) {
+    function submitForm(element, operation, deadline) {
       const form = closestForm(element);
       if (!form) fail("no form can be submitted");
       const controls = formControls(form);
       const submitter = defaultSubmitter(controls);
       if (submitter) {
         if (isDisabledControl(submitter)) return;
-        submitter.click();
+        performEffect(operation, deadline, () => submitter.click());
         return;
       }
       let blockingInputs = 0;
@@ -566,15 +623,16 @@
         }
       }
       if (typeof form.requestSubmit !== "function") fail("form submission is not supported");
-      form.requestSubmit();
+      performEffect(operation, deadline, () => form.requestSubmit());
     }
 
-    function performKeyDefault(element, action) {
+    function performKeyDefault(element, action, operation, deadline) {
       if (action === "click") {
         requireClickable(element);
-        element.click();
+        assertSafeLink(element);
+        performEffect(operation, deadline, () => element.click());
       } else if (action === "submit") {
-        submitForm(element);
+        submitForm(element, operation, deadline);
       }
     }
 
@@ -588,20 +646,22 @@
       const keyInfo = normalizeKey(args.key);
       let element = resolveRef(pair, operation, deadline);
       assertKeySemantics(element, keyInfo);
+      assertSafeLink(element);
       element = focusAndRevalidate(element, pair, operation, deadline);
       assertKeySemantics(element, keyInfo);
-      assertLive(operation, deadline);
+      assertSafeLink(element);
 
-      const downAllowed = dispatch(element, createKeyboardEvent("keydown", keyInfo));
+      const downEvent = createKeyboardEvent("keydown", keyInfo);
+      const downAllowed = dispatchEffect(element, downEvent, operation, deadline);
       element = revalidateSame(pair, operation, deadline, element);
       assertKeySemantics(element, keyInfo);
+      assertSafeLink(element);
 
       if (keyInfo.key === "Enter") {
         if (downAllowed) {
           const action = keyActivation(element, keyInfo.key);
           if (action !== "none") {
-            assertLive(operation, deadline);
-            performKeyDefault(element, action);
+            performKeyDefault(element, action, operation, deadline);
             const current = revalidateAfterEffect(pair, operation, deadline, element);
             if (!current) {
               return makeResult(`Pressed ${keyInfo.label} on ${pair.ref}. Take a fresh snapshot.`, pair.snapshotID);
@@ -610,19 +670,21 @@
           }
         }
         assertLive(operation, deadline);
-        dispatch(element, createKeyboardEvent("keyup", keyInfo));
+        const upEvent = createKeyboardEvent("keyup", keyInfo);
+        dispatchEffect(element, upEvent, operation, deadline);
         return makeResult(`Pressed ${keyInfo.label} on ${pair.ref}.`, pair.snapshotID);
       }
 
       assertLive(operation, deadline);
-      const upAllowed = dispatch(element, createKeyboardEvent("keyup", keyInfo));
+      const upEvent = createKeyboardEvent("keyup", keyInfo);
+      const upAllowed = dispatchEffect(element, upEvent, operation, deadline);
       element = revalidateSame(pair, operation, deadline, element);
       assertKeySemantics(element, keyInfo);
+      assertSafeLink(element);
       if (keyInfo.key === " " && downAllowed && upAllowed) {
         const action = keyActivation(element, keyInfo.key);
         if (action !== "none") {
-          assertLive(operation, deadline);
-          performKeyDefault(element, action);
+          performKeyDefault(element, action, operation, deadline);
         }
       }
       return makeResult(`Pressed ${keyInfo.label} on ${pair.ref}.`, pair.snapshotID);
@@ -674,8 +736,7 @@
       const dx = args.direction === "right" ? pixels : args.direction === "left" ? -pixels : 0;
       const dy = args.direction === "down" ? pixels : args.direction === "up" ? -pixels : 0;
       element = revalidateSame(pair, operation, deadline, element);
-      assertLive(operation, deadline);
-      scrollByDelta(container, dx, dy);
+      performEffect(operation, deadline, () => scrollByDelta(container, dx, dy));
       return makeResult(`Scrolled ${args.direction} ${pixels} pixels.`, pair.snapshotID);
     }
 
@@ -821,7 +882,12 @@
       }
     }
 
+    function isTrustedSender(sender) {
+      return runtimeId.length > 0 && isPlainObject(sender) && sender.id === runtimeId && !sender.tab;
+    }
+
     function onMessage(message, sender, sendResponse) {
+      if (!isTrustedSender(sender)) return false;
       if (!isPlainObject(message)) return false;
       if (message.type === "fazai-cancel") {
         if (hasExactKeys(message, CANCEL_KEYS) && validateID(message.id)) handleCancel(message.id);
@@ -864,7 +930,7 @@
         return false;
       }
 
-      operation = { cancelled: false, cancelFn: null };
+      operation = { cancelled: false, effectDispatched: false, cancelFn: null };
       active.set(command.id, operation);
 
       if (command.method === "wait") {

@@ -8,6 +8,11 @@ import "./content.js";
 
 const { visibleText } = globalThis.fazaiSnapshot;
 const { createContentHandler } = globalThis.fazaiContent;
+const OWN_RUNTIME_ID = "fazai-test-extension-id";
+
+function trustedSender(overrides = {}) {
+  return { id: OWN_RUNTIME_ID, ...overrides };
+}
 
 class FakeEvent {
   constructor(type, init = {}) {
@@ -575,6 +580,7 @@ function makeHandler(fixture, options = {}) {
     document: fixture.document,
     window: fixture.window,
     snapshotApi: globalThis.fazaiSnapshot,
+    runtimeId: options.runtimeId === undefined ? OWN_RUNTIME_ID : options.runtimeId,
     now: () => clock.now,
     setTimeout: (callback, delay) => timers.setTimeout(callback, delay),
     clearTimeout: (id) => timers.clearTimeout(id),
@@ -590,13 +596,17 @@ function command(id, method, args, deadlineMS = 31000) {
   return { type: "fazai", id, method, args, deadline_ms: deadlineMS };
 }
 
-function callHandler(handler, message) {
+function callHandler(handler, message, sender = trustedSender()) {
   const state = { responded: false, response: undefined };
-  handler.onMessage(message, {}, (response) => {
+  handler.onMessage(message, sender, (response) => {
     state.responded = true;
     state.response = response;
   });
   return state;
+}
+
+function sendCancel(handler, id, sender = trustedSender()) {
+  return handler.onMessage(cancelEnvelope(id), sender, () => {});
 }
 
 function callSync(handler, message) {
@@ -609,6 +619,20 @@ function firstRef(text) {
   const match = /@e[1-9]\d*/u.exec(text);
   assert.ok(match, "snapshot text should contain a ref");
   return match[0];
+}
+
+function snapshotTarget(handler, id = "snap") {
+  const snapshot = callSync(handler, command(id, "snapshot", {}));
+  const refs = Array.from(snapshot.result.text.matchAll(/@e\d+/gu), (match) => match[0]);
+  assert.ok(refs.length > 0, "snapshot should contain a ref");
+  return { snapshotID: snapshot.result.snapshot_id, ref: refs[0], refs, text: snapshot.result.text };
+}
+
+const OUTCOME_UNKNOWN = "Browser action outcome unknown";
+
+function expectOutcomeUnknown(response) {
+  assert.equal(response.error, OUTCOME_UNKNOWN);
+  assert.equal(response.result, undefined);
 }
 
 function cancelEnvelope(id) {
@@ -689,7 +713,7 @@ test("duplicate active id does not delete the original wait and cancel cleans up
   assert.equal(timers.intervals.size, 1);
   assert.equal(waitState.responded, false);
 
-  handler.onMessage(cancelEnvelope("w1"), {}, () => {});
+  sendCancel(handler, "w1");
   assert.equal(waitState.responded, true);
   assert.match(waitState.response.error, /Canceled/u);
   assert.equal(observers[0].disconnected, true);
@@ -725,9 +749,9 @@ test("envelopes and argument keys are exact, nulls and half refs are rejected", 
   assert.match(callSync(handler, command("array-args", "snapshot", [])).error, /invalid arguments/u);
 
   const activeWait = callHandler(handler, command("w-extra", "wait", { selector: "#never", timeout_ms: 5000 }));
-  handler.onMessage({ type: "fazai-cancel", id: "w-extra", extra: true }, {}, () => {});
+  handler.onMessage({ type: "fazai-cancel", id: "w-extra", extra: true }, trustedSender(), () => {});
   assert.equal(activeWait.responded, false);
-  handler.onMessage(cancelEnvelope("w-extra"), {}, () => {});
+  sendCancel(handler, "w-extra");
   assert.equal(activeWait.responded, true);
   assert.match(activeWait.response.error, /Canceled/u);
   assert.equal(observers[0].disconnected, true);
@@ -1237,7 +1261,7 @@ test("wait checks visibility periodically with observer and cleans up on success
   const cancelState = callHandler(handler, command("w-cancel", "wait", { selector: "#cancel-ready", timeout_ms: 5000 }));
   assert.equal(observers.length, 2);
   assert.equal(timers.intervals.size, 1);
-  handler.onMessage(cancelEnvelope("w-cancel"), {}, () => {});
+  sendCancel(handler, "w-cancel");
   assert.equal(cancelState.responded, true);
   assert.match(cancelState.response.error, /Canceled/u);
   assert.equal(observers[1].disconnected, true);
@@ -1512,6 +1536,580 @@ test("generic errors use bounded sanitized Error.message and stay generic for no
   button.focus = () => { throw "raw secret string"; };
   const nonError = callSync(handler, command("click-non-error", "click", { snapshot_id: snapshotID, ref }));
   assert.equal(nonError.error, "Content script error");
+});
+
+test("unsafe link destinations and downloads are refused before focus or key dispatch and before defaults", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const cases = [
+    { key: "javascript", tag: "a", attrs: { href: "javascript:alert(1)", "aria-label": "Javascript link" }, pattern: /link destination/u },
+    { key: "role-button", tag: "a", attrs: { role: "button", href: "javascript:void(0)", "aria-label": "Role button link" }, pattern: /link destination/u },
+    { key: "data", tag: "a", attrs: { href: "data:text/html,hi", "aria-label": "Data link" }, pattern: /link destination/u },
+    { key: "file", tag: "a", attrs: { href: "file:///etc/passwd", "aria-label": "File link" }, pattern: /link destination/u },
+    { key: "download-empty", tag: "a", attrs: { href: "https://fixture.test/file", download: "", "aria-label": "Download link" }, pattern: /download/u },
+    { key: "area-data", tag: "area", attrs: { href: "data:text/html,area", "aria-label": "Area link" }, pattern: /link destination/u },
+  ];
+  const records = cases.map((spec) => {
+    const target = element(document, spec.tag, spec.attrs, spec.tag === "a" ? spec.key : undefined);
+    const record = { target, spec, keydowns: 0 };
+    target.addEventListener("focus", () => { record.focused = (record.focused || 0) + 1; });
+    target.addEventListener("keydown", () => { record.keydowns += 1; });
+    body.appendChild(target);
+    return record;
+  });
+  const safe = element(document, "a", { href: "/safe/path", "aria-label": "Safe relative" }, "Safe relative");
+  body.appendChild(safe);
+
+  const { handler } = makeHandler(fixture);
+  const snapshot = snapshotTarget(handler);
+  assert.equal(snapshot.refs.length, records.length + 1);
+
+  for (let index = 0; index < records.length; index += 1) {
+    const { target, spec, keydowns } = records[index];
+    const ref = snapshot.refs[index];
+    const click = callSync(handler, command(`click-${spec.key}`, "click", {
+      snapshot_id: snapshot.snapshotID, ref,
+    }));
+    assert.match(click.error, spec.pattern, spec.key);
+    assert.equal(click.result, undefined, spec.key);
+    assert.equal(target._focusCalls, 0, spec.key);
+    assert.equal(target._clickCount, 0, spec.key);
+    assert.equal(records[index].focused || 0, 0, spec.key);
+    assert.equal(keydowns, 0, spec.key);
+
+    const press = callSync(handler, command(`press-${spec.key}`, "press", {
+      snapshot_id: snapshot.snapshotID, ref, key: "Enter",
+    }));
+    assert.match(press.error, spec.pattern, spec.key);
+    assert.equal(target._focusCalls, 0, spec.key);
+    assert.equal(target._clickCount, 0, spec.key);
+    assert.equal(records[index].keydowns, 0, spec.key);
+  }
+
+  const safeClick = callSync(handler, command("click-safe", "click", {
+    snapshot_id: snapshot.snapshotID, ref: snapshot.refs[records.length],
+  }));
+  assert.ok(safeClick.result.text.includes("Clicked"));
+  assert.equal(safe._focusCalls, 1);
+  assert.equal(safe._clickCount, 1);
+
+  const changed = createFixture();
+  const focusDownload = element(changed.document, "a", { href: "https://fixture.test/ok", "aria-label": "Focus download" }, "Focus download");
+  focusDownload.addEventListener("focus", () => { focusDownload.setAttribute("download", ""); });
+  const keyDownload = element(changed.document, "a", { href: "https://fixture.test/ok", "aria-label": "Key download" }, "Key download");
+  let keyDownloadKeys = 0;
+  let keyDownloadKeyups = 0;
+  keyDownload.addEventListener("keydown", () => { keyDownloadKeys += 1; keyDownload.setAttribute("download", ""); });
+  keyDownload.addEventListener("keyup", () => { keyDownloadKeyups += 1; });
+  const hrefFocus = element(changed.document, "a", { href: "https://fixture.test/ok", "aria-label": "Href focus" }, "Href focus");
+  hrefFocus.addEventListener("focus", () => { hrefFocus.setAttribute("href", "javascript:alert(1)"); });
+  const hrefKey = element(changed.document, "a", { href: "https://fixture.test/ok", "aria-label": "Href key" }, "Href key");
+  let hrefKeydowns = 0;
+  hrefKey.addEventListener("keydown", () => { hrefKeydowns += 1; hrefKey.setAttribute("href", "data:text/html,x"); });
+  for (const target of [focusDownload, keyDownload, hrefFocus, hrefKey]) changed.body.appendChild(target);
+  const { handler: changedHandler } = makeHandler(changed);
+  const changedSnapshot = snapshotTarget(changedHandler);
+  const [focusDownloadRef, keyDownloadRef, hrefFocusRef, hrefKeyRef] = changedSnapshot.refs;
+
+  const focusDownloadClick = callSync(changedHandler, command("click-focus-download", "click", {
+    snapshot_id: changedSnapshot.snapshotID, ref: focusDownloadRef,
+  }));
+  assert.match(focusDownloadClick.error, /download/u);
+  assert.equal(focusDownload._focusCalls, 1);
+  assert.equal(focusDownload._clickCount, 0);
+
+  const keyDownloadPress = callSync(changedHandler, command("press-key-download", "press", {
+    snapshot_id: changedSnapshot.snapshotID, ref: keyDownloadRef, key: "Enter",
+  }));
+  assert.match(keyDownloadPress.error, /download/u);
+  assert.equal(keyDownload._focusCalls, 1);
+  assert.equal(keyDownloadKeys, 1);
+  assert.equal(keyDownloadKeyups, 0);
+  assert.equal(keyDownload._clickCount, 0);
+
+  const hrefFocusClick = callSync(changedHandler, command("click-href-focus", "click", {
+    snapshot_id: changedSnapshot.snapshotID, ref: hrefFocusRef,
+  }));
+  assert.match(hrefFocusClick.error, /changed since snapshot|link destination/u);
+  assert.equal(hrefFocus._focusCalls, 1);
+  assert.equal(hrefFocus._clickCount, 0);
+
+  const hrefKeyPress = callSync(changedHandler, command("press-href-key", "press", {
+    snapshot_id: changedSnapshot.snapshotID, ref: hrefKeyRef, key: "Enter",
+  }));
+  assert.match(hrefKeyPress.error, /changed since snapshot|link destination/u);
+  assert.equal(hrefKey._focusCalls, 1);
+  assert.equal(hrefKeydowns, 1);
+  assert.equal(hrefKey._clickCount, 0);
+});
+
+test("pre-effect cancellation and deadlines stay unchanged without dispatching effects", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const button = element(document, "button", {}, "Go");
+  const input = element(document, "input", { "aria-label": "Name", value: "old" });
+  body.appendChild(button);
+  body.appendChild(input);
+  const { handler, clock } = makeHandler(fixture);
+  const snapshot = snapshotTarget(handler);
+  const [buttonRef, inputRef] = snapshot.refs;
+
+  sendCancel(handler, "pre-click");
+  const canceled = callSync(handler, command("pre-click", "click", {
+    snapshot_id: snapshot.snapshotID, ref: buttonRef,
+  }));
+  assert.equal(canceled.error, "Canceled");
+  assert.equal(button._focusCalls, 0);
+  assert.equal(button._clickCount, 0);
+
+  let inputEvents = 0;
+  input.addEventListener("input", () => { inputEvents += 1; });
+  Object.defineProperty(input, "readOnly", {
+    configurable: true,
+    get() {
+      clock.now = 2000;
+      return false;
+    },
+  });
+  const expired = callSync(handler, command("deadline-fill", "fill", {
+    snapshot_id: snapshot.snapshotID, ref: inputRef, text: "new",
+  }, 2000));
+  assert.equal(expired.error, "Command deadline exceeded");
+  assert.equal(input._focusCalls, 0);
+  assert.equal(input.value, "old");
+  assert.equal(inputEvents, 0);
+});
+
+test("post-effect cancellation and deadlines report outcome unknown and stop further effects", () => {
+  const focusFixture = createFixture();
+  const { document, body, window } = focusFixture;
+  const clickButton = element(document, "button", {}, "Click");
+  const deadlineButton = element(document, "button", {}, "Deadline");
+  const input = element(document, "input", { "aria-label": "Name", value: "old" });
+  body.appendChild(clickButton);
+  body.appendChild(deadlineButton);
+  body.appendChild(input);
+  const focus = makeHandler(focusFixture);
+  const focusSnapshot = snapshotTarget(focus.handler);
+  clickButton.addEventListener("focus", () => {
+    sendCancel(focus.handler, "click-cancel");
+  });
+  const clickCancel = callSync(focus.handler, command("click-cancel", "click", {
+    snapshot_id: focusSnapshot.snapshotID, ref: focusSnapshot.refs[0],
+  }));
+  expectOutcomeUnknown(clickCancel);
+  assert.equal(clickButton._focusCalls, 1);
+  assert.equal(clickButton._clickCount, 0);
+
+  deadlineButton.addEventListener("focus", () => { focus.clock.now = 2000; });
+  const clickDeadline = callSync(focus.handler, command("click-deadline", "click", {
+    snapshot_id: focusSnapshot.snapshotID, ref: focusSnapshot.refs[1],
+  }, 2000));
+  expectOutcomeUnknown(clickDeadline);
+  assert.equal(deadlineButton._focusCalls, 1);
+  assert.equal(deadlineButton._clickCount, 0);
+
+  let inputEvents = 0;
+  let changes = 0;
+  input.addEventListener("input", () => { inputEvents += 1; });
+  input.addEventListener("change", () => { changes += 1; });
+  input.addEventListener("focus", () => { focus.clock.now = 3000; });
+  const fillDeadline = callSync(focus.handler, command("fill-deadline", "fill", {
+    snapshot_id: focusSnapshot.snapshotID, ref: focusSnapshot.refs[2], text: "new",
+  }, 3000));
+  expectOutcomeUnknown(fillDeadline);
+  assert.equal(input._focusCalls, 1);
+  assert.equal(input.value, "old");
+  assert.equal(inputEvents, 0);
+  assert.equal(changes, 0);
+
+  assert.ok(callSync(focus.handler, command("after-focus-outcomes", "snapshot", {})).result);
+  assert.equal(window.scrollCalls.length, 0);
+
+  const inputFixture = createFixture();
+  const { document: inputDocument, body: inputBody } = inputFixture;
+  const fillInput = element(inputDocument, "input", { "aria-label": "Name", value: "old" });
+  const select = element(inputDocument, "select", { "aria-label": "Choice" });
+  select.appendChild(element(inputDocument, "option", { value: "one" }, "One"));
+  inputBody.appendChild(fillInput);
+  inputBody.appendChild(select);
+  const inputCase = makeHandler(inputFixture);
+  const inputSnapshot = snapshotTarget(inputCase.handler);
+  const counters = { inputs: 0, changes: 0, selectInputs: 0, selectChanges: 0 };
+  fillInput.addEventListener("input", () => {
+    counters.inputs += 1;
+    sendCancel(inputCase.handler, "fill-cancel");
+  });
+  fillInput.addEventListener("change", () => { counters.changes += 1; });
+  const fillCancel = callSync(inputCase.handler, command("fill-cancel", "fill", {
+    snapshot_id: inputSnapshot.snapshotID, ref: inputSnapshot.refs[0], text: "new",
+  }));
+  expectOutcomeUnknown(fillCancel);
+  assert.equal(fillInput._focusCalls, 1);
+  assert.equal(fillInput.value, "new");
+  assert.equal(counters.inputs, 1);
+  assert.equal(counters.changes, 0);
+
+  select.addEventListener("input", () => {
+    counters.selectInputs += 1;
+    inputCase.clock.now = 3000;
+  });
+  select.addEventListener("change", () => { counters.selectChanges += 1; });
+  const selectDeadline = callSync(inputCase.handler, command("select-deadline", "select", {
+    snapshot_id: inputSnapshot.snapshotID, ref: inputSnapshot.refs[1], value: "one",
+  }, 3000));
+  expectOutcomeUnknown(selectDeadline);
+  assert.equal(select._focusCalls, 1);
+  assert.equal(select.value, "one");
+  assert.equal(counters.selectInputs, 1);
+  assert.equal(counters.selectChanges, 0);
+
+  const keyFixture = createFixture();
+  const { document: keyDocument, body: keyBody } = keyFixture;
+  const keyButton = element(keyDocument, "button", {}, "Activate");
+  keyBody.appendChild(keyButton);
+  const keyCase = makeHandler(keyFixture);
+  const keySnapshot = snapshotTarget(keyCase.handler);
+  const keyCounts = { keydowns: 0, keyups: 0, clicks: 0 };
+  keyButton.addEventListener("keydown", () => {
+    keyCounts.keydowns += 1;
+    keyButton.textContent = "Mutated";
+    sendCancel(keyCase.handler, "press-cancel");
+  });
+  keyButton.addEventListener("click", () => { keyCounts.clicks += 1; });
+  keyButton.addEventListener("keyup", () => { keyCounts.keyups += 1; });
+  const pressCancel = callSync(keyCase.handler, command("press-cancel", "press", {
+    snapshot_id: keySnapshot.snapshotID, ref: keySnapshot.ref, key: "Enter",
+  }));
+  expectOutcomeUnknown(pressCancel);
+  assert.equal(keyButton._focusCalls, 1);
+  assert.equal(keyCounts.keydowns, 1);
+  assert.equal(keyCounts.clicks, 0);
+  assert.equal(keyCounts.keyups, 0);
+  assert.equal(keyButton._clickCount, 0);
+  assert.equal(keyButton.textContent, "Mutated");
+
+  const keyDeadlineFixture = createFixture();
+  const deadlineKeyButton = element(keyDeadlineFixture.document, "button", {}, "Deadline key");
+  keyDeadlineFixture.body.appendChild(deadlineKeyButton);
+  const keyDeadlineCase = makeHandler(keyDeadlineFixture);
+  const keyDeadlineSnapshot = snapshotTarget(keyDeadlineCase.handler);
+  const deadlineCounts = { keydowns: 0, keyups: 0, clicks: 0 };
+  deadlineKeyButton.addEventListener("keydown", () => {
+    deadlineCounts.keydowns += 1;
+    deadlineKeyButton.textContent = "Mutated";
+    keyDeadlineCase.clock.now = 3000;
+  });
+  deadlineKeyButton.addEventListener("click", () => { deadlineCounts.clicks += 1; });
+  deadlineKeyButton.addEventListener("keyup", () => { deadlineCounts.keyups += 1; });
+  const pressDeadline = callSync(keyDeadlineCase.handler, command("press-deadline", "press", {
+    snapshot_id: keyDeadlineSnapshot.snapshotID, ref: keyDeadlineSnapshot.ref, key: "Enter",
+  }, 3000));
+  expectOutcomeUnknown(pressDeadline);
+  assert.equal(deadlineKeyButton._focusCalls, 1);
+  assert.equal(deadlineCounts.keydowns, 1);
+  assert.equal(deadlineCounts.clicks, 0);
+  assert.equal(deadlineCounts.keyups, 0);
+  assert.equal(deadlineKeyButton._clickCount, 0);
+  assert.equal(deadlineKeyButton.textContent, "Mutated");
+
+  const clickCancelFixture = createFixture();
+  const canceledClickButton = element(clickCancelFixture.document, "button", {}, "Click default");
+  clickCancelFixture.body.appendChild(canceledClickButton);
+  const clickCancelCase = makeHandler(clickCancelFixture);
+  const clickCancelSnapshot = snapshotTarget(clickCancelCase.handler);
+  let canceledClickKeydowns = 0;
+  let canceledClickKeyups = 0;
+  canceledClickButton.addEventListener("keydown", () => { canceledClickKeydowns += 1; });
+  canceledClickButton.addEventListener("keyup", () => { canceledClickKeyups += 1; });
+  canceledClickButton.addEventListener("click", () => {
+    sendCancel(clickCancelCase.handler, "press-click-cancel");
+  });
+  const pressClickCancel = callSync(clickCancelCase.handler, command("press-click-cancel", "press", {
+    snapshot_id: clickCancelSnapshot.snapshotID, ref: clickCancelSnapshot.ref, key: "Enter",
+  }));
+  expectOutcomeUnknown(pressClickCancel);
+  assert.equal(canceledClickButton._focusCalls, 1);
+  assert.equal(canceledClickKeydowns, 1);
+  assert.equal(canceledClickButton._clickCount, 1);
+  assert.equal(canceledClickKeyups, 0);
+
+  const doneFixture = createFixture();
+  const doneButton = element(doneFixture.document, "button", {}, "Done");
+  doneFixture.body.appendChild(doneButton);
+  const doneCase = makeHandler(doneFixture);
+  const doneSnapshot = snapshotTarget(doneCase.handler);
+  doneButton.addEventListener("click", () => {
+    sendCancel(doneCase.handler, "click-complete");
+  });
+  const completed = callSync(doneCase.handler, command("click-complete", "click", {
+    snapshot_id: doneSnapshot.snapshotID, ref: doneSnapshot.ref,
+  }));
+  assert.equal(completed.error, undefined);
+  assert.ok(completed.result.text.includes("Clicked"));
+  assert.equal(doneButton._focusCalls, 1);
+  assert.equal(doneButton._clickCount, 1);
+});
+
+test("contenteditable fill dispatches change after revalidation and stops on target changes or cancellation", () => {
+  function editableFixture() {
+    const fixture = createFixture();
+    const editable = element(fixture.document, "div", {
+      contenteditable: "true", "aria-label": "Notes",
+    }, "old");
+    fixture.body.appendChild(editable);
+    return { fixture, editable };
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    const order = [];
+    let inputEvent = null;
+    editable.addEventListener("focus", () => order.push("focus"));
+    editable.addEventListener("input", (event) => {
+      order.push("input");
+      inputEvent = event;
+    });
+    editable.addEventListener("change", () => order.push("change"));
+    const { handler } = makeHandler(fixture);
+    const snapshot = snapshotTarget(handler);
+    const filled = callSync(handler, command("edit-fill", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new notes",
+    }));
+    assert.ok(filled.result.text.includes("Filled"));
+    assert.equal(editable.textContent, "new notes");
+    assert.equal(editable._focusCalls, 1);
+    assert.deepEqual(editable._focusOptions, { preventScroll: true });
+    assert.deepEqual(order, ["focus", "input", "change"]);
+    assert.equal(inputEvent.inputType, "insertText");
+    assert.equal(inputEvent.data, "new notes");
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    editable.addEventListener("input", () => editable.remove());
+    let changes = 0;
+    editable.addEventListener("change", () => { changes += 1; });
+    const { handler } = makeHandler(fixture);
+    const snapshot = snapshotTarget(handler);
+    const result = callSync(handler, command("edit-detached", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new",
+    }));
+    assert.match(result.error, /element is detached/u);
+    assert.equal(editable.textContent, "new");
+    assert.equal(changes, 0);
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    let replacements = 0;
+    editable.addEventListener("input", () => {
+      editable.remove();
+      const replacement = element(fixture.document, "div", {
+        contenteditable: "true", "aria-label": "Notes",
+      }, "old");
+      fixture.body.appendChild(replacement);
+      replacement.addEventListener("change", () => { replacements += 1; });
+    });
+    let changes = 0;
+    editable.addEventListener("change", () => { changes += 1; });
+    const { handler } = makeHandler(fixture);
+    const snapshot = snapshotTarget(handler);
+    const result = callSync(handler, command("edit-replaced", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new",
+    }));
+    assert.match(result.error, /element is detached/u);
+    assert.equal(editable.textContent, "new");
+    assert.equal(changes, 0);
+    assert.equal(replacements, 0);
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    editable.addEventListener("input", () => editable.setAttribute("aria-readonly", "true"));
+    let changes = 0;
+    editable.addEventListener("change", () => { changes += 1; });
+    const { handler } = makeHandler(fixture);
+    const snapshot = snapshotTarget(handler);
+    const result = callSync(handler, command("edit-readonly", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new",
+    }));
+    assert.match(result.error, /read-only/u);
+    assert.equal(changes, 0);
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    let inputs = 0;
+    let changes = 0;
+    const handlerRef = makeHandler(fixture);
+    editable.addEventListener("input", () => {
+      inputs += 1;
+      sendCancel(handlerRef.handler, "edit-cancel");
+    });
+    editable.addEventListener("change", () => { changes += 1; });
+    const snapshot = snapshotTarget(handlerRef.handler);
+    const result = callSync(handlerRef.handler, command("edit-cancel", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new",
+    }));
+    expectOutcomeUnknown(result);
+    assert.equal(editable.textContent, "new");
+    assert.equal(inputs, 1);
+    assert.equal(changes, 0);
+  }
+
+  {
+    const { fixture, editable } = editableFixture();
+    let inputs = 0;
+    let changes = 0;
+    const handlerRef = makeHandler(fixture);
+    editable.addEventListener("input", () => {
+      inputs += 1;
+      handlerRef.clock.now = 3000;
+    });
+    editable.addEventListener("change", () => { changes += 1; });
+    const snapshot = snapshotTarget(handlerRef.handler);
+    const result = callSync(handlerRef.handler, command("edit-deadline", "fill", {
+      snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new",
+    }, 3000));
+    expectOutcomeUnknown(result);
+    assert.equal(editable.textContent, "new");
+    assert.equal(inputs, 1);
+    assert.equal(changes, 0);
+  }
+});
+
+test("registered listener accepts only own extension id senders without tab for calls and cancels", () => {
+  const fixture = createFixture();
+  const never = element(fixture.document, "div", { id: "never", hidden: "" }, "later");
+  fixture.body.appendChild(never);
+  const button = element(fixture.document, "button", {}, "Run");
+  fixture.body.appendChild(button);
+  const timers = makeTimers();
+  let listener = null;
+  const context = {
+    document: fixture.document,
+    window: fixture.window,
+    URL,
+    crypto: {
+      getRandomValues(bytes) {
+        return globalThis.crypto.getRandomValues(bytes);
+      },
+    },
+    setTimeout: (callback, delay) => timers.setTimeout(callback, delay),
+    clearTimeout: (id) => timers.clearTimeout(id),
+    setInterval: (callback, delay) => timers.setInterval(callback, delay),
+    clearInterval: (id) => timers.clearInterval(id),
+    chrome: {
+      runtime: {
+        id: OWN_RUNTIME_ID,
+        onMessage: {
+          addListener(fn) { listener = fn; },
+        },
+      },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(new URL("./snapshot.js", import.meta.url), "utf8"), context, { filename: "snapshot.js" });
+  vm.runInNewContext(fs.readFileSync(new URL("./content.js", import.meta.url), "utf8"), context, { filename: "content.js" });
+  assert.equal(typeof listener, "function");
+
+  function invoke(message, sender) {
+    const state = { responded: false, response: undefined, returned: undefined };
+    state.returned = listener(message, sender, (response) => {
+      state.responded = true;
+      state.response = response;
+    });
+    return state;
+  }
+
+  function vmCommand(id, method, args) {
+    return { type: "fazai", id, method, args, deadline_ms: Date.now() + 20000 };
+  }
+
+  const own = invoke(vmCommand("own-snapshot", "snapshot", {}), trustedSender());
+  assert.equal(own.responded, true);
+  assert.ok(own.response.result, JSON.stringify(own.response));
+  assert.ok(own.response.result.text.includes("snapshot "));
+  const ownSnapshot = own.response.result;
+
+  const badSenders = [
+    ["missing", undefined],
+    ["empty", {}],
+    ["foreign", { id: "foreign-extension-id" }],
+    ["tab", { id: OWN_RUNTIME_ID, tab: { id: 7 } }],
+    ["empty-tab", { id: OWN_RUNTIME_ID, tab: {} }],
+  ];
+  for (const [key, sender] of badSenders) {
+    const call = invoke(vmCommand(`bad-call-${key}`, "snapshot", {}), sender);
+    assert.equal(call.responded, false, key);
+    assert.equal(call.returned, false, key);
+
+    const malformed = invoke({ type: "fazai" }, sender);
+    assert.equal(malformed.responded, false, key);
+
+    const badClick = invoke(vmCommand(`bad-click-${key}`, "click", {
+      snapshot_id: ownSnapshot.snapshot_id, ref: "@e1",
+    }), sender);
+    assert.equal(badClick.responded, false, key);
+    assert.equal(button._focusCalls, 0, key);
+    assert.equal(button._clickCount, 0, key);
+
+    const badWait = invoke(vmCommand(`bad-wait-${key}`, "wait", { selector: "#never", timeout_ms: 5000 }), sender);
+    assert.equal(badWait.responded, false, key);
+    assert.equal(timers.intervals.size, 0, key);
+    assert.equal(timers.timeouts.size, 0, key);
+
+    const cancel = invoke(cancelEnvelope(`tomb-${key}`), sender);
+    assert.equal(cancel.returned, false, key);
+    const ownTomb = invoke(vmCommand(`tomb-${key}`, "snapshot", {}), trustedSender());
+    assert.equal(ownTomb.responded, true, key);
+    assert.ok(ownTomb.response.result, key);
+
+    const activeWait = invoke(vmCommand(`wait-${key}`, "wait", { selector: "#never", timeout_ms: 5000 }), trustedSender());
+    assert.equal(activeWait.responded, false, key);
+    assert.equal(timers.intervals.size, 1, key);
+    const ignoredCancel = invoke(cancelEnvelope(`wait-${key}`), sender);
+    assert.equal(ignoredCancel.returned, false, key);
+    assert.equal(activeWait.responded, false, key);
+    assert.equal(timers.intervals.size, 1, key);
+    assert.equal(timers.timeouts.size, 1, key);
+    invoke(cancelEnvelope(`wait-${key}`), trustedSender());
+    assert.equal(activeWait.responded, true, key);
+    assert.match(activeWait.response.error, /Canceled/u, key);
+    assert.equal(timers.intervals.size, 0, key);
+    assert.equal(timers.timeouts.size, 0, key);
+  }
+});
+
+test("injectable handler runtime id gates calls and cancels", () => {
+  const fixture = createFixture();
+  const hidden = element(fixture.document, "div", { id: "never", hidden: "" });
+  fixture.body.appendChild(hidden);
+  const { handler } = makeHandler(fixture, { runtimeId: "custom-runtime-id" });
+  const wrongSender = trustedSender();
+  const rightSender = { id: "custom-runtime-id" };
+
+  const ignored = callHandler(handler, command("wrong-call", "snapshot", {}), wrongSender);
+  assert.equal(ignored.responded, false);
+  const accepted = callHandler(handler, command("right-call", "snapshot", {}), rightSender);
+  assert.equal(accepted.responded, true);
+  assert.ok(accepted.response.result.text.includes("snapshot "));
+
+  const waitState = callHandler(handler, command("custom-wait", "wait", { selector: "#never", timeout_ms: 5000 }), rightSender);
+  assert.equal(waitState.responded, false);
+  assert.equal(sendCancel(handler, "custom-wait", wrongSender), false);
+  assert.equal(waitState.responded, false);
+  sendCancel(handler, "custom-wait", rightSender);
+  assert.equal(waitState.responded, true);
+  assert.match(waitState.response.error, /Canceled/u);
+
+  for (const runtimeId of [null, "", "   "]) {
+    const { handler: unconfigured } = makeHandler(fixture, { runtimeId });
+    for (const sender of [{}, { id: undefined }, trustedSender()]) {
+      const response = callHandler(unconfigured, command("unconfigured", "snapshot", {}), sender);
+      assert.equal(response.responded, false);
+    }
+  }
 });
 
 test("content initialization does not swallow setup errors", () => {
