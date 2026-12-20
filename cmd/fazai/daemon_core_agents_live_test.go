@@ -44,6 +44,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/diamondburned/gotk4/pkg/cairo"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
@@ -215,8 +216,7 @@ func TestLiveAgents(t *testing.T) {
 	}
 	waitForLiveClick(t, target.signal, positiveSnapshot)
 
-	assistant := liveAssistantText(positiveEvents)
-	if !strings.Contains(assistant, visibleToken) {
+	if !liveFinalAssistantHasVisibleToken(positiveEvents, visibleToken) {
 		t.Fatal(livePositiveFailure("the assistant's final text does not contain the exact visible token", positiveSnapshot))
 	}
 	positiveUsage := liveUsage(positiveEvents)
@@ -1220,15 +1220,21 @@ func (c *liveAgentEvents) errorText() string {
 	return "unknown agent error"
 }
 
-func liveAssistantText(evs []core.Event) string {
-	var b strings.Builder
-	for _, ev := range evs {
-		if ev.Kind == core.EvAssistantMessage {
-			b.WriteString(ev.Text)
-			b.WriteByte('\n')
+// Markdown emphasis and line wrapping can split a transcribed visual code
+// without changing its glyphs. Only those separators are ignored; the visual
+// token, all other punctuation and letter case remain exact.
+func liveVisibleTokenInText(text, token string) bool {
+	normalized := strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r == '*' || r == '_' {
+			return -1
 		}
-	}
-	return b.String()
+		return r
+	}, text)
+	return strings.Contains(normalized, token)
+}
+
+func liveFinalAssistantHasVisibleToken(evs []core.Event, token string) bool {
+	return liveVisibleTokenInText(liveFinalAssistantText(evs), token)
 }
 
 func liveFinalAssistantText(evs []core.Event) string {
@@ -2817,6 +2823,62 @@ func TestLiveVisibleTokenAlphabet(t *testing.T) {
 				t.Fatalf("token %q contains ambiguous or out-of-alphabet %q", token, r)
 			}
 		}
+	}
+}
+
+func TestLiveVisibleTokenInText(t *testing.T) {
+	const token = "ZNCFRE"
+	tests := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"exact token", "The code is ZNCFRE.", true},
+		{"split whitespace", "The code is ZNC \n\tFRE.", true},
+		{"markdown emphasis", "The code was **ZNC FRE**.", true},
+		{"wrong glyph", "The code is ZNCFRD.", false},
+		{"punctuation negative", "The code is ZNC-FRE.", false},
+		{"case negative", "The code is zncfre.", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := liveVisibleTokenInText(tt.text, token); got != tt.want {
+				t.Fatalf("token match in %q = %v, want %v", tt.text, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLiveFinalAssistantHasVisibleTokenUsesFinalMessage(t *testing.T) {
+	const token = "ZNCFRE"
+	tests := []struct {
+		name   string
+		events []core.Event
+		want   bool
+	}{
+		{
+			"earlier exact interim text is not enough",
+			[]core.Event{
+				{Kind: core.EvAssistantMessage, Text: "The code is ZNCFRE."},
+				{Kind: core.EvAssistantMessage, Text: "The code is ZNC-FRE."},
+			},
+			false,
+		},
+		{
+			"final formatted token is enough",
+			[]core.Event{
+				{Kind: core.EvAssistantMessage, Text: "The code is ZNC-FRE."},
+				{Kind: core.EvAssistantMessage, Text: "The code was **ZNC FRE**."},
+			},
+			true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := liveFinalAssistantHasVisibleToken(tt.events, token); got != tt.want {
+				t.Fatalf("final assistant token match = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
