@@ -14,7 +14,7 @@ import (
 
 const (
 	busWatcherName  = "org.kde.StatusNotifierWatcher"
-	busWatcherPath  = dbus.ObjectPath("/org/kde/StatusNotifierWatcher")
+	busWatcherPath  = dbus.ObjectPath("/StatusNotifierWatcher")
 	busWatcherIface = "org.kde.StatusNotifierWatcher"
 	busItemPrefix   = "org.kde.StatusNotifierItem"
 
