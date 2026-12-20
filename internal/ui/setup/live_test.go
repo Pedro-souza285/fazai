@@ -367,12 +367,19 @@ func testLiveBrowser(t *testing.T) {
 	requireNear(t, c, "the install link fill", fill(t, c, &link.Button, p), style.Light.Button, true)
 	requireText(t, c, "the install link", rect(t, c, link, p), style.Light.Button)
 
-	// A connected extension hides the link and clears the row.
+	// A connected extension hides the focused link, hands focus to Check again, and clears
+	// the row.
+	if !link.GrabFocus() || !link.IsFocus() {
+		t.Fatal("install link does not take keyboard focus before recovery")
+	}
 	healthy := core.Health{}
 	if !w.Post(func() { p.Apply(core.Event{Kind: core.EvHealth, Health: &healthy}) }) {
 		t.Fatal("post refused the health event")
 	}
 	w.Until("the connected extension", func() bool { return !link.Visible() })
+	if !p.recheck.IsFocus() {
+		t.Error("hiding the focused install link did not hand focus to Check again")
+	}
 	if r := p.rows[CheckBrowser]; r.mark.kind != markOK || r.detail.Visible() {
 		t.Errorf("connected browser row: mark %d detail visible %v, want a working row",
 			r.mark.kind, r.detail.Visible())
@@ -457,6 +464,9 @@ func testLiveUpdates(t *testing.T) {
 				if r.detail.IsFocus() {
 					t.Errorf("%s: hidden row %d detail kept keyboard focus", step, id)
 				}
+				if r.detail.GrabFocus() {
+					t.Errorf("%s: hidden row %d detail took keyboard focus", step, id)
+				}
 			}
 			if r.mark.kind != w.mark {
 				t.Errorf("%s: row %d mark %d, want %d", step, id, r.mark.kind, w.mark)
@@ -535,8 +545,8 @@ func testLiveUpdates(t *testing.T) {
 		claudeDetail.Text() != failView.rows[CheckClaude].detail {
 		t.Error("healthy cleared hidden detail or note text instead of caching it")
 	}
-	if claudeDetail.GrabFocus() {
-		t.Error("hidden cached detail took keyboard focus")
+	if !p.recheck.IsFocus() {
+		t.Error("hiding the focused detail did not hand focus to Check again")
 	}
 
 	// The same failing report reappears from the cache without label text work, and the
@@ -579,8 +589,12 @@ func testLiveUpdates(t *testing.T) {
 	}
 	expectOnly("pending hidden", "summary", name("title", CheckClaude), name("detail", CheckClaude))
 	expectCount("pending hidden", name("detail", CheckClaude), 1)
-	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Selectable() {
-		t.Errorf("pending hidden agent detail text=%q visible=%v selectable=%v; want cleared and hidden", r.detail.Text(), r.detail.Visible(), r.detail.Selectable())
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Mapped() || r.detail.IsFocus() {
+		t.Errorf("pending hidden agent detail text=%q visible=%v mapped=%v focused=%v; want cleared, hidden, unmapped and unfocused",
+			r.detail.Text(), r.detail.Visible(), r.detail.Mapped(), r.detail.IsFocus())
+	}
+	if _, _, selected := p.rows[CheckClaude].detail.SelectionBounds(); selected {
+		t.Error("pending hidden agent detail kept a selection")
 	}
 	for id := CheckID(1); id < numChecks; id++ {
 		if got, want := p.rows[id].detail.Text(), changedView.rows[id].detail; got != want {
@@ -609,8 +623,12 @@ func testLiveUpdates(t *testing.T) {
 	}
 	expectOnly("pending visible", "summary", name("title", CheckClaude), name("detail", CheckClaude))
 	expectCount("pending visible", name("detail", CheckClaude), 1)
-	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Selectable() {
-		t.Errorf("pending visible agent detail text=%q visible=%v selectable=%v; want cleared and hidden", r.detail.Text(), r.detail.Visible(), r.detail.Selectable())
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Mapped() || r.detail.IsFocus() {
+		t.Errorf("pending visible agent detail text=%q visible=%v mapped=%v focused=%v; want cleared, hidden, unmapped and unfocused",
+			r.detail.Text(), r.detail.Visible(), r.detail.Mapped(), r.detail.IsFocus())
+	}
+	if _, _, selected := p.rows[CheckClaude].detail.SelectionBounds(); selected {
+		t.Error("pending visible agent detail kept a selection")
 	}
 }
 
