@@ -1746,6 +1746,103 @@ func TestCodexTurnPreflightAcceptsBenignMetadataAndLateUsage(t *testing.T) {
 	}
 }
 
+func TestCodexTurnPreflightAcceptsDisabledRemoteControlBeforeSecondPrompt(t *testing.T) {
+	dir := t.TempDir()
+	goPath := filepath.Join(dir, "go")
+	sentPath := filepath.Join(dir, "sent")
+	first := append(fakeTerminalOnlyTurnOps("turn-preflight-remote-ok-1"),
+		opWaitFile(goPath),
+		opNotify("remoteControl/status/changed", fakeCodexRemoteControlParams("disabled")),
+		opWriteFile(sentPath),
+	)
+	scenario := turnScriptScenario(t,
+		fakeCodexTurnOps{Start: first},
+		fakeCodexTurnOps{Start: fakeTerminalOnlyTurnOps("turn-preflight-remote-ok-2")},
+	)
+	sess, rec := newTurnSession(t, scenario, nil)
+	if _, err := sess.Turn(turnTestContext(t), "one", nil); err != nil {
+		t.Fatalf("first Turn: %v", err)
+	}
+	if err := os.WriteFile(goPath, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release fake gate: %v", err)
+	}
+	requireFileExists(t, sentPath)
+	requireQueuedInbound(t, sess, 1)
+	if _, err := sess.Turn(turnTestContext(t), "two", nil); err != nil {
+		t.Fatalf("second Turn after disabled remote-control metadata: %v", err)
+	}
+	_, requests := readFakeCodexRecord(t, rec)
+	if got := len(requestsForMethod(requests, "turn/start")); got != 2 {
+		t.Fatalf("turn/start count after disabled remote-control metadata = %d, want 2", got)
+	}
+}
+
+func TestCodexTurnPreflightRejectsRemoteControlUnlessExactlyDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   map[string]any
+	}{
+		{"enabled", opNotify("remoteControl/status/changed", fakeCodexRemoteControlParams("enabled"))},
+		{"active", opNotify("remoteControl/status/changed", fakeCodexRemoteControlParams("active"))},
+		{"malformed status type", opNotify("remoteControl/status/changed", fakeCodexRemoteControlParams("malformedstatus"))},
+		{"missing status", opNotify("remoteControl/status/changed", fakeCodexRemoteControlParams("missingstatus"))},
+		{"duplicate status", map[string]any{"op": "raw", "line": fakeCodexDuplicateRemoteControlStatusLine()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			goPath := filepath.Join(dir, "go")
+			sentPath := filepath.Join(dir, "sent")
+			first := append(fakeTerminalOnlyTurnOps("turn-preflight-remote-1"),
+				opWaitFile(goPath),
+				tc.op,
+				opWriteFile(sentPath),
+			)
+			scenario := turnScriptScenario(t,
+				fakeCodexTurnOps{Start: first},
+				fakeCodexTurnOps{Start: fakeTerminalOnlyTurnOps("turn-preflight-remote-2")},
+			)
+			sess, rec := newTurnSession(t, scenario, nil)
+			if _, err := sess.Turn(turnTestContext(t), "one", nil); err != nil {
+				t.Fatalf("first Turn: %v", err)
+			}
+			if err := os.WriteFile(goPath, []byte("go"), 0o600); err != nil {
+				t.Fatalf("release fake gate: %v", err)
+			}
+			requireFileExists(t, sentPath)
+			requireQueuedInbound(t, sess, 1)
+
+			_, err := sess.Turn(turnTestContext(t), "two", nil)
+			if err == nil {
+				t.Fatal("second Turn accepted unsafe remote-control metadata")
+			}
+			if errors.Is(err, ErrForbiddenTool) {
+				t.Fatalf("unsafe remote-control metadata was misclassified as forbidden: %v", err)
+			}
+			if !strings.Contains(err.Error(), "remoteControl/status/changed") || !strings.Contains(err.Error(), "disabled") {
+				t.Fatalf("error = %q, want the literal method and exact-disabled rejection", err.Error())
+			}
+			for _, leaked := range []string{
+				fakeCodexRemoteControlHost,
+				fakeCodexRemoteControlInstallID,
+				fakeCodexRemoteControlCredential,
+				fakeCodexRemoteData,
+			} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("remote-control metadata leaked in error %q", err.Error())
+				}
+			}
+			if !sess.Spent() {
+				t.Fatal("unsafe remote-control metadata did not spend the session")
+			}
+			_, requests := readFakeCodexRecord(t, rec)
+			if got := len(requestsForMethod(requests, "turn/start")); got != 1 {
+				t.Fatalf("turn/start count after unsafe remote-control metadata = %d, want 1", got)
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
+}
+
 func requirePreflightStaleBeforeStart(t *testing.T, frameOp map[string]any) {
 	t.Helper()
 	dir := t.TempDir()

@@ -13,11 +13,15 @@ import (
 )
 
 const (
-	codexStartupTimeout = 15 * time.Second
-	codexListPageLimit  = 100
-	codexMaxListPages   = 16
-	codexMaxListEntries = 512
-	codexProviderID     = "openai"
+	codexStartupTimeout                  = 15 * time.Second
+	codexListPageLimit                   = 100
+	codexMaxListPages                    = 16
+	codexMaxListEntries                  = 512
+	codexProviderID                      = "openai"
+	codexRemoteControlStatusChanged      = "remoteControl/status/changed"
+	codexRemoteControlDisabledRejection  = codexRemoteControlStatusChanged + " did not carry exactly one string status disabled"
+	codexMethodDiagnosticMaxBytes        = 128
+	codexMethodDiagnosticMaxSegmentBytes = 32
 )
 
 // CodexSession is one warm Codex app-server process after its account, model, thread and MCP
@@ -436,6 +440,90 @@ func (c *codexStartup) observeThreadID(id string) error {
 	return nil
 }
 
+// validCodexRemoteControlDisabled admits only the inert remote-control state Codex can emit
+// during startup. Every other field is deliberately consumed and discarded: hostnames,
+// installation identifiers, environment identifiers and credentials are not startup trust
+// signals and must never be retained or copied into diagnostics.
+func validCodexRemoteControlDisabled(params json.RawMessage) bool {
+	raw := bytes.TrimSpace(params)
+	if len(raw) == 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	open, ok := tok.(json.Delim)
+	if !ok || open != '{' {
+		return false
+	}
+	statusCount := 0
+	status := ""
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return false
+		}
+		if key == "status" {
+			statusCount++
+			if err := dec.Decode(&status); err != nil {
+				return false
+			}
+			continue
+		}
+		var discard json.RawMessage
+		if err := dec.Decode(&discard); err != nil {
+			return false
+		}
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return false
+	}
+	closeObject, ok := tok.(json.Delim)
+	return ok && closeObject == '}' && dec.InputOffset() == int64(len(raw)) &&
+		statusCount == 1 && status == "disabled"
+}
+
+// codexMethodDiagnostic returns a server method only when it is a bounded Codex-shaped
+// slash-separated ASCII identifier. Hosts, UUIDs, whitespace, control characters and other
+// arbitrary payloads stay out of errors even when the peer uses them as a method string.
+func codexMethodDiagnostic(method string) (string, bool) {
+	if method == "" || len(method) > codexMethodDiagnosticMaxBytes {
+		return "", false
+	}
+	segments := strings.Split(method, "/")
+	if len(segments) < 2 {
+		return "", false
+	}
+	for _, segment := range segments {
+		if segment == "" || len(segment) > codexMethodDiagnosticMaxSegmentBytes {
+			return "", false
+		}
+		for i := 0; i < len(segment); i++ {
+			b := segment[i]
+			letter := b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+			digit := b >= '0' && b <= '9'
+			if (!letter && !digit) || (i == 0 && digit) {
+				return "", false
+			}
+		}
+	}
+	return method, true
+}
+
+func codexUnexpectedStartupNotificationError(method string) error {
+	if token, ok := codexMethodDiagnostic(method); ok {
+		return codexInitError("server sent an unexpected startup notification: " + token)
+	}
+	return codexInitError("server sent an unexpected startup notification")
+}
+
 // notification admits only startup notifications known to be harmless metadata for this phase.
 // Server requests and every turn, tool, environment, approval or unknown notification fail the
 // process closed rather than being silently consumed before the first turn.
@@ -516,8 +604,13 @@ func (c *codexStartup) notification(m rpcMessage) error {
 			return codexInitError("account rate-limit notification was malformed")
 		}
 		return nil
+	case codexRemoteControlStatusChanged:
+		if !validCodexRemoteControlDisabled(m.Params) {
+			return codexInitError(codexRemoteControlDisabledRejection)
+		}
+		return nil
 	default:
-		return codexInitError("server sent an unexpected startup notification")
+		return codexUnexpectedStartupNotificationError(m.Method)
 	}
 }
 
