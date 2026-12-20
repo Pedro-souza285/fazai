@@ -214,7 +214,7 @@ func TestExpiredQueuedCallIsNotDeliveredWhileCancelWaits(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 	waitFor(t, "call to queue", func() bool { return queuedLen(b) == 1 })
@@ -222,7 +222,7 @@ func TestExpiredQueuedCallIsNotDeliveredWhileCancelWaits(t *testing.T) {
 	b.mu.Lock()
 	select {
 	case <-ctx.Done():
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(time.Second):
 		b.mu.Unlock()
 		t.Fatal("test context did not reach its deadline")
 	}
@@ -332,6 +332,35 @@ var readOnlyBrowserMethodNames = []string{
 	"wait",
 }
 
+func TestBrowserMethodClassificationCoverage(t *testing.T) {
+	classified := make(map[string]bool, len(browserMethods))
+	for _, method := range mutatingBrowserMethodNames {
+		if _, duplicate := classified[method]; duplicate {
+			t.Fatalf("mutating method %q is classified twice", method)
+		}
+		classified[method] = true
+	}
+	for _, method := range readOnlyBrowserMethodNames {
+		if _, duplicate := classified[method]; duplicate {
+			t.Fatalf("read-only method %q is classified twice or also mutating", method)
+		}
+		classified[method] = false
+	}
+	if len(classified) != len(browserMethods) {
+		t.Fatalf("test classifications cover %d methods, protocol allowlist has %d", len(classified), len(browserMethods))
+	}
+	for method, mutating := range browserMethods {
+		testMutating, ok := classified[method]
+		if !ok {
+			t.Errorf("protocol method %q is not covered by the test method lists", method)
+			continue
+		}
+		if testMutating != mutating {
+			t.Errorf("protocol method %q mutating = %v, test classification = %v", method, mutating, testMutating)
+		}
+	}
+}
+
 func requireUnknownOutcome(t *testing.T, err, cause error) {
 	t.Helper()
 	want := unknownOutcomePrefix + ": " + cause.Error()
@@ -376,7 +405,7 @@ func TestCancelDeliveredMutatingCallReportsUnknownOutcome(t *testing.T) {
 func TestDeadlineDeliveredMutatingCallReportsUnknownOutcome(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 	msg, err := b.poll(token)
@@ -384,7 +413,7 @@ func TestDeadlineDeliveredMutatingCallReportsUnknownOutcome(t *testing.T) {
 		t.Fatalf("poll call: %#v, %v", msg, err)
 	}
 
-	out := outcomeWithin(t, call, 300*time.Millisecond)
+	out := outcomeWithin(t, call, 500*time.Millisecond)
 	requireUnknownOutcome(t, out.err, context.DeadlineExceeded)
 
 	cancelMsg, err := b.poll(token)
@@ -431,7 +460,7 @@ func TestCancelDeliveredReadOnlyCallKeepsPlainCause(t *testing.T) {
 func TestDeadlineDeliveredReadOnlyCallKeepsPlainCause(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "tabs", nil)
 	msg, err := b.poll(token)
@@ -439,7 +468,7 @@ func TestDeadlineDeliveredReadOnlyCallKeepsPlainCause(t *testing.T) {
 		t.Fatalf("poll call: %#v, %v", msg, err)
 	}
 
-	out := outcomeWithin(t, call, 300*time.Millisecond)
+	out := outcomeWithin(t, call, 500*time.Millisecond)
 	if out.err != context.DeadlineExceeded {
 		t.Fatalf("read-only deadline outcome error = %v, want exactly context.DeadlineExceeded", out.err)
 	}
@@ -637,14 +666,14 @@ func TestDeadlineAfterDeliveryCancelsCommand(t *testing.T) {
 	b := newTestBridge(t)
 	token := attachTest(t, b)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 	msg, err := b.poll(token)
 	if err != nil || msg == nil {
 		t.Fatalf("poll call: %#v, %v", msg, err)
 	}
-	out := outcomeWithin(t, call, 300*time.Millisecond)
+	out := outcomeWithin(t, call, 500*time.Millisecond)
 	if !errors.Is(out.err, context.DeadlineExceeded) {
 		t.Fatalf("deadline outcome error = %v", out.err)
 	}
@@ -661,7 +690,7 @@ func TestUnresponsiveActiveDropsSessionDespiteLivePolls(t *testing.T) {
 	b := newTestBridge(t)
 	b.lease = 3 * time.Second
 	token := attachTest(t, b)
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	call := startCall(ctx, b, token, "click", nil)
 

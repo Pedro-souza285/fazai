@@ -247,7 +247,7 @@ func actionCancelError(method string, delivered bool, cause error) error {
 	if !delivered {
 		return cause
 	}
-	if _, mutating := mutatingBrowserMethods[method]; !mutating {
+	if !browserMethods[method] {
 		return cause
 	}
 	return fmt.Errorf("%w: %w", errUnknownAction, cause)
