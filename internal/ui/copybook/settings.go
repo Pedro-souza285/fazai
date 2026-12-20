@@ -30,8 +30,8 @@ const (
 	SettingsModelsNoMatches     Key = "No vision models match the search."
 	SettingsModelHiddenBySearch Key = "The search hides the selected model. It stays selected."
 	SettingsModelDefault        Key = "Default model"
-	SettingsModelDefaultHint    Key = "Use the agent's own default model."
-	SettingsModelAgentDefault   Key = "Agent default"
+	SettingsModelDefaultHint    Key = "Use the default model, marked below."
+	SettingsModelAgentDefault   Key = "Default"
 	SettingsModelSearch         Key = "Search models"
 	SettingsModelSearchHint     Key = "Filter vision models by name or ID."
 	SettingsModelsPrevious      Key = "Previous"
@@ -139,7 +139,7 @@ func SettingsModelLabel(name, id string) string {
 	return name + ", " + id
 }
 
-// SettingsModelDefaultMeta marks a returned model the agent calls its own default.
+// SettingsModelDefaultMeta marks the model used when none is selected.
 func SettingsModelDefaultMeta(id string) string {
 	return Text(SettingsModelAgentDefault) + " · " + id
 }

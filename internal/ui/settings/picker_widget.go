@@ -195,7 +195,7 @@ func (r *modelPickerRow) set(title, meta, hint string) {
 }
 
 // modelRowDisplay is one returned model's visible title, meta line and accessible
-// description. The meta line always carries the exact ID; an agent's own default is marked
+// description. The meta line always carries the exact ID; the default model is marked
 // without hiding what ID will be saved.
 func modelRowDisplay(m core.ModelInfo) (title, meta, hint string) {
 	title = m.Name

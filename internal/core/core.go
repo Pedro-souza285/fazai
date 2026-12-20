@@ -175,7 +175,7 @@ const (
 type ModelInfo struct {
 	ID      string // what goes in Settings.Model
 	Name    string // human name, e.g. "GPT-6 Astra"
-	Default bool   // the agent's own default
+	Default bool   // the model used when Settings.Model is empty (for OpenCode, the vision model fazai picks)
 }
 
 // ModelList answers Controller.ListModels.
