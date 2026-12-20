@@ -220,9 +220,15 @@ func sniTestCall(t *testing.T, obj dbus.BusObject, method string, args ...any) *
 func sniTestGetAllProps(t *testing.T, client *dbus.Conn, service string) map[string]dbus.Variant {
 	t.Helper()
 	call := sniTestCall(t, client.Object(service, sniItemPath), "org.freedesktop.DBus.Properties.GetAll", sniItemInterface)
-	var all map[string]dbus.Variant
-	if err := call.Store(&all); err != nil {
-		t.Fatalf("storing GetAll reply: %v", err)
+	if len(call.Body) != 1 {
+		t.Fatalf("GetAll reply has %d values, want 1", len(call.Body))
+	}
+	// Read the variants straight from the decoded reply: godbus Store into map[string]Variant
+	// re-boxes complex values (a(iiay) becomes aav, (sa(iiay)ss) becomes av) and hides the real
+	// wire signatures. PropertiesChanged does the same raw Body inspection.
+	all, ok := call.Body[0].(map[string]dbus.Variant)
+	if !ok {
+		t.Fatalf("GetAll reply has type %T, want map[string]dbus.Variant", call.Body[0])
 	}
 	return all
 }
@@ -230,9 +236,12 @@ func sniTestGetAllProps(t *testing.T, client *dbus.Conn, service string) map[str
 func sniTestGetProp(t *testing.T, client *dbus.Conn, service, prop string) dbus.Variant {
 	t.Helper()
 	call := sniTestCall(t, client.Object(service, sniItemPath), "org.freedesktop.DBus.Properties.Get", sniItemInterface, prop)
-	var v dbus.Variant
-	if err := call.Store(&v); err != nil {
-		t.Fatalf("storing Get %s reply: %v", prop, err)
+	if len(call.Body) != 1 {
+		t.Fatalf("Get %s reply has %d values, want 1", prop, len(call.Body))
+	}
+	v, ok := call.Body[0].(dbus.Variant)
+	if !ok {
+		t.Fatalf("Get %s reply has type %T, want dbus.Variant", prop, call.Body[0])
 	}
 	return v
 }
@@ -353,11 +362,7 @@ func sniTestCheckSNIProps(t *testing.T, client *dbus.Conn, service string, snap 
 	}
 
 	// Get must agree with GetAll for a representative property.
-	var statusVariant dbus.Variant
-	if err := sniTestCall(t, client.Object(service, sniItemPath), "org.freedesktop.DBus.Properties.Get",
-		sniItemInterface, "Status").Store(&statusVariant); err != nil {
-		t.Fatalf("storing Get Status: %v", err)
-	}
+	statusVariant := sniTestGetProp(t, client, service, "Status")
 	if statusVariant.Signature().String() != "s" {
 		t.Errorf("Get Status signature = %q, want s", statusVariant.Signature())
 	}
