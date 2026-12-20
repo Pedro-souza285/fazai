@@ -49,7 +49,7 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 
 	// Resolve executables before any private working directory exists, so a relative
 	// executable or PATH lookup can never change meaning once the child has a new cwd.
-	codexExe, err := resolveExecutable(opts.Executable, "codex")
+	codexExe, err := ResolveCodexExecutable(opts.Executable)
 	if err != nil {
 		return nil, err
 	}
@@ -91,37 +91,10 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-	home, err := priv.mkdir("home")
-	if err != nil {
-		return nil, err
-	}
-	config, err := priv.mkdir("config")
-	if err != nil {
-		return nil, err
-	}
-	data, err := priv.mkdir("data")
-	if err != nil {
-		return nil, err
-	}
-	state, err := priv.mkdir("state")
-	if err != nil {
-		return nil, err
-	}
-	cache, err := priv.mkdir("cache")
-	if err != nil {
-		return nil, err
-	}
-	runtimeDir, err := priv.mkdir("runtime")
-	if err != nil {
-		return nil, err
-	}
-	tmp, err := priv.mkdir("tmp")
-	if err != nil {
-		return nil, err
-	}
-	codexHome, err := priv.mkdir("codex")
-	if err != nil {
-		return nil, err
+	for _, name := range []string{"home", "config", "data", "state", "cache", "runtime", "tmp", "codex"} {
+		if _, err := priv.mkdir(name); err != nil {
+			return nil, err
+		}
 	}
 
 	// The working directory must start empty: no project instructions, skills or files from the
@@ -134,6 +107,7 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 		return nil, fmt.Errorf("agent: Codex working directory is not empty")
 	}
 
+	codexHome := filepath.Join(priv.root, "codex")
 	configPath := filepath.Join(codexHome, "config.toml")
 	if err := writeCodexConfig(configPath, mcpExe, opts.Socket, opts.SessionCapability); err != nil {
 		return nil, err
@@ -148,16 +122,7 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 		return nil, fmt.Errorf("agent: Codex login link points to %q, want %q", got, authSrc)
 	}
 
-	childEnv := codexChildEnv(baseEnv, codexDirs{
-		home:      home,
-		config:    config,
-		data:      data,
-		state:     state,
-		cache:     cache,
-		runtime:   runtimeDir,
-		tmp:       tmp,
-		codexHome: codexHome,
-	})
+	childEnv := CodexIsolatedEnv(baseEnv, priv.root)
 	secrets := append([]string{opts.SessionCapability}, secretValues(childEnv)...)
 
 	success = true

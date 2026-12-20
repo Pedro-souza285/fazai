@@ -43,7 +43,7 @@ bindsym --release Mod4+Mod1+space exec fazai ctl talk stop
 
 ## Doctor
 
-`fazai doctor` reads your settings and checks the selected agent CLI. Claude Code is the default. Its doctor check is a login check and does not enforce a minimum version. Codex must be a stable 0.167.1 or newer with a ChatGPT login in its file credential store. OpenCode must be a stable 2.2.6 or newer with a provider account stored by `opencode auth login`. Codex runtime validates strict configuration and fails closed on unsupported options. The accessibility bus and browser extension are optional warnings. Doctor makes no model call.
+`fazai doctor` reads your settings and checks the selected agent CLI. Claude Code is the default. Its doctor check is a login check and does not enforce a minimum version. Codex must be a stable 0.177.4 or newer with a ChatGPT login in its file credential store. OpenCode must be a stable 2.2.6 or newer with a provider account stored by `opencode auth login`. Codex runtime validates strict configuration and fails closed on unsupported options. The accessibility bus and browser extension are optional warnings. Doctor makes no model call.
 
 ## Yolo
 

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -37,9 +38,47 @@ const (
 
 func init() {
 	if scenario := os.Getenv(fakeCodexScenarioEnv); scenario != "" {
+		if len(os.Args) == 2 && os.Args[1] == "--version" {
+			os.Exit(runFakeCodexVersion(scenario))
+		}
 		runFakeCodex(scenario)
 		os.Exit(0)
 	}
+}
+
+func fakeCodexVersionOutput(scenario string) (string, int) {
+	version := "0.177.4"
+	exit := 0
+	switch scenario {
+	case "v01671":
+		version = "0.167.1"
+	case "versionmalformed":
+		return "not a version\n", 0
+	case "versionambiguous":
+		return "codex-cli 0.177.4\ncodex-cli 0.167.1\n", 0
+	case "versionshimunbranded":
+		return "mise 0.177.4\n", 0
+	case "versionprerelease":
+		return "codex-cli 0.177.4-beta.1\n", 0
+	case "versionnonzero":
+		exit = 7
+	}
+	return "codex-cli " + version + "\n", exit
+}
+
+func runFakeCodexVersion(scenario string) int {
+	record := os.Getenv(fakeCodexRecordEnv)
+	cwd, _ := os.Getwd()
+	fakeCodexLog(record, map[string]any{
+		"kind": "version", "pid": os.Getpid(), "argv": os.Args[1:], "cwd": cwd, "env": os.Environ(),
+	})
+	out, exit := fakeCodexVersionOutput(scenario)
+	_, _ = os.Stdout.WriteString(out)
+	return exit
+}
+
+func fakeCodexUserAgent(version string) string {
+	return "fazai/" + version + " (Linux 6.0; x86_64) fake-terminal (fazai; dev)"
 }
 
 func newFakeCodex(t *testing.T, scenario string) (exe, rec string) {
@@ -486,7 +525,7 @@ func fakeCodexHandleThreadStart(scenario, cwd string, params map[string]any) map
 	}
 	if scenario != "nonotifications" {
 		fakeCodexNotify("thread/started", map[string]any{"thread": thread})
-		if scenario == "v01671" {
+		if scenario == "v01671" || scenario == "deprecationalias" || scenario == "conditionalmetadata" {
 			fakeCodexEmit01671DeprecationNotices()
 		}
 		statusType := "idle"
@@ -582,6 +621,9 @@ func runFakeCodex(scenario string) {
 	fakeCodexLog(record, map[string]any{
 		"kind": "start", "pid": os.Getpid(), "argv": os.Args[1:], "cwd": cwd, "env": os.Environ(),
 	})
+	if scenario == "exitstartup1" {
+		os.Exit(1)
+	}
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	for {
 		line, readErr := in.ReadBytes('\n')
@@ -637,15 +679,15 @@ func runFakeCodex(scenario string) {
 							if scenario == "wronghome" {
 								home = "/hostile/codex-home"
 							}
-							userAgent := "codex/0.177.4"
-							if scenario == "v01671" {
-								userAgent = "codex/0.167.1"
+							userAgent := fakeCodexUserAgent("0.177.4")
+							if scenario == "v01671" || scenario == "uashimold" {
+								userAgent = fakeCodexUserAgent("0.167.1")
 							}
 							fakeCodexAnswer(answerID, map[string]any{
 								"userAgent": userAgent, "codexHome": home,
 								"platformFamily": "unix", "platformOs": "linux",
 							})
-							if scenario == "v01671" {
+							if scenario == "v01671" || scenario == "configwarning" || scenario == "conditionalmetadata" {
 								fakeCodexEmit01671InitializeNotifications()
 							} else {
 								fakeCodexEmitStartupRemoteControl(scenario)
@@ -734,23 +776,39 @@ type fakeCodexStartRecord struct {
 	Env  []string `json:"env"`
 }
 
-func readFakeCodexRecord(t *testing.T, path string) (fakeCodexStartRecord, []map[string]any) {
+type fakeCodexRecordEntry struct {
+	Kind string `json:"kind"`
+	Line string `json:"line"`
+	fakeCodexStartRecord
+}
+
+func readFakeCodexEntries(t *testing.T, path string) []fakeCodexRecordEntry {
 	t.Helper()
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read fake Codex record: %v", err)
 	}
-	var start fakeCodexStartRecord
-	var requests []map[string]any
+	var entries []fakeCodexRecordEntry
 	for n, line := range bytes.Split(bytes.TrimSpace(content), []byte("\n")) {
-		var entry struct {
-			Kind string `json:"kind"`
-			Line string `json:"line"`
-			fakeCodexStartRecord
-		}
+		var entry fakeCodexRecordEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
 			t.Fatalf("record line %d is invalid: %v", n+1, err)
 		}
+		switch entry.Kind {
+		case "start", "line", "version":
+		default:
+			t.Fatalf("record line %d has kind %q", n+1, entry.Kind)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func readFakeCodexRecord(t *testing.T, path string) (fakeCodexStartRecord, []map[string]any) {
+	t.Helper()
+	var start fakeCodexStartRecord
+	var requests []map[string]any
+	for n, entry := range readFakeCodexEntries(t, path) {
 		switch entry.Kind {
 		case "start":
 			start = entry.fakeCodexStartRecord
@@ -760,14 +818,101 @@ func readFakeCodexRecord(t *testing.T, path string) (fakeCodexStartRecord, []map
 				t.Fatalf("recorded request line %d is invalid: %v", n+1, err)
 			}
 			requests = append(requests, req)
-		default:
-			t.Fatalf("record line %d has kind %q", n+1, entry.Kind)
 		}
 	}
 	if start.Cwd == "" {
 		t.Fatal("fake Codex did not record startup")
 	}
 	return start, requests
+}
+
+func readFakeCodexVersionRecords(t *testing.T, path string) []fakeCodexStartRecord {
+	t.Helper()
+	var versions []fakeCodexStartRecord
+	for _, entry := range readFakeCodexEntries(t, path) {
+		if entry.Kind == "version" {
+			versions = append(versions, entry.fakeCodexStartRecord)
+		}
+	}
+	return versions
+}
+
+func requireFakeCodexPreflightOnly(t *testing.T, rec string) fakeCodexStartRecord {
+	t.Helper()
+	entries := readFakeCodexEntries(t, rec)
+	var versions, starts []fakeCodexStartRecord
+	for _, entry := range entries {
+		switch entry.Kind {
+		case "version":
+			versions = append(versions, entry.fakeCodexStartRecord)
+		case "start":
+			starts = append(starts, entry.fakeCodexStartRecord)
+		}
+	}
+	if len(versions) != 1 || len(starts) != 0 {
+		t.Fatalf("recorded %d version probes and %d app-server starts, want exactly one probe and no start", len(versions), len(starts))
+	}
+	probe := versions[0]
+	if !reflect.DeepEqual(probe.Argv, []string{"--version"}) {
+		t.Fatalf("version probe argv = %v, want --version", probe.Argv)
+	}
+	root := filepath.Dir(probe.Cwd)
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private Codex tree still exists after preflight cleanup: %v", err)
+	}
+	return probe
+}
+
+func requireFakeCodexVersionMatchesStart(t *testing.T, rec string) {
+	t.Helper()
+	entries := readFakeCodexEntries(t, rec)
+	versionIndex, startIndex := -1, -1
+	var probe fakeCodexStartRecord
+	for i, entry := range entries {
+		switch entry.Kind {
+		case "version":
+			if versionIndex >= 0 {
+				t.Fatal("recorded more than one version probe")
+			}
+			versionIndex = i
+			probe = entry.fakeCodexStartRecord
+		case "start":
+			if startIndex >= 0 {
+				t.Fatal("recorded more than one app-server start")
+			}
+			startIndex = i
+		}
+	}
+	if versionIndex < 0 {
+		t.Fatal("fake Codex did not record a version probe")
+	}
+	if startIndex < 0 {
+		t.Fatal("fake Codex did not record startup")
+	}
+	if versionIndex > startIndex {
+		t.Fatalf("version probe record %d followed app-server start record %d", versionIndex+1, startIndex+1)
+	}
+	start, _ := readFakeCodexRecord(t, rec)
+	if !reflect.DeepEqual(probe.Argv, []string{"--version"}) {
+		t.Fatalf("version probe argv = %v, want --version", probe.Argv)
+	}
+	if probe.Cwd != start.Cwd {
+		t.Fatalf("version probe cwd = %q, app-server cwd = %q", probe.Cwd, start.Cwd)
+	}
+	if !reflect.DeepEqual(probe.Env, start.Env) {
+		reason := "length or ordering"
+		if len(probe.Env) == len(start.Env) {
+			for i := range probe.Env {
+				if probe.Env[i] != start.Env[i] {
+					probeKey, _, _ := strings.Cut(probe.Env[i], "=")
+					startKey, _, _ := strings.Cut(start.Env[i], "=")
+					reason = fmt.Sprintf("entry %d keys %q/%q or their values", i+1, probeKey, startKey)
+					break
+				}
+			}
+		}
+		t.Fatalf("version probe env differs from app-server env: %s", reason)
+	}
 }
 
 func newCodexSessionForTest(t *testing.T, scenario string, mod func(*Options)) (*CodexSession, string, error) {
@@ -892,6 +1037,7 @@ func TestNewCodexInitializesExactIsolatedSession(t *testing.T) {
 		t.Fatal("Init exposes mutable tool state")
 	}
 
+	requireFakeCodexVersionMatchesStart(t, rec)
 	start, requests := readFakeCodexRecord(t, rec)
 	wantArgv := []string{"app-server", "--strict-config", "--stdio"}
 	if !reflect.DeepEqual(start.Argv, wantArgv) {
@@ -1028,31 +1174,107 @@ func TestNewCodexRejectsRemoteControlUnlessExactlyDisabled(t *testing.T) {
 	}
 }
 
-func TestNewCodex01671StartupAcceptsSafeMetadataAndExactInventory(t *testing.T) {
-	sess, rec, err := newCodexSessionForTest(t, "v01671", nil)
+func TestNewCodexVersionPreflightFailsBeforeAppServer(t *testing.T) {
+	oldWant := "agent: Codex 0.177.4 or newer is required (found 0.167.1). Update Codex."
+	genericWant := "agent: Codex version isn't supported. Run fazai doctor to check the installation."
+	for _, tc := range []struct {
+		scenario string
+		want     string
+	}{
+		{"v01671", oldWant},
+		{"versionprerelease", "agent: Codex 0.177.4 or newer is required (found 0.177.4-beta.1). Update Codex."},
+		{"versionmalformed", genericWant},
+		{"versionambiguous", genericWant},
+		{"versionshimunbranded", genericWant},
+		{"versionnonzero", genericWant},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, tc.scenario, nil)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want version preflight rejection", sess, err)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q, want exactly %q", err.Error(), tc.want)
+			}
+			requireFakeCodexPreflightOnly(t, rec)
+		})
+	}
+}
+
+func TestNewCodexInitializeUserAgentVersionFailsClosed(t *testing.T) {
+	sess, rec, err := newCodexSessionForTest(t, "uashimold", nil)
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want initialize version rejection", sess, err)
+	}
+	want := "agent: Codex 0.177.4 or newer is required (found 0.167.1). Update Codex."
+	if err.Error() != want {
+		t.Fatalf("error = %q, want exactly %q", err.Error(), want)
+	}
+	if got := len(readFakeCodexVersionRecords(t, rec)); got != 1 {
+		t.Fatalf("recorded %d version probes, want one", got)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodexChildExitDuringStartupHasDoctorHint(t *testing.T) {
+	sess, rec, err := newCodexSessionForTest(t, "exitstartup1", nil)
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want startup exit rejection", sess, err)
+	}
+	if !strings.Contains(err.Error(), "Codex exited during startup. Run fazai doctor to check the installation.") {
+		t.Fatalf("error = %q, want startup exit doctor hint", err.Error())
+	}
+	if !errors.Is(err, ErrClosed) && !errors.Is(err, syscall.EPIPE) {
+		t.Fatalf("error = %v, want ErrClosed or broken-pipe identity preserved", err)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestCodexStartupVisibleErrorClassifiesTransportAndProtocolPrecisely(t *testing.T) {
+	brokenPipe := fmt.Errorf("send Codex startup request: %w", syscall.EPIPE)
+	got := codexStartupVisibleError(brokenPipe)
+	if !strings.Contains(got.Error(), "Codex exited during startup. Run fazai doctor to check the installation.") {
+		t.Fatalf("broken pipe error = %q, want startup exit doctor hint", got.Error())
+	}
+	if !errors.Is(got, syscall.EPIPE) {
+		t.Fatalf("broken pipe error = %v, want EPIPE identity preserved", got)
+	}
+
+	protocol := fmt.Errorf("receive Codex startup response: %w", &rpcClosedError{cause: errRPCInvalid})
+	got = codexStartupVisibleError(protocol)
+	if strings.Contains(got.Error(), "Codex exited during startup") {
+		t.Fatalf("protocol error = %q, want precise protocol failure without exit hint", got.Error())
+	}
+	if !errors.Is(got, errRPCInvalid) {
+		t.Fatalf("protocol error = %v, want invalid-RPC identity preserved", got)
+	}
+}
+
+func TestNewCodexCurrentCleanConfigAcceptsSafeMetadataAndExactInventory(t *testing.T) {
+	sess, rec, err := newCodexSessionForTest(t, "conditionalmetadata", nil)
 	if err != nil {
-		t.Fatalf("NewCodex 0.167.1 startup: %v", err)
+		t.Fatalf("NewCodex current clean-config startup: %v", err)
 	}
 	if sess == nil {
 		t.Fatal("NewCodex returned no session")
 	}
-	inventory := fakeCodexMCPStatus("v01671", "fazai")
-	requireExactKeys(t, "0.167.1 MCP inventory", inventory,
-		"authStatus", "httpOrigin", "name", "pluginId", "resourceTemplates", "resources",
+	inventory := fakeCodexMCPStatus("conditionalmetadata", "fazai")
+	requireExactKeys(t, "current MCP inventory", inventory,
+		"authStatus", "environmentId", "httpOrigin", "httpUrl", "name", "pluginId", "resourceTemplates", "resources",
 		"runtimeStatus", "serverCapabilities", "serverInfo", "toolListMeta", "tools", "toolsError")
 	inventoryTools, ok := inventory["tools"].(map[string]any)
 	if !ok {
-		t.Fatalf("0.167.1 MCP inventory tools = %#v, want object", inventory["tools"])
+		t.Fatalf("current MCP inventory tools = %#v, want object", inventory["tools"])
 	}
-	requireExactKeys(t, "0.167.1 MCP inventory tool keys", inventoryTools, "click", "screenshot")
+	requireExactKeys(t, "current MCP inventory tool keys", inventoryTools, "click", "screenshot")
 	_, requests := readFakeCodexRecord(t, rec)
 	wantMethods := []string{"initialize", "initialized", "account/read", "model/list", "thread/start", "mcpServerStatus/list"}
 	if got := requestMethods(requests); !reflect.DeepEqual(got, wantMethods) {
-		t.Fatalf("0.167.1 startup methods = %v, want %v", got, wantMethods)
+		t.Fatalf("current startup methods = %v, want %v", got, wantMethods)
 	}
 	wantTools := []string{"mcp__fazai__click", "mcp__fazai__screenshot"}
 	if got := sess.Init().Tools; !reflect.DeepEqual(got, wantTools) {
-		t.Fatalf("0.167.1 MCP inventory tools = %v, want exactly %v", got, wantTools)
+		t.Fatalf("current MCP inventory tools = %v, want exactly %v", got, wantTools)
 	}
 	for _, tool := range sess.Init().Tools {
 		for _, subagent := range []string{
@@ -1060,7 +1282,7 @@ func TestNewCodex01671StartupAcceptsSafeMetadataAndExactInventory(t *testing.T) 
 			"send_message", "followup_task", "list_agents", "interrupt_agent",
 		} {
 			if tool == toolPrefix+subagent {
-				t.Fatalf("0.167.1 MCP inventory exposed subagent tool %q", tool)
+				t.Fatalf("current MCP inventory exposed subagent tool %q", tool)
 			}
 		}
 	}
@@ -1112,8 +1334,8 @@ func newCodexWithAddedFeature(t *testing.T, scenario, feature string) (*CodexSes
 	return sess, rec, err
 }
 
-func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
-	sess, rec, err := newCodexWithAddedFeature(t, "v01671", "multi_agent")
+func TestNewCodexConfigWarningFailsClosed(t *testing.T) {
+	sess, rec, err := newCodexWithAddedFeature(t, "configwarning", "multi_agent")
 	if err == nil || sess != nil {
 		t.Fatalf("NewCodex = %v, %v; want configWarning rejection", sess, err)
 	}
@@ -1138,10 +1360,10 @@ func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
 	requireFakeCodexCleanup(t, rec)
 }
 
-func TestNewCodex01671DeprecationNoticesFailClosed(t *testing.T) {
+func TestNewCodexDeprecationNoticesFailClosed(t *testing.T) {
 	for _, alias := range codexDeprecatedFeatureAliases {
 		t.Run(alias, func(t *testing.T) {
-			sess, rec, err := newCodexWithAddedFeature(t, "v01671", alias)
+			sess, rec, err := newCodexWithAddedFeature(t, "deprecationalias", alias)
 			if err == nil || sess != nil {
 				t.Fatalf("NewCodex = %v, %v; want deprecationNotice rejection", sess, err)
 			}

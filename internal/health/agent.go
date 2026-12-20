@@ -169,9 +169,25 @@ func versionAtLeast(v string, want [3]int) bool {
 	return true
 }
 
+type versionParser func(stdout, stderr []byte) (string, bool)
+
+func parseVersionOutput(stdout, stderr []byte) (string, bool) {
+	v, ok := parseVersion(stdout)
+	if ok {
+		return v, true
+	}
+	return parseVersion(stderr)
+}
+
 // readVersion runs `<app> --version` with the same sanitized environment and private directory as
 // the login check. A failure returns a finished Result.
 func readVersion(ctx context.Context, label, app, exe string, run CaptureExecFunc, env []string, dir string) (string, *Result) {
+	return readVersionParsed(ctx, label, app, exe, run, env, dir, parseVersionOutput)
+}
+
+// readVersionParsed is readVersion with a CLI-specific parser, so a backend can reject ambiguous
+// version tokens without changing the shared capture, timeout and exit-status handling.
+func readVersionParsed(ctx context.Context, label, app, exe string, run CaptureExecFunc, env []string, dir string, parse versionParser) (string, *Result) {
 	fail := func(summary, fix, detail string) *Result {
 		r := agentResult(label, Failed, summary, fix, detail)
 		return &r
@@ -195,10 +211,7 @@ func readVersion(ctx context.Context, label, app, exe string, run CaptureExecFun
 		}
 		return "", fail(label+" gave an unexpected answer to --version", "Update "+label+", then run "+app+" --version in a terminal.", detail)
 	}
-	v, ok := parseVersion(stdout)
-	if !ok {
-		v, ok = parseVersion(stderr)
-	}
+	v, ok := parse(stdout, stderr)
 	if !ok {
 		return "", fail(label+" gave an unexpected answer to --version", "Update "+label+", then run "+app+" --version in a terminal.", "unreadable answer")
 	}

@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
 const (
@@ -71,6 +75,12 @@ func newCodexWithProcessStarter(ctx context.Context, opts Options, startProc fun
 	if err != nil {
 		return nil, err
 	}
+	if err := checkCodexVersion(ctx, spec, tools.RunProcess); err != nil {
+		if cerr := spec.cleanup(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("remove Codex private state: %w", cerr))
+		}
+		return nil, err
+	}
 	launch := rpcLaunch{
 		exe:     spec.exe,
 		args:    append([]string(nil), spec.args...),
@@ -87,6 +97,9 @@ func newCodexWithProcessStarter(ctx context.Context, opts Options, startProc fun
 	defer cancel()
 	s, err := runCodexStartup(startupCtx, proc, opts, spec)
 	if err != nil {
+		if startupCtx.Err() == nil {
+			err = codexStartupVisibleError(err)
+		}
 		// A startup contract violation is untrusted unexpected activity, not a graceful peer:
 		// kill the whole group immediately, then use Close for the bounded reap and cleanup.
 		proc.fail(err)
@@ -227,6 +240,36 @@ func codexInitError(reason string) error {
 	return fmt.Errorf("Codex initialization failed: %s", reason)
 }
 
+// codexStartupVisibleError adds the actionable startup-exit hint only when the closed-process
+// error proves a genuine child exit or the first write already lost the child's stdin. Protocol,
+// oversized-output, stdout-liveness and cancellation failures stay precise instead of being
+// mislabeled as an installation problem. errors.Join keeps ErrClosed, context causes,
+// exec.ExitError and GroupKillError visible to errors.Is/As.
+func codexStartupVisibleError(err error) error {
+	if err == nil {
+		return nil
+	}
+	for _, sentinel := range []error{errRPCInvalid, errRPCOversize, errRPCStdoutClosed, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, sentinel) {
+			return err
+		}
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return errors.Join(errors.New("Codex exited during startup. Run fazai doctor to check the installation."), err)
+	}
+	var closed *rpcClosedError
+	if !errors.As(err, &closed) {
+		return err
+	}
+	if closed.cause != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return err
+		}
+	}
+	return errors.Join(errors.New("Codex exited during startup. Run fazai doctor to check the installation."), err)
+}
+
 type codexRPCRequest struct {
 	ID     int64  `json:"id"`
 	Method string `json:"method"`
@@ -243,7 +286,7 @@ type codexInitializeResult struct {
 func (c *codexStartup) initialize(ctx context.Context, spec *codexLaunchSpec) error {
 	params := map[string]any{
 		"clientInfo": map[string]any{
-			"name":    "fazai",
+			"name":    codexClientName,
 			"title":   "fazai",
 			"version": "dev",
 		},
@@ -257,6 +300,9 @@ func (c *codexStartup) initialize(ctx context.Context, spec *codexLaunchSpec) er
 	}
 	if out.UserAgent == nil || *out.UserAgent == "" || out.CodexHome == nil || out.PlatformFamily == nil || out.PlatformOS == nil {
 		return codexInitError("incomplete initialize response")
+	}
+	if version, ok := codexInitializeUserAgentVersion(*out.UserAgent); ok && !CodexVersionSupported(version) {
+		return codexUnsupportedVersionError(version)
 	}
 	wantHome := envValue(spec.env, "CODEX_HOME")
 	if filepath.Clean(*out.CodexHome) != filepath.Clean(wantHome) {

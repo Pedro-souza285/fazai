@@ -449,7 +449,7 @@ func TestLiveCodexStrictConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	mcpExe, listMarker, callMarker := newLiveCodexStrictMCPWrapper(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	opts := Options{
@@ -510,6 +510,28 @@ func TestLiveCodexStrictConfig(t *testing.T) {
 
 	observeLiveCodexLateNotifications(t, sess)
 	requireLiveCodexMCPListMarker(t, listMarker)
+
+	var evs turnEvents
+	res, err := sess.Turn(ctx, "Reply with OK", evs.fn)
+	if err != nil {
+		t.Fatalf("strict-config probe Turn failed: %v", err)
+	}
+	if res.Cancelled || res.SessionID != sess.ThreadID() || res.Model != sess.Model() || res.Usage.Turns != 1 {
+		t.Fatal("strict-config probe returned an unexpected terminal result")
+	}
+	finalText := ""
+	for _, ev := range evs.snapshot() {
+		switch ev := ev.(type) {
+		case AssistantText:
+			finalText = ev.Text
+		case ToolUse:
+			t.Fatal("strict-config probe emitted unexpected tool use")
+		}
+	}
+	if strings.TrimSpace(finalText) != "OK" {
+		t.Fatal("strict-config probe final assistant text was not OK")
+	}
+
 	cleanup()
 	requireNoLiveCodexMCPCallMarker(t, callMarker)
 }

@@ -22,6 +22,8 @@ const (
 	codexMaxTurnIDBytes = 256
 	codexMaxTurnItems   = 1024
 	codexMaxSeenTurnIDs = 1024
+
+	codexCodeModeHostDisabledWarning = "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
 )
 
 // codexTurnWire is the trusted shape of a Turn object reduced to the fields fazai uses. Raw
@@ -564,7 +566,7 @@ func parseCodexErrorNotification(raw json.RawMessage) (threadID, turnID string, 
 
 func (r *codexTurnRun) handleNotification(m rpcMessage, emit bool) error {
 	if !rawObject(m.Params) {
-		return r.failUnexpected("notification was malformed")
+		return r.failUnexpected(codexMalformedTurnNotificationReason(m.Method))
 	}
 	switch m.Method {
 	case "thread/started":
@@ -590,6 +592,10 @@ func (r *codexTurnRun) handleNotification(m rpcMessage, emit bool) error {
 		return nil
 	case "thread/tokenUsage/updated":
 		return r.handleTokenUsage(m.Params)
+	case "warning":
+		return r.handleWarning(m.Params)
+	case "turn/moderationMetadata":
+		return r.handleTurnModerationMetadata(m.Params)
 	case "error":
 		threadID, turnID, ok := parseCodexErrorNotification(m.Params)
 		if !ok {
@@ -715,8 +721,22 @@ func (r *codexTurnRun) handleNotification(m rpcMessage, emit bool) error {
 		"item/autoApprovalReview/started", "item/autoApprovalReview/completed":
 		return r.failForbidden()
 	default:
-		return r.failUnexpected("server sent an unexpected notification")
+		return r.failUnexpected(codexUnexpectedTurnNotificationReason(m.Method))
 	}
+}
+
+func codexMalformedTurnNotificationReason(method string) string {
+	if token, ok := codexMethodDiagnostic(method); ok {
+		return "notification was malformed: " + token
+	}
+	return "notification was malformed"
+}
+
+func codexUnexpectedTurnNotificationReason(method string) string {
+	if token, ok := codexMethodDiagnostic(method); ok {
+		return "server sent an unexpected notification: " + token
+	}
+	return "server sent an unexpected notification"
 }
 
 func (r *codexTurnRun) handleLateThreadStarted(params json.RawMessage) error {
@@ -761,6 +781,116 @@ func (r *codexTurnRun) handleThreadStatus(params json.RawMessage) error {
 	default:
 		return r.failUnexpected("thread entered an unexpected status")
 	}
+}
+
+// decodeCodexStrictObject reads one complete top-level object without accepting duplicate keys.
+// It is scoped to rare notifications whose correlation keys decide whether a frame is inert; the
+// rest of the protocol keeps its existing typed decoding.
+func decodeCodexStrictObject(params json.RawMessage) (map[string]json.RawMessage, bool) {
+	raw := bytes.TrimSpace(params)
+	if len(raw) == 0 {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	open, ok := tok.(json.Delim)
+	if !ok || open != '{' {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false
+		}
+		if _, duplicate := fields[key]; duplicate {
+			return nil, false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+		fields[key] = value
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	closeObject, ok := tok.(json.Delim)
+	if !ok || closeObject != '}' || dec.InputOffset() != int64(len(raw)) {
+		return nil, false
+	}
+	return fields, true
+}
+
+// handleWarning admits the one inert 0.177.4 code-mode lifecycle warning that can precede the
+// turn/start response. The warning text itself is server-controlled, so only the exact upstream
+// literal is accepted; every byte of params is then discarded.
+func (r *codexTurnRun) handleWarning(params json.RawMessage) error {
+	fields, ok := decodeCodexStrictObject(params)
+	if !ok {
+		return r.failUnexpected("warning notification was malformed")
+	}
+	messageRaw, present := fields["message"]
+	if !present {
+		return r.failUnexpected("warning notification was malformed")
+	}
+	var message *string
+	if json.Unmarshal(messageRaw, &message) != nil || message == nil {
+		return r.failUnexpected("warning notification was malformed")
+	}
+	threadID, scoped, ok := rawNullableString(fields["threadId"])
+	if !ok {
+		return r.failUnexpected("warning notification was malformed")
+	}
+	if scoped && threadID != r.session.threadID {
+		return r.failUnexpected("warning named another thread")
+	}
+	if *message != codexCodeModeHostDisabledWarning {
+		return r.failUnexpected("server sent an unexpected warning")
+	}
+	if r.preflight {
+		return r.failUnexpected("stale warning arrived before turn start")
+	}
+	if r.terminal != nil {
+		return r.failUnexpected("warning arrived after the terminal turn")
+	}
+	return nil
+}
+
+// handleTurnModerationMetadata correlates and discards moderation metadata. The schema allows
+// any metadata value, but none of it is a fazai trust signal and it must never reach events,
+// errors or retained state.
+func (r *codexTurnRun) handleTurnModerationMetadata(params json.RawMessage) error {
+	fields, ok := decodeCodexStrictObject(params)
+	if !ok {
+		return r.failUnexpected("turn/moderationMetadata was malformed")
+	}
+	metadata, metadataPresent := fields["metadata"]
+	threadRaw, threadPresent := fields["threadId"]
+	turnRaw, turnPresent := fields["turnId"]
+	if !metadataPresent || !threadPresent || !turnPresent || len(bytes.TrimSpace(metadata)) == 0 {
+		return r.failUnexpected("turn/moderationMetadata was malformed")
+	}
+	var threadID, turnID *string
+	if json.Unmarshal(threadRaw, &threadID) != nil || threadID == nil ||
+		json.Unmarshal(turnRaw, &turnID) != nil || turnID == nil {
+		return r.failUnexpected("turn/moderationMetadata was malformed")
+	}
+	if err := r.requireTurn(*threadID, *turnID); err != nil {
+		return err
+	}
+	if r.terminal != nil {
+		return r.failUnexpected("turn/moderationMetadata arrived after the terminal turn")
+	}
+	return nil
 }
 
 func (r *codexTurnRun) handleLateMCPStartup(params json.RawMessage) error {
