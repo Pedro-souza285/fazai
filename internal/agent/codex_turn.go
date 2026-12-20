@@ -124,7 +124,7 @@ func (s *CodexSession) Turn(ctx context.Context, text string, fn func(Event)) (R
 		emitEvents: true,
 	}
 	run.emitSessionMetadata()
-	if err := run.drainQueuedBeforeStart(); err != nil {
+	if err := run.drainQueuedBeforeStart(s.proc.inbound); err != nil {
 		return run.handleFailure(err)
 	}
 	turnIDLimit := s.maxSeenTurnIDs
@@ -238,12 +238,12 @@ func (r *codexTurnRun) accountAssistantEvents(events []Event) error {
 // stale turn activity, responses and forbidden tool frames make the turn fail before any prompt
 // bytes are written. The queue itself is bounded, so draining at most its capacity is a small
 // constant-time preflight.
-func (r *codexTurnRun) drainQueuedBeforeStart() error {
+func (r *codexTurnRun) drainQueuedBeforeStart(queue <-chan rpcMessage) error {
 	r.preflight = true
 	defer func() { r.preflight = false }()
 	for i := 0; i < inboundBuffer; i++ {
 		select {
-		case m, open := <-r.session.proc.inbound:
+		case m, open := <-queue:
 			if !open {
 				return r.session.proc.closedErr()
 			}
@@ -260,7 +260,7 @@ func (r *codexTurnRun) drainQueuedBeforeStart() error {
 			return nil
 		}
 	}
-	if len(r.session.proc.inbound) != 0 {
+	if len(queue) != 0 {
 		return r.failUnexpected("inbound activity remained queued before turn start")
 	}
 	return nil

@@ -1670,30 +1670,35 @@ func TestCodexTurnPreflightFullDrainWithPendingQueueFailsBeforeStart(t *testing.
 	sess, rec := newTurnSession(t, scenario, nil)
 	params, _ := json.Marshal(map[string]any{"rateLimits": map[string]any{}})
 	frame := rpcMessage{Method: "account/rateLimits/updated", Params: params}
-	for i := 0; i < inboundBuffer; i++ {
-		sess.proc.inbound <- frame
+	queue := make(chan rpcMessage, inboundBuffer+1)
+	for i := 0; i < inboundBuffer+1; i++ {
+		queue <- frame
 	}
-	fifthStarted := make(chan struct{})
-	fifthDone := make(chan struct{})
-	go func() {
-		close(fifthStarted)
-		sess.proc.inbound <- frame
-		close(fifthDone)
-	}()
-	<-fifthStarted
-	time.Sleep(10 * time.Millisecond)
+	run := &codexTurnRun{
+		session:    sess,
+		fn:         func(Event) {},
+		ctx:        turnTestContext(t),
+		startedAt:  time.Now(),
+		items:      map[string]*codexTurnItemState{},
+		emitEvents: true,
+	}
 
-	_, err := sess.Turn(turnTestContext(t), "prompt", nil)
-	if err == nil {
-		t.Fatal("preflight wrote a prompt while inbound frames were still queued")
+	drainErr := run.drainQueuedBeforeStart(queue)
+	if drainErr == nil {
+		t.Fatal("preflight accepted a queue with inbound frames still pending")
 	}
-	if errors.Is(err, ErrForbiddenTool) {
-		t.Fatalf("full preflight queue was misclassified as forbidden: %v", err)
+	if errors.Is(drainErr, ErrForbiddenTool) {
+		t.Fatalf("full preflight queue was misclassified as forbidden: %v", drainErr)
 	}
-	select {
-	case <-fifthDone:
-	case <-time.After(time.Second):
-		t.Fatal("blocked fifth inbound sender did not unblock during the bounded drain")
+	if !strings.Contains(drainErr.Error(), "inbound activity remained queued before turn start") {
+		t.Fatalf("full preflight queue error = %v, want the residual-queue guard", drainErr)
+	}
+	if got := len(queue); got != 1 {
+		t.Fatalf("pending frames after bounded preflight drain = %d, want 1", got)
+	}
+	_, err := run.handleFailure(drainErr)
+	if err == nil || err.Error() != drainErr.Error() {
+		t.Fatalf("handleFailure error = %v, want residual-queue preflight error %v", err, drainErr)
 	}
 	_, requests := readFakeCodexRecord(t, rec)
 	if got := len(requestsForMethod(requests, "turn/start")); got != 0 {
