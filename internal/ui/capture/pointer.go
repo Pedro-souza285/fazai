@@ -124,18 +124,8 @@ func (c *Coordinator) PassThrough(ctx context.Context, fn func() error) (retErr 
 		}
 	}
 	if retErr == nil && fn != nil {
-		if err := fn(); err != nil {
-			retErr = err
-		} else {
-			performed = true
-		}
-	}
-	if retErr == nil && !performed {
-		if err := ctx.Err(); err != nil {
-			retErr = err
-		} else if c.isClosed() {
-			retErr = ErrShutdown
-		}
+		retErr = fn()
+		performed = retErr == nil
 	}
 	return retErr
 }
