@@ -48,17 +48,25 @@ func Claude(ctx context.Context, opts agent.Options) (AgentSession, error) {
 	return s, nil
 }
 
-// StartAgent is the production backend dispatch. Codex and OpenCode fail closed until their
-// adapters land; an unknown kind never falls back to Claude silently.
+// StartAgent is the production backend dispatch; an unknown kind never falls back to Claude
+// silently.
 func StartAgent(ctx context.Context, opts agent.Options) (AgentSession, error) {
 	opts.Kind = agent.NormalizeKind(opts.Kind)
 	switch opts.Kind {
 	case core.AgentClaude:
 		return Claude(ctx, opts)
 	case core.AgentCodex:
-		return nil, errors.New("codex isn't available yet")
+		s, err := agent.NewCodex(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	case core.AgentOpenCode:
-		return nil, errors.New("opencode isn't available yet")
+		s, err := agent.NewOpenCode(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	default:
 		return nil, fmt.Errorf("agent %q is not supported", string(opts.Kind))
 	}
