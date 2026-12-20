@@ -116,10 +116,19 @@ type ToolUse struct {
 	Input json.RawMessage
 }
 
+// ModelFallback reports that the adapter found the requested model unusable before the turn and
+// switched to Effective for it. An empty Effective is the CLI's own default. Model names are
+// metadata only; consumers sanitize and bound them again before displaying them.
+type ModelFallback struct {
+	Requested string
+	Effective string
+}
+
 func (Init) agentEvent()          {}
 func (Delta) agentEvent()         {}
 func (AssistantText) agentEvent() {}
 func (ToolUse) agentEvent()       {}
+func (ModelFallback) agentEvent() {}
 
 // Usage is the token usage reported by Claude Code for a turn.
 type Usage struct {
@@ -148,6 +157,28 @@ var ErrClosed = errors.New("Claude session is closed")
 
 // ErrBusy reports a Turn started while another is still running on the same Session.
 var ErrBusy = errors.New("Claude is already working on a turn")
+
+// ErrModelUnavailable marks a positively identified rejection of the requested model. It is
+// never used for process loss, network trouble or an arbitrary error message.
+var ErrModelUnavailable = errors.New("agent: the selected model isn't available")
+
+// ModelUnavailableError wraps the backend's ordinary error without changing its text, while
+// making the verified model rejection inspectable with errors.Is(err, ErrModelUnavailable).
+type ModelUnavailableError struct {
+	Model string
+	Err   error
+}
+
+func (e *ModelUnavailableError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrModelUnavailable.Error()
+}
+
+func (e *ModelUnavailableError) Unwrap() error { return e.Err }
+
+func (e *ModelUnavailableError) Is(target error) bool { return target == ErrModelUnavailable }
 
 // TurnError is a terminal Claude result that reports failure (not cancellation). The Session
 // stays usable unless it is also spent.

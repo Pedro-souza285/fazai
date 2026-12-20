@@ -529,8 +529,100 @@ func TestProcFailureResultIsTurnError(t *testing.T) {
 	if !errors.As(err, &te) || !strings.Contains(te.Message, "Invalid API key") || te.Result.Usage.Turns != 1 {
 		t.Fatalf("err = %v", err)
 	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("ordinary error matches ErrModelUnavailable: %v", err)
+	}
+	if want := "Claude failed: Invalid API key · Please run /login"; err.Error() != want {
+		t.Fatalf("ordinary error text %q, want byte-for-byte %q", err.Error(), want)
+	}
 	if res.Cancelled || s.Spent() {
 		t.Fatal("a failed result must not spend the session")
+	}
+}
+
+func TestProcMachineModelMarkerIsTypedAndNotStreamed(t *testing.T) {
+	s, _ := startSession(t, "modelmachine", func(o *Options) { o.Model = "stale-model" })
+	evs, _, err := doTurn(t, s, "hi")
+	if !errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("err = %v, want ErrModelUnavailable", err)
+	}
+	var unavailable *ModelUnavailableError
+	if !errors.As(err, &unavailable) || unavailable.Model != "stale-model" {
+		t.Fatalf("model error = %#v", err)
+	}
+	var te *TurnError
+	if !errors.As(err, &te) {
+		t.Fatalf("model error does not unwrap to TurnError: %v", err)
+	}
+	if want := "Claude failed: upstream request failed"; err.Error() != want {
+		t.Fatalf("error text %q, want byte-for-byte %q", err.Error(), want)
+	}
+	for _, ev := range evs {
+		switch ev.(type) {
+		case Delta, AssistantText:
+			t.Fatalf("machine-marked diagnostic streamed as assistant output: %T %+v", ev, ev)
+		}
+	}
+}
+
+func TestProcExactTerminalModelDiagnosticIsTypedAndNotStreamed(t *testing.T) {
+	s, _ := startSession(t, "modelterminal", func(o *Options) { o.Model = "stale-model" })
+	evs, _, err := doTurn(t, s, "hi")
+	if !errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("err = %v, want ErrModelUnavailable", err)
+	}
+	var unavailable *ModelUnavailableError
+	if !errors.As(err, &unavailable) || unavailable.Model != "stale-model" {
+		t.Fatalf("model error = %#v", err)
+	}
+	var te *TurnError
+	if !errors.As(err, &te) {
+		t.Fatalf("model error does not unwrap to TurnError: %v", err)
+	}
+	diagnostic := "There's an issue with the selected model (stale-model). It may not exist or you may not have access to it."
+	if want := "Claude failed: " + diagnostic; err.Error() != want {
+		t.Fatalf("error text %q, want byte-for-byte %q", err.Error(), want)
+	}
+	for _, ev := range evs {
+		switch ev.(type) {
+		case Delta, AssistantText:
+			t.Fatalf("terminal diagnostic streamed as assistant output: %T %+v", ev, ev)
+		}
+	}
+}
+
+func TestProcGeneric404IsNotModelUnavailable(t *testing.T) {
+	s, _ := startSession(t, "generic404", func(o *Options) { o.Model = "stale-model" })
+	_, _, err := doTurn(t, s, "hi")
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("generic 404 matches ErrModelUnavailable: %v", err)
+	}
+	if want := "Claude failed: The API endpoint was not found"; err == nil || err.Error() != want {
+		t.Fatalf("generic 404 error %v, want byte-for-byte %q", err, want)
+	}
+}
+
+func TestProcDefaultModelErrorKeepsAssistantDiagnostic(t *testing.T) {
+	s, _ := startSession(t, "modelmachine", nil)
+	evs, _, err := doTurn(t, s, "hi")
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("default-model error matches ErrModelUnavailable: %v", err)
+	}
+	diagnostic := "There's an issue with the selected model (stale-model). It may not exist or you may not have access to it."
+	if want := "Claude failed: upstream request failed"; err == nil || err.Error() != want {
+		t.Fatalf("default-model error %v, want byte-for-byte %q", err, want)
+	}
+	streamed := false
+	for _, ev := range evs {
+		switch e := ev.(type) {
+		case Delta:
+			streamed = streamed || strings.Contains(e.Text, diagnostic)
+		case AssistantText:
+			streamed = streamed || strings.Contains(e.Text, diagnostic)
+		}
+	}
+	if !streamed {
+		t.Fatalf("default-model diagnostic was suppressed; events %#v", evs)
 	}
 }
 

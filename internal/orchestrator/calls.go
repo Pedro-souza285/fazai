@@ -192,6 +192,7 @@ func (c *Controller) admitLocked(p mcp.CallParams, callerGone bool) (*call, mcp.
 	s.ids[cl.id] = idLive
 	s.live[cl.id] = cl
 	tr.calls[cl.id] = cl
+	tr.agentTool = true
 	return cl, mcp.CallResult{}, nil
 }
 

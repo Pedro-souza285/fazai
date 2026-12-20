@@ -79,6 +79,9 @@ type coreDeps struct {
 	// selected agent kind it is given (nil: Health follows only the live watcher and input
 	// release). Tests inject a fake: the real probes run commands and dial sockets.
 	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
+	// ListModels reads one agent CLI's vision-capable model catalog. Tests inject a
+	// fake: production may exec the agent CLI or query its catalog service.
+	ListModels func(ctx context.Context, kind core.AgentKind) ([]core.ModelInfo, error)
 
 	Voice    orchestrator.VoiceStarter
 	NewAgent orchestrator.AgentFactory
@@ -122,6 +125,7 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 		A11y:        a11y,
 		Store:       store,
 		CheckHealth: daemonHealthCheck,
+		ListModels:  agent.ListModels,
 		Voice:       orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
 		NewAgent:    orchestrator.StartAgent,
 		Agent:       agent.Options{Socket: ipc.SocketPath()},
@@ -196,6 +200,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 		Overlay:     overlay,
 		Store:       d.Store,
 		CheckHealth: d.CheckHealth,
+		ListModels:  d.ListModels,
 		Timing:      d.Timing,
 	}, d.Settings)
 	if err != nil {

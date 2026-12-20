@@ -256,6 +256,31 @@ func runFakeClaude(scenario string) {
 				fakeResult(false, "")
 			case "error":
 				fakeResult(true, "Invalid API key · Please run /login")
+			case "modelmachine":
+				diagnostic := "There's an issue with the selected model (stale-model). It may not exist or you may not have access to it."
+				fakeEmit(map[string]any{"type": "assistant", "error": "model_not_found", "is_api_error_message": true, "parent_tool_use_id": nil,
+					"message": map[string]any{"id": id, "role": "assistant", "content": []map[string]any{fakeText(diagnostic)}}})
+				fakeEmit(map[string]any{
+					"type": "result", "subtype": "success", "is_error": true, "result": "upstream request failed", "api_error_status": 404,
+					"duration_ms": 12, "duration_api_ms": 10, "num_turns": 1,
+					"session_id": fmt.Sprintf("sess-%d", os.Getpid()), "total_cost_usd": 0,
+					"usage": map[string]any{"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1},
+				})
+			case "modelterminal":
+				diagnostic := "There's an issue with the selected model (stale-model). It may not exist or you may not have access to it."
+				fakeEmit(map[string]any{
+					"type": "result", "subtype": "success", "is_error": true, "result": diagnostic, "api_error_status": 404,
+					"duration_ms": 12, "duration_api_ms": 10, "num_turns": 1,
+					"session_id": fmt.Sprintf("sess-%d", os.Getpid()), "total_cost_usd": 0,
+					"usage": map[string]any{"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1},
+				})
+			case "generic404":
+				fakeEmit(map[string]any{
+					"type": "result", "subtype": "success", "is_error": true, "result": "The API endpoint was not found", "api_error_status": 404,
+					"duration_ms": 12, "duration_api_ms": 10, "num_turns": 1,
+					"session_id": fmt.Sprintf("sess-%d", os.Getpid()), "total_cost_usd": 0,
+					"usage": map[string]any{"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1},
+				})
 			case "hang", "deaf":
 				fakeStreamText(id, "Working")
 				hung = true

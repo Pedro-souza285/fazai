@@ -41,16 +41,21 @@ type turn struct {
 	dictDone   bool // finished or cancelled; nothing left to clean up
 
 	// agent
-	request string // what the user asked; repeated in the Resume follow-up
-	sub     *subturn
-	acc     strings.Builder // deltas of the assistant message being streamed
-	msgID   string          // ID of the last assistant message recorded
-	msgIdx  int             // its index in the conversation
-	steps   int             // started
-	seq     int             // step IDs
-	cost    float64
-	model   string
-	acted   bool // a tool call was admitted, so input may be held
+	request   string // what the user asked; repeated in the Resume follow-up
+	sub       *subturn
+	acc       strings.Builder // deltas of the assistant message being streamed
+	msgID     string          // ID of the last assistant message recorded
+	msgIdx    int             // its index in the conversation
+	steps     int             // started
+	seq       int             // step IDs
+	cost      float64
+	model     string
+	acted     bool // a tool call was admitted, so input may be held
+	agentText bool // output exists, so a failed first turn must not be replayed
+	agentTool bool // tool metadata or admission exists, so a failed first turn must not be replayed
+	// modelFallback records the one verified stale-model fallback permitted for this turn.
+	modelFallback  bool
+	fallbackNotice bool // this turn already told the user about the model substitution
 
 	paused    bool
 	resumeGen int           // bumps on Resume and pause; a resume worker acts only on its own
@@ -63,8 +68,9 @@ type turn struct {
 
 // subturn is one Claude Turn of a user turn: the request, then one per Resume.
 type subturn struct {
-	cancel context.CancelFunc
-	done   chan struct{} // closed once its result was handled
+	cancel   context.CancelFunc
+	done     chan struct{} // closed once its result was handled
+	fallback *fallbackRetry
 }
 
 type idState uint8
@@ -75,20 +81,41 @@ const (
 	idCancelled
 )
 
+// modelFallbackState is the one selection-specific stale-model substitution the controller
+// remembers. It is cleared by any agent/model/effort selection change, so an A-B-A selection
+// tries the requested model again instead of accumulating permanent negative knowledge.
+type modelFallbackState struct {
+	kind      core.AgentKind
+	requested string
+	effort    string
+}
+
+// fallbackRetry pins the selection and original failure of the single fallback attempt. The
+// factory must use this immutable selection even if settings change while the process starts.
+type fallbackRetry struct {
+	selection  modelFallbackState
+	generation uint64
+	err        error
+}
+
 // session is one Claude process and the capability that authorizes its tool calls. Request IDs
 // seen under the capability stay recorded until it is revoked, so replays are always refused.
 type session struct {
-	agent      AgentSession
-	capability string
-	verified   bool
-	revoked    bool
-	ids        map[string]idState
-	live       map[string]*call
-	active     *turn          // the turn whose Claude Turn is running now
-	last       chan struct{}  // closed when the latest Turn on this process returned
-	kind       core.AgentKind // normalized; empty settings and "claude" share a process
-	model      string         // what the process was started with
-	effort     string
+	agent          AgentSession
+	capability     string
+	verified       bool
+	revoked        bool
+	ids            map[string]idState
+	live           map[string]*call
+	active         *turn          // the turn whose Claude Turn is running now
+	last           chan struct{}  // closed when the latest Turn on this process returned
+	kind           core.AgentKind // normalized; empty settings and "claude" share a process
+	requested      string         // the model in settings when the process was started
+	model          string         // the effective model passed to the CLI after any verified fallback
+	effort         string
+	selectionGen   uint64 // selectionGen when this session was acquired for the original attempt
+	turns          int
+	fallbackNotice bool // an adapter already reported its native fallback for this process
 }
 
 // closeAgent stops a process off the lock; a failure is reported without its diagnostics.
@@ -318,8 +345,15 @@ func (c *Controller) startSubLocked(tr *turn, text string, hist int) {
 
 func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text string, hist int) {
 	for attempt := 0; ; attempt++ {
-		s, err := c.sessionFor(tr, hist)
+		if sub.fallback != nil && !c.fallbackSelectionCurrent(sub.fallback) {
+			c.subEnded(tr, sub, &session{kind: sub.fallback.selection.kind}, agent.Result{}, sub.fallback.err)
+			return
+		}
+		s, err := c.sessionFor(tr, hist, sub.fallback)
 		if err != nil {
+			if c.useModelFallback(tr, sub, s, agent.Result{}, err, true) {
+				continue
+			}
 			c.mu.Lock()
 			if !errors.Is(err, errStale) && c.currentLocked(tr) && tr.sub == sub && !tr.paused {
 				kind := c.settings.Agent
@@ -354,6 +388,17 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 			c.subEnded(tr, sub, s, agent.Result{Cancelled: true}, nil)
 			return
 		}
+		if sub.fallback != nil && !c.fallbackSelectionCurrentLocked(sub.fallback) {
+			// Settings changed while the pinned fallback process was starting: close it without
+			// replaying the user's message, then report the original verified failure.
+			if c.sess == s {
+				c.revokeLocked()
+			}
+			c.mu.Unlock()
+			close(mine)
+			c.subEnded(tr, sub, s, agent.Result{}, sub.fallback.err)
+			return
+		}
 		if s.revoked || s.agent.Spent() {
 			// The process died or was replaced while the earlier Turn wound down: start a
 			// fresh one with text continuity instead of failing this request.
@@ -368,10 +413,12 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 			c.subEnded(tr, sub, nil, agent.Result{}, agent.ErrClosed)
 			return
 		}
+		firstTurn := s.turns == 0
+		s.turns++
 		s.active = tr
 		c.mu.Unlock()
 
-		res, err := s.agent.Turn(ctx, text, func(ev agent.Event) { c.onAgentEvent(tr, sub, ev) })
+		res, err := s.agent.Turn(ctx, text, func(ev agent.Event) { c.onAgentEvent(tr, sub, s, ev) })
 
 		c.mu.Lock()
 		if s.active == tr {
@@ -379,21 +426,115 @@ func (c *Controller) runSub(ctx context.Context, tr *turn, sub *subturn, text st
 		}
 		c.mu.Unlock()
 		close(mine)
+		if c.useModelFallback(tr, sub, s, res, err, firstTurn) {
+			continue
+		}
 		c.subEnded(tr, sub, s, res, err)
 		return
 	}
 }
 
-// sessionFor returns the warm session, or starts a new process with a fresh capability.
-func (c *Controller) sessionFor(tr *turn, hist int) (*session, error) {
+// useModelFallback performs the one safe retry of a positively verified stale model on the
+// CLI default. It is deliberately conservative: anything the agent may already have said or
+// caused (text, a tool event or admitted call, a step or effect), a pause, cancellation, or a
+// settings change makes the original failure terminal rather than a candidate for replay.
+func (c *Controller) useModelFallback(tr *turn, sub *subturn, s *session, res agent.Result, err error, firstTurn bool) bool {
+	if err == nil || !errors.Is(err, agent.ErrModelUnavailable) || !firstTurn || s == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tr.modelFallback || s.requested == "" || s.model != s.requested {
+		return false
+	}
+	var unavailable *agent.ModelUnavailableError
+	if errors.As(err, &unavailable) && unavailable.Model != "" && unavailable.Model != s.requested {
+		return false
+	}
+	if !c.currentLocked(tr) || tr.sub != sub || tr.paused || tr.ctx.Err() != nil {
+		return false
+	}
+	if c.selectionGen != s.selectionGen || agent.NormalizeKind(c.settings.Agent) != s.kind ||
+		c.settings.Model != s.requested || c.settings.Effort != s.effort {
+		return false
+	}
+	if tr.agentText || tr.agentTool || tr.steps != 0 || tr.acted || len(tr.calls) != 0 || c.pending != nil {
+		return false
+	}
+	for cl := range c.effects {
+		if cl.tr == tr {
+			return false
+		}
+	}
+
+	selection := modelFallbackState{kind: s.kind, requested: s.requested, effort: s.effort}
+	c.modelFallback = &selection
+	sub.fallback = &fallbackRetry{selection: selection, generation: c.selectionGen, err: err}
+	tr.modelFallback = true
+	tr.fallbackNotice = true
+	tr.cost += res.CostUSD // the rejected attempt is not replayed, but its reported cost remains real
+	if c.sess == s {
+		c.revokeLocked()
+	} else {
+		s.revoked = true
+	}
+	c.noticeLocked(modelFallbackNotice(s.kind, s.requested, ""))
+	return true
+}
+
+func (c *Controller) fallbackSelectionCurrent(retry *fallbackRetry) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fallbackSelectionCurrentLocked(retry)
+}
+
+func (c *Controller) fallbackSelectionCurrentLocked(retry *fallbackRetry) bool {
+	sel := retry.selection
+	return c.selectionGen == retry.generation && agent.NormalizeKind(c.settings.Agent) == sel.kind &&
+		c.settings.Model == sel.requested && c.settings.Effort == sel.effort
+}
+
+// modelFallbackNotice is the controller's fixed copy for a verified stale model; adapters never
+// supply notice text. Model names are bounded and stripped of controls before they reach the HUD.
+func modelFallbackNotice(kind core.AgentKind, requested, effective string) string {
+	requested = fallbackModelName(requested)
+	if effective == "" {
+		return "The model \"" + requested + "\" isn't available; using " + agentDisplayName(kind) + "'s default model"
+	}
+	return "The model \"" + requested + "\" isn't available; using \"" + fallbackModelName(effective) + "\""
+}
+
+func fallbackModelName(model string) string {
+	return shorten(agent.SanitizeDiag(model), 80)
+}
+
+// sessionFor returns the warm session, or starts a new process with a fresh capability. A
+// fallback retry uses its pinned selection rather than rereading mutable settings.
+func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*session, error) {
 	c.mu.Lock()
 	if !c.currentLocked(tr) {
 		c.mu.Unlock()
 		return nil, errStale
 	}
 	kind := agent.NormalizeKind(c.settings.Agent)
+	requested := c.settings.Model
+	effort := c.settings.Effort
+	effective := requested
+	if retry != nil {
+		kind = retry.selection.kind
+		requested = retry.selection.requested
+		effort = retry.selection.effort
+		effective = "" // a verified fallback always uses the CLI default
+	} else if fallback := c.modelFallback; fallback != nil {
+		if fallback.kind == kind && fallback.requested == requested && fallback.effort == effort {
+			effective = ""
+		} else {
+			c.modelFallback = nil
+		}
+	}
 	if s := c.sess; s != nil && s.agent != nil && !s.agent.Spent() &&
-		s.kind == kind && s.model == c.settings.Model && s.effort == c.settings.Effort {
+		s.kind == kind && s.requested == requested && s.model == effective && s.effort == effort {
+		s.selectionGen = c.selectionGen
 		c.mu.Unlock()
 		return s, nil
 	}
@@ -402,7 +543,7 @@ func (c *Controller) sessionFor(tr *turn, hist int) (*session, error) {
 	done := make(chan struct{})
 	close(done)
 	s := &session{capability: newCapability(), ids: map[string]idState{}, live: map[string]*call{}, last: done,
-		kind: kind, model: c.settings.Model, effort: c.settings.Effort}
+		kind: kind, requested: requested, model: effective, effort: effort, selectionGen: c.selectionGen}
 	c.sess = s
 	c.deps.Tools.Reset() // a new process has seen no screenshot
 	opts := c.deps.Agent
@@ -502,7 +643,7 @@ func stepSummary(s *core.Step) string {
 	return t
 }
 
-func (c *Controller) onAgentEvent(tr *turn, sub *subturn, ev agent.Event) {
+func (c *Controller) onAgentEvent(tr *turn, sub *subturn, s *session, ev agent.Event) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.currentLocked(tr) || tr.sub != sub {
@@ -513,12 +654,27 @@ func (c *Controller) onAgentEvent(tr *turn, sub *subturn, ev agent.Event) {
 		if e.Text == "" {
 			return
 		}
+		tr.agentText = true
 		tr.acc.WriteString(e.Text)
 		c.emitLocked(core.Event{Kind: core.EvAssistantDelta, Text: e.Text})
 	case agent.AssistantText:
 		// The complete text wins over the deltas, whether or not they diverged.
+		tr.agentText = true
 		tr.acc.Reset()
 		c.assistantTextLocked(tr, e.ID, e.Text)
+	case agent.ToolUse:
+		tr.agentTool = true
+	case agent.ModelFallback:
+		requested := e.Requested
+		if requested == "" {
+			requested = s.requested
+		}
+		if requested == "" || requested != s.requested || s.fallbackNotice || tr.fallbackNotice {
+			return
+		}
+		s.fallbackNotice = true
+		tr.fallbackNotice = true
+		c.noticeLocked(modelFallbackNotice(s.kind, requested, e.Effective))
 	}
 }
 

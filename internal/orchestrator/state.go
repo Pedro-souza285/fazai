@@ -156,6 +156,10 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 	old := c.settings
 	oldAgent := agent.NormalizeKind(old.Agent)
 	newAgent := agent.NormalizeKind(s.Agent)
+	if newAgent != oldAgent || s.Model != old.Model || s.Effort != old.Effort {
+		c.selectionGen++
+		c.modelFallback = nil
+	}
 	c.settings = s
 	c.queueLocked(&persistOp{kind: opSettings, settings: s})
 	c.emitLocked(core.Event{Kind: core.EvSettings})
