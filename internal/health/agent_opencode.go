@@ -23,10 +23,13 @@ type OpenCodeOptions struct {
 	DBPath     string                                    // source login database to consult; "" derives it from Env
 }
 
-// openCodePolicies deny every plugin, skill, MCP server, web search provider and integration
-// connection in the isolated global config. integration.use is deliberately not denied with a
-// wildcard: in OpenCode V2 it matches connected accounts/providers, so denying it would hide the
-// stored login this check is reading.
+// openCodePolicies deny every plugin, skill, MCP server, web search provider and tool permission
+// in the isolated global config used only by the read-only auth list query. integration.use and
+// integration.connect are deliberately not denied as wildcards: since v2.2.3 integration.use
+// matches connected accounts/providers, and in v2.5 integration.connect filters integration.list
+// (the source of auth list's entries) even though credential.list has no connect gate; denying
+// either would hide the stored login this check is reading. Full sessions and credential imports
+// keep their own connection denies elsewhere.
 const openCodePolicies = `{
   "$schema": "https://opencode.ai/config.json",
   "policies": [
@@ -34,20 +37,87 @@ const openCodePolicies = `{
     {"action": "plugin.use", "resource": "*", "effect": "deny"},
     {"action": "skill.use", "resource": "*", "effect": "deny"},
     {"action": "mcp.use", "resource": "*", "effect": "deny"},
-    {"action": "websearch.use", "resource": "*", "effect": "deny"},
-    {"action": "integration.connect", "resource": "*", "effect": "deny"}
+    {"action": "websearch.use", "resource": "*", "effect": "deny"}
   ]
 }
 `
 
+type openCodeAuthIntegration struct {
+	ID          *string                    `json:"id"`
+	Name        *string                    `json:"name"`
+	Connections *[]*openCodeAuthConnection `json:"connections"`
+}
+
+// openCodeAuthConnection models the tagged V2 Connection.Info schema without retaining secret or
+// user-visible metadata. Credential methods are key, oauth or external; env entries carry a name.
+type openCodeAuthConnection struct {
+	Type   *string `json:"type"`
+	ID     *string `json:"id"`
+	Label  *string `json:"label"`
+	Method *string `json:"method"`
+	Name   *string `json:"name"`
+}
+
+type openCodeAuthCounts struct {
+	stored   int
+	envOnly  int
+	external int
+}
+
+// parseOpenCodeAuthList validates the redacted V2 `auth list --format json` integration array,
+// counting usable stored credentials (key/oauth methods), recognizable external-only credentials
+// and exact env connections. Unknown connection types, methods or malformed entries reject the
+// whole answer; nothing from the JSON is copied into diagnostics.
+func parseOpenCodeAuthList(data []byte) (openCodeAuthCounts, bool) {
+	var list []*openCodeAuthIntegration
+	if err := json.Unmarshal(data, &list); err != nil {
+		return openCodeAuthCounts{}, false
+	}
+	var counts openCodeAuthCounts
+	for _, integration := range list {
+		if integration == nil || integration.ID == nil || *integration.ID == "" ||
+			integration.Name == nil || *integration.Name == "" || integration.Connections == nil {
+			return openCodeAuthCounts{}, false
+		}
+		for _, c := range *integration.Connections {
+			if c == nil || c.Type == nil {
+				return openCodeAuthCounts{}, false
+			}
+			switch *c.Type {
+			case "credential":
+				if c.ID == nil || *c.ID == "" || c.Label == nil || c.Method == nil {
+					return openCodeAuthCounts{}, false
+				}
+				switch *c.Method {
+				case "key", "oauth":
+					counts.stored++
+				case "external":
+					counts.external++
+				default:
+					return openCodeAuthCounts{}, false
+				}
+			case "env":
+				if c.Name == nil || *c.Name == "" {
+					return openCodeAuthCounts{}, false
+				}
+				counts.envOnly++
+			default:
+				return openCodeAuthCounts{}, false
+			}
+		}
+	}
+	return counts, true
+}
+
 // OpenCodeProbe checks that the OpenCode CLI exists, reports its version, and has a locally
 // stored login using `opencode --version` and `opencode auth list --format json --standalone`.
 // The list command is run with a private working directory, a private home/state tree, and an
-// isolated global config that denies plugins, skills, MCP servers, web search and new integration
-// connections; it consults only the source login database. Environment-only credentials are not a
+// isolated global config that denies plugins, skills, MCP servers, web search and tool
+// permissions; it consults only the source login database. Environment-only credentials are not a
 // login: inherited API-key variables are stripped from the sanitized environment and connection
-// metadata is filtered to count stored accounts. Only the version token and whether a stored
-// connection exists are read; account labels, ids, keys and output text are never echoed.
+// metadata is classified without echoing ids, labels or methods. Only the version token and
+// whether a usable stored connection exists are read; account labels, ids, keys and output text
+// are never echoed.
 func OpenCodeProbe(o OpenCodeOptions) Probe {
 	return Probe{Checks: []Check{Claude}, Run: func(ctx context.Context) []Result {
 		return []Result{checkOpenCode(ctx, o)}
@@ -209,40 +279,23 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 		return agentResult(label, Failed, "OpenCode gave an unexpected answer to auth list",
 			"Update OpenCode, then run opencode auth list in a terminal.", detail)
 	}
-	var list []struct {
-		Connections []struct {
-			Type string `json:"type"`
-		} `json:"connections"`
-	}
-	if err := json.Unmarshal(trimmed, &list); err != nil {
+	counts, ok := parseOpenCodeAuthList(trimmed)
+	if !ok {
 		return agentResult(label, Failed, "OpenCode gave an unexpected answer to auth list",
 			"Update OpenCode, then run opencode auth list in a terminal.", detail)
 	}
-	var stored, envOnly, unknown int
-	for _, integration := range list {
-		for _, c := range integration.Connections {
-			switch c.Type {
-			case "credential":
-				stored++
-			case "environment":
-				envOnly++
-			default:
-				unknown++
-			}
-		}
-	}
 	switch {
-	case stored > 0:
+	case counts.stored > 0:
 		if !sourceLinked {
 			return agentResult(label, Failed, "Can't confirm that OpenCode is logged in",
 				"Run opencode auth list in a terminal to see its answer.", "login list didn't match the source account database")
 		}
 		return agentResult(label, OK, "Logged in to OpenCode ("+version+")", "", "")
-	case envOnly > 0:
+	case counts.external > 0:
+		return agentResult(label, Failed, "OpenCode only has an unsupported credential, not a saved login",
+			"Run opencode auth login and choose an API key or OAuth account.", "stored credential isn't usable for this check")
+	case counts.envOnly > 0:
 		return agentResult(label, Failed, "OpenCode only has credentials from the environment, not a saved login", fixLogin, "")
-	case unknown > 0:
-		return agentResult(label, Failed, "OpenCode gave an unexpected answer to auth list",
-			"Update OpenCode, then run opencode auth list in a terminal.", detail)
 	default:
 		return agentResult(label, Failed, "OpenCode isn't logged in", fixLogin, "")
 	}

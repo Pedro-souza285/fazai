@@ -21,15 +21,15 @@ const openCodeStoredJSON = `[
     "id": "openai",
     "name": "OpenAI Account",
     "connections": [
-      {"type": "credential", "id": "cred-secret-id", "label": "someone@example.invalid"},
-      {"type": "environment", "name": "OPENAI_API_KEY"}
+      {"type": "credential", "id": "cred-secret-id", "label": "someone@example.invalid", "method": "key"},
+      {"type": "env", "name": "OPENAI_API_KEY"}
     ]
   },
-  {"id": "anthropic", "name": "Anthropic", "connections": [{"type": "environment", "name": "ANTHROPIC_API_KEY"}]}
+  {"id": "anthropic", "name": "Anthropic", "connections": [{"type": "env", "name": "ANTHROPIC_API_KEY"}]}
 ]`
 
 const openCodeEnvOnlyJSON = `[
-  {"id": "openai", "name": "OpenAI", "connections": [{"type": "environment", "name": "OPENAI_API_KEY"}]}
+  {"id": "openai", "name": "OpenAI", "connections": [{"type": "env", "name": "OPENAI_API_KEY"}]}
 ]`
 
 func createOpenCodeSourceDB(t *testing.T, userHome string) string {
@@ -54,8 +54,10 @@ func decodePolicyActions(t *testing.T, env []string) map[string]string {
 	if err != nil {
 		t.Fatalf("isolated config unreadable: %v", err)
 	}
-	if strings.Contains(string(data), "integration.use") {
-		t.Fatalf("config must not deny integration.use wildcard:\n%s", data)
+	for _, absent := range []string{"integration.use", "integration.connect"} {
+		if strings.Contains(string(data), absent) {
+			t.Fatalf("read-only isolated config must not use %s wildcard policy:\n%s", absent, data)
+		}
 	}
 	var cfg struct {
 		Policies []struct {
@@ -69,9 +71,21 @@ func decodePolicyActions(t *testing.T, env []string) map[string]string {
 	}
 	got := map[string]string{}
 	for _, p := range cfg.Policies {
-		if p.Effect == "deny" {
-			got[p.Action] = p.Resource
+		if p.Effect != "deny" {
+			t.Fatalf("isolated config policy effect = %q, want deny: %s", p.Effect, data)
 		}
+		if _, dup := got[p.Action]; dup {
+			t.Fatalf("duplicate policy action %q: %s", p.Action, data)
+		}
+		got[p.Action] = p.Resource
+	}
+	for _, want := range []string{"tool.use", "plugin.use", "skill.use", "mcp.use", "websearch.use"} {
+		if got[want] != "*" {
+			t.Fatalf("policy %s deny wildcard missing: %v", want, got)
+		}
+	}
+	if len(got) != 5 {
+		t.Fatalf("isolated config deny actions = %v, want exactly tool/plugin/skill/mcp/websearch", got)
 	}
 	return got
 }
@@ -116,10 +130,8 @@ func TestOpenCodeStoredLoginPassesWithIsolatedConfig(t *testing.T) {
 			sawConfig = true
 		}
 		actions := decodePolicyActions(t, env)
-		for _, want := range []string{"plugin.use", "skill.use", "mcp.use", "websearch.use", "integration.connect"} {
-			if actions[want] != "*" {
-				t.Errorf("policy %s deny wildcard missing: %v", want, actions)
-			}
+		if len(actions) != 5 {
+			t.Errorf("read-only policy set changed: %v", actions)
 		}
 		sourceDBSeen = envValue(env, "OPENCODE_DB")
 		if ents, err := os.ReadDir(dir); err == nil && len(ents) == 0 {
@@ -176,11 +188,21 @@ func TestOpenCodeEnvironmentOnlyFails(t *testing.T) {
 	userHome := t.TempDir()
 	// Give the fixture a real placeholder source DB so this test fails on the environment-only
 	// classification itself, not merely on the missing-source guard.
-	createOpenCodeSourceDB(t, userHome)
-	fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, []byte, error) {
+	sourceDB := createOpenCodeSourceDB(t, userHome)
+	var sawAuthCall, sawConfig bool
+	fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, env []string, _ string) ([]byte, []byte, error) {
 		if slices.Equal(args, []string{"--version"}) {
 			return []byte("2.5.0\n"), nil, nil
 		}
+		if got := envValue(env, "OPENCODE_DB"); got != sourceDB {
+			t.Errorf("OPENCODE_DB = %q, want source placeholder %q", got, sourceDB)
+		}
+		actions := decodePolicyActions(t, env)
+		if len(actions) != 5 {
+			t.Errorf("read-only policy set changed: %v", actions)
+		}
+		sawConfig = true
+		sawAuthCall = true
 		return []byte(openCodeEnvOnlyJSON), nil, nil
 	}}
 	o := OpenCodeOptions{
@@ -192,10 +214,62 @@ func TestOpenCodeEnvironmentOnlyFails(t *testing.T) {
 	if r.Status != Failed || !strings.Contains(r.Summary, "environment") || strings.Contains(r.Summary, "Logged in") {
 		t.Fatalf("%+v", r)
 	}
-	if !strings.Contains(r.Fix, "opencode auth login") {
-		t.Fatalf("fix %q", r.Fix)
+	if !strings.Contains(r.Fix, "opencode auth login") || r.Detail != "" {
+		t.Fatalf("fix %q detail %q", r.Fix, r.Detail)
+	}
+	if !sawAuthCall || !sawConfig {
+		t.Fatalf("auth list isolation not exercised: auth=%v config=%v", sawAuthCall, sawConfig)
 	}
 	noLeakAny(t, r, []string{"OPENAI_API_KEY", "sk-injected-secret", "OpenAI"})
+}
+
+func TestOpenCodeCredentialMethods(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		ok     bool
+	}{
+		{method: "key", ok: true},
+		{method: "oauth", ok: true},
+		{method: "external", ok: false},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			userHome := t.TempDir()
+			sourceDB := createOpenCodeSourceDB(t, userHome)
+			answer := `[{"id":"provider","name":"Provider","connections":[{"type":"credential","id":"cred-id-secret","label":"secret-label","method":"` + tc.method + `"}]}]`
+			fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, env []string, _ string) ([]byte, []byte, error) {
+				if slices.Equal(args, []string{"--version"}) {
+					return []byte("2.5.0\n"), nil, nil
+				}
+				if got := envValue(env, "OPENCODE_DB"); got != sourceDB {
+					t.Errorf("OPENCODE_DB = %q, want %q", got, sourceDB)
+				}
+				decodePolicyActions(t, env)
+				return []byte(answer), nil, nil
+			}}
+			o := OpenCodeOptions{
+				LookPath: func(string) (string, error) { return "/fake/bin/opencode", nil },
+				Env:      []string{"PATH=/usr/bin:/bin", "HOME=" + userHome},
+				Exec:     fake.run,
+			}
+			r := checkOpenCode(context.Background(), o)
+			noLeakAny(t, r, []string{"provider", "Provider", "cred-id-secret", "secret-label", tc.method})
+			if tc.ok {
+				if r.Status != OK || r.Summary != "Logged in to OpenCode (2.5.0)" {
+					t.Fatalf("%+v", r)
+				}
+				return
+			}
+			if r.Status != Failed || r.Summary == "" || strings.Contains(r.Summary, "Logged in") || strings.Contains(r.Summary, "environment") {
+				t.Fatalf("%+v", r)
+			}
+			if !strings.Contains(r.Fix, "opencode auth login") || !strings.Contains(r.Fix, "API key or OAuth") {
+				t.Fatalf("actionable fix %q", r.Fix)
+			}
+			if strings.TrimSpace(r.Detail) == "" {
+				t.Fatalf("nonempty reason missing: %+v", r)
+			}
+		})
+	}
 }
 
 func TestOpenCodeVersionGateRunsBeforePolicyDependentCommand(t *testing.T) {
@@ -384,10 +458,24 @@ func TestOpenCodeNotLoggedInAndMalformedAnswers(t *testing.T) {
 		{"null", "null\n", nil, "unexpected answer"},
 		{"object", "{}\n", nil, "unexpected answer"},
 		{"garbage", "secret someone@example.invalid", nil, "unexpected answer"},
-		{"bad connections", `[{"id":"x","connections":"oops"}]`, nil, "unexpected answer"},
+		{"bad connections", `[{"id":"x","name":"X","connections":"oops"}]`, nil, "unexpected answer"},
+		{"null integration", `[null]`, nil, "unexpected answer"},
+		{"missing integration id", `[{"name":"X","connections":[]}]`, nil, "unexpected answer"},
+		{"missing integration name", `[{"id":"x","connections":[]}]`, nil, "unexpected answer"},
+		{"missing connections", `[{"id":"x","name":"X"}]`, nil, "unexpected answer"},
+		{"null connections", `[{"id":"x","name":"X","connections":null}]`, nil, "unexpected answer"},
+		{"null connection", `[{"id":"x","name":"X","connections":[null]}]`, nil, "unexpected answer"},
+		{"unknown connection type", `[{"id":"x","name":"X","connections":[{"type":"mystery"}]}]`, nil, "unexpected answer"},
+		{"legacy environment connection type", `[{"id":"x","name":"X","connections":[{"type":"environment","name":"OPENAI_API_KEY"}]}]`, nil, "unexpected answer"},
+		{"unknown connection alongside stored", `[{"id":"x","name":"X","connections":[{"type":"credential","id":"c","label":"L","method":"key"},{"type":"mystery"}]}]`, nil, "unexpected answer"},
+		{"credential missing id", `[{"id":"x","name":"X","connections":[{"type":"credential","label":"L","method":"key"}]}]`, nil, "unexpected answer"},
+		{"credential missing label", `[{"id":"x","name":"X","connections":[{"type":"credential","id":"c","method":"key"}]}]`, nil, "unexpected answer"},
+		{"credential missing method", `[{"id":"x","name":"X","connections":[{"type":"credential","id":"c","label":"L"}]}]`, nil, "unexpected answer"},
+		{"credential unknown method", `[{"id":"x","name":"X","connections":[{"type":"credential","id":"c","label":"L","method":"environment"}]}]`, nil, "unexpected answer"},
+		{"env missing name", `[{"id":"x","name":"X","connections":[{"type":"env"}]}]`, nil, "unexpected answer"},
+		{"env empty name", `[{"id":"x","name":"X","connections":[{"type":"env","name":""}]}]`, nil, "unexpected answer"},
 		{"nonzero", openCodeStoredJSON, &ExitStatusError{Code: 2}, "unexpected answer"},
 		{"empty output", "", nil, "unexpected answer"},
-		{"unknown connection type", `[{"id":"x","connections":[{"type":"mystery"}]}]`, nil, "unexpected answer"},
 	}
 	for _, c := range cases {
 		fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, []byte, error) {
@@ -408,7 +496,7 @@ func TestOpenCodeNotLoggedInAndMalformedAnswers(t *testing.T) {
 		if strings.Contains(r.Summary, "Logged in") || strings.Contains(r.Summary, "environment") {
 			t.Errorf("%s: unexpected pass-like summary: %+v", c.name, r)
 		}
-		noLeakAny(t, r, []string{"someone@example.invalid", "stderr secret", "oops", "cred-secret-id"})
+		noLeakAny(t, r, []string{"someone@example.invalid", "stderr secret", "oops", "cred-secret-id", "OPENAI_API_KEY", "mystery"})
 		if c.err != nil && r.Detail != "exit status 2" {
 			t.Errorf("%s: detail %q, want exit status", c.name, r.Detail)
 		}

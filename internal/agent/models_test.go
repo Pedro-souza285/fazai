@@ -284,14 +284,15 @@ func assertOpenCodeCatalogConfig(t *testing.T, raw string) {
 			map[string]any{"action": "skill.use", "resource": "*", "effect": "deny"},
 			map[string]any{"action": "mcp.use", "resource": "*", "effect": "deny"},
 			map[string]any{"action": "websearch.use", "resource": "*", "effect": "deny"},
-			map[string]any{"action": "integration.connect", "resource": "*", "effect": "deny"},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("isolated OpenCode config = %#v, want %#v", got, want)
 	}
-	if strings.Contains(raw, `"integration.use"`) {
-		t.Errorf("isolated OpenCode config must not deny integration.use wildcard: %s", raw)
+	for _, absent := range []string{`"integration.use"`, `"integration.connect"`} {
+		if strings.Contains(raw, absent) {
+			t.Errorf("isolated OpenCode config must not deny %s wildcard: %s", absent, raw)
+		}
 	}
 }
 
