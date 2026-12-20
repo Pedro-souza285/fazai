@@ -570,6 +570,26 @@ func prepareOpenCodePrivateDB(path string) error {
 // are zeroed after use. No command output is included in errors because it can contain raw secrets.
 // exportStage reports that export or export scoping failed, before import could run.
 func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (exportStage bool, err error) {
+	// v2.5 auth export is not limited to registered integrations: handlers/auth/export.ts writes
+	// client.credential.list unchanged, while integration.list projects only registered integrations.
+	// A modelless transfer therefore first reads the redacted source auth list under the same
+	// isolation and uses its stored key/oauth identities as the visibility oracle. Explicit-provider
+	// exports already resolve that provider as a registered integration through their positional target.
+	var visible *openCodeAuthListData
+	if provider == "" {
+		sourceListOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, exportEnv, cwd, nil, "source auth list")
+		if err != nil {
+			zeroBytes(sourceListOut)
+			return true, err
+		}
+		parsed, err := parseOpenCodeAuthList(sourceListOut)
+		zeroBytes(sourceListOut)
+		if err != nil {
+			return true, err
+		}
+		visible = &parsed
+	}
+
 	// The optional target reduces how many source credentials enter memory when a provider is
 	// selected. Local scope validation remains mandatory because target resolution is metadata,
 	// not a security boundary, and because modelless sessions intentionally export unscoped.
@@ -582,7 +602,7 @@ func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, 
 	if err != nil {
 		return true, err
 	}
-	scoped, metadata, scopeErr := scopeOpenCodeAuthExport(exportOut, provider)
+	scoped, metadata, scopeErr := scopeOpenCodeAuthExport(exportOut, provider, visible)
 	zeroBytes(exportOut)
 	if scopeErr != nil {
 		return true, scopeErr
@@ -654,62 +674,20 @@ func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, 
 // integration has no key/oauth credential while another integration has a usable stored account.
 // Unknown connection types or methods, missing fields and malformed lists never prove absence.
 func openCodeSourceAuthListProvesMissingProvider(data []byte, provider string) bool {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return false
-	}
-	var list []*struct {
-		ID          *string `json:"id"`
-		Name        *string `json:"name"`
-		Connections *[]*struct {
-			Type   *string `json:"type"`
-			ID     *string `json:"id"`
-			Label  *string `json:"label"`
-			Method *string `json:"method"`
-			Name   *string `json:"name"`
-		} `json:"connections"`
-	}
-	if err := decodeCatalogJSON(trimmed, &list); err != nil {
+	parsed, err := parseOpenCodeAuthList(data)
+	if err != nil {
 		return false
 	}
 	selectedUsable := false
 	otherUsable := false
-	for _, integration := range list {
-		if integration == nil || integration.ID == nil || *integration.ID == "" ||
-			integration.Name == nil || *integration.Name == "" || integration.Connections == nil {
-			return false
+	for _, credential := range parsed.credentials {
+		if credential.method != "key" && credential.method != "oauth" {
+			continue
 		}
-		usable := false
-		for _, connection := range *integration.Connections {
-			if connection == nil || connection.Type == nil {
-				return false
-			}
-			switch *connection.Type {
-			case "credential":
-				if connection.ID == nil || *connection.ID == "" || connection.Label == nil || connection.Method == nil {
-					return false
-				}
-				switch *connection.Method {
-				case "key", "oauth":
-					usable = true
-				case "external":
-				default:
-					return false
-				}
-			case "env":
-				if connection.Name == nil || *connection.Name == "" {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		if usable {
-			if *integration.ID == provider {
-				selectedUsable = true
-			} else {
-				otherUsable = true
-			}
+		if credential.integrationID == provider {
+			selectedUsable = true
+		} else {
+			otherUsable = true
 		}
 	}
 	return !selectedUsable && otherUsable
@@ -793,8 +771,12 @@ func openCodeRunnerCause(err error) error {
 
 // scopeOpenCodeAuthExport validates the exact exported credential envelope and keeps stored
 // account credentials only. External credentials are references to outside secret stores and are
-// never imported. When provider is explicit, entries for every other integration are dropped.
-func scopeOpenCodeAuthExport(data []byte, provider string) ([]byte, []openCodeScopedCredential, error) {
+// never imported. When provider is explicit, entries for every other integration are dropped. A
+// modelless transfer also intersects the export with the redacted source auth list: v2.5 exports
+// every credential row, including rows whose integrations are no longer registered, while only
+// registered integrations can appear in auth list or use a credential. Those invisible rows are
+// dropped before import instead of being copied into the private database.
+func scopeOpenCodeAuthExport(data []byte, provider string, visible *openCodeAuthListData) ([]byte, []openCodeScopedCredential, error) {
 	var entries []json.RawMessage
 	// Every array element is a mutable copy of the export. Scrub all of them, including entries
 	// decoded before a later syntax error, skipped external/other-provider credentials and partially
@@ -807,20 +789,68 @@ func scopeOpenCodeAuthExport(data []byte, provider string) ([]byte, []openCodeSc
 	if err := decodeCatalogJSON(data, &entries); err != nil {
 		return nil, nil, fmt.Errorf("agent: OpenCode auth export is not valid credential JSON")
 	}
+
+	visibleAll := map[openCodeCredentialIdentity]openCodeListedCredential{}
+	visibleStored := map[openCodeCredentialIdentity]openCodeListedCredential{}
+	if visible != nil {
+		for _, credential := range visible.credentials {
+			identity := openCodeCredentialIdentity{id: credential.id, integrationID: credential.integrationID}
+			visibleAll[identity] = credential
+			if credential.method == "key" || credential.method == "oauth" {
+				visibleStored[identity] = credential
+			}
+		}
+	}
 	scoped := make([]json.RawMessage, 0, len(entries))
 	metadata := make([]openCodeScopedCredential, 0, len(entries))
-	active := false
+	exportedIDs := make(map[string]bool, len(entries))
+	exportedVisible := make(map[openCodeCredentialIdentity]bool, len(visibleStored))
+	activeByIntegration := make(map[string]bool, len(entries))
+	scopedIntegrations := make(map[string]bool, len(entries))
 	for _, raw := range entries {
 		meta, valueType, err := inspectOpenCodeCredential(raw)
 		if err != nil {
 			return nil, nil, err
 		}
+		if exportedIDs[meta.id] {
+			return nil, nil, fmt.Errorf("agent: OpenCode auth export has duplicate credential metadata")
+		}
+		exportedIDs[meta.id] = true
+		identity := openCodeCredentialIdentity{id: meta.id, integrationID: meta.integrationID}
+		if visible != nil {
+			if listed, ok := visibleAll[identity]; ok && listed.method != valueType {
+				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
+			}
+		}
 		if valueType == "external" || (provider != "" && meta.integrationID != provider) {
 			continue
 		}
+		if visible != nil {
+			listed, ok := visibleStored[identity]
+			if !ok {
+				continue
+			}
+			if listed.method != valueType || listed.effective != meta.active {
+				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
+			}
+			exportedVisible[identity] = true
+		}
 		scoped = append(scoped, raw)
-		metadata = append(metadata, openCodeScopedCredential{id: meta.id, integrationID: meta.integrationID, method: valueType})
-		active = active || meta.active
+		metadata = append(metadata, openCodeScopedCredential{id: meta.id, integrationID: meta.integrationID, method: valueType, active: meta.active})
+		scopedIntegrations[meta.integrationID] = true
+		if meta.active {
+			if activeByIntegration[meta.integrationID] {
+				return nil, nil, fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
+			}
+			activeByIntegration[meta.integrationID] = true
+		}
+	}
+	if visible != nil {
+		for identity := range visibleStored {
+			if !exportedVisible[identity] {
+				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
+			}
+		}
 	}
 	if len(scoped) == 0 {
 		if provider != "" {
@@ -828,8 +858,10 @@ func scopeOpenCodeAuthExport(data []byte, provider string) ([]byte, []openCodeSc
 		}
 		return nil, nil, fmt.Errorf("agent: OpenCode isn't logged in: run opencode auth login")
 	}
-	if !active {
-		return nil, nil, fmt.Errorf("agent: the stored OpenCode login has no active account")
+	for integrationID := range scopedIntegrations {
+		if !activeByIntegration[integrationID] {
+			return nil, nil, fmt.Errorf("agent: OpenCode stored login active account cannot be preserved")
+		}
 	}
 	out, err := json.Marshal(scoped)
 	for _, raw := range scoped {
@@ -841,64 +873,128 @@ func scopeOpenCodeAuthExport(data []byte, provider string) ([]byte, []openCodeSc
 	return out, metadata, nil
 }
 
-// verifyOpenCodeAuthList checks the isolated auth list metadata after import. The JSON shape is
-// v2.5 cli auth list --format json: [{id,name,connections}] (packages/cli/src/commands/handlers/
-// auth/list.ts:21-33). schema/src/connection.ts:18-38 permits exactly {type:"credential",id,label,
-// method:key|oauth|external,status?} and {type:"env",name,status?}; core/src/integration.ts:384-397
-// emits method from credential.value.type and uses "env" in JSON (the human table alone says
-// "environment"). The empty private database starts with no conflicting IDs, so imported stored
-// credentials must be exactly the scoped set and no environment connection may appear.
-func verifyOpenCodeAuthList(data []byte, want []openCodeScopedCredential) error {
-	var integrations []struct {
-		ID          *string `json:"id"`
-		Name        *string `json:"name"`
-		Connections []struct {
-			Type   *string `json:"type"`
-			ID     *string `json:"id"`
-			Label  *string `json:"label"`
-			Method *string `json:"method"`
-			Name   *string `json:"name"`
-		} `json:"connections"`
+// parseOpenCodeAuthList validates the redacted v2.5 auth-list shape without retaining integration
+// names or credential labels. The effective marker is not a guess from display order: v2.5
+// core/src/integration.ts:384-397 places the reversed stored-credential list before environment
+// connections, and core/src/integration.ts:711-714 resolves the active connection as element zero
+// of that same array. server/src/handlers/credential.ts:77-85 computes export active flags from the
+// opposite end of the same credential ordering, so the first listed credential is exactly the
+// exported active credential for a well-formed integration.
+func parseOpenCodeAuthList(data []byte) (openCodeAuthListData, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list is not valid metadata JSON")
 	}
-	if err := decodeCatalogJSON(data, &integrations); err != nil {
-		return fmt.Errorf("agent: OpenCode auth list is not valid metadata JSON")
+	type wireConnection struct {
+		Type   *string `json:"type"`
+		ID     *string `json:"id"`
+		Label  *string `json:"label"`
+		Method *string `json:"method"`
+		Name   *string `json:"name"`
 	}
-	seen := make(map[int]bool, len(want))
-	credentialCount := 0
+	var integrations []*struct {
+		ID          *string            `json:"id"`
+		Name        *string            `json:"name"`
+		Connections *[]*wireConnection `json:"connections"`
+	}
+	if err := decodeCatalogJSON(trimmed, &integrations); err != nil {
+		return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list is not valid metadata JSON")
+	}
+	var out openCodeAuthListData
+	seenIntegrations := make(map[string]bool, len(integrations))
+	seenCredentials := map[string]bool{}
 	for _, integration := range integrations {
-		if integration.ID == nil || integration.Name == nil {
-			return fmt.Errorf("agent: OpenCode auth list has malformed integration metadata")
+		if integration == nil || integration.ID == nil || *integration.ID == "" ||
+			integration.Name == nil || *integration.Name == "" || integration.Connections == nil || len(*integration.Connections) == 0 {
+			return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has malformed integration metadata")
 		}
-		for _, connection := range integration.Connections {
-			if connection.Type == nil {
-				return fmt.Errorf("agent: OpenCode auth list has malformed connection metadata")
+		if seenIntegrations[*integration.ID] {
+			return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has duplicate integration metadata")
+		}
+		seenIntegrations[*integration.ID] = true
+		credentialSeen := false
+		envSeen := false
+		for _, connection := range *integration.Connections {
+			if connection == nil || connection.Type == nil {
+				return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has malformed connection metadata")
 			}
 			switch *connection.Type {
-			case "env":
-				return fmt.Errorf("agent: OpenCode isolated login unexpectedly uses an environment credential")
 			case "credential":
-				if connection.ID == nil || connection.Label == nil || connection.Method == nil {
-					return fmt.Errorf("agent: OpenCode auth list has malformed credential metadata")
+				if envSeen || connection.ID == nil || *connection.ID == "" || connection.Label == nil || connection.Method == nil {
+					return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has malformed credential metadata")
 				}
-				credentialCount++
-				matched := false
-				for i, expected := range want {
-					if seen[i] || expected.id != *connection.ID || expected.integrationID != *integration.ID || expected.method != *connection.Method {
-						continue
-					}
-					seen[i] = true
-					matched = true
-					break
+				switch *connection.Method {
+				case "key", "oauth", "external":
+				default:
+					return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has an unsupported credential method")
 				}
-				if !matched {
-					return fmt.Errorf("agent: OpenCode auth import created unexpected credential metadata")
+				if seenCredentials[*connection.ID] {
+					return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has duplicate credential metadata")
 				}
+				seenCredentials[*connection.ID] = true
+				out.credentials = append(out.credentials, openCodeListedCredential{
+					id: *connection.ID, integrationID: *integration.ID, method: *connection.Method, effective: !credentialSeen,
+				})
+				credentialSeen = true
+			case "env":
+				if connection.Name == nil || *connection.Name == "" {
+					return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has malformed connection metadata")
+				}
+				out.env = true
+				envSeen = true
 			default:
-				return fmt.Errorf("agent: OpenCode auth list has an unsupported connection type")
+				return openCodeAuthListData{}, fmt.Errorf("agent: OpenCode auth list has an unsupported connection type")
 			}
 		}
 	}
-	if credentialCount != len(want) || len(seen) != len(want) {
+	return out, nil
+}
+
+// verifyOpenCodeAuthList checks the isolated auth list metadata after import. The empty private
+// database starts with no conflicting IDs, so imported stored credentials must be exactly the
+// scoped set, every effective connection must be the exported active account, and no environment
+// connection may appear.
+func verifyOpenCodeAuthList(data []byte, want []openCodeScopedCredential) error {
+	actual, err := parseOpenCodeAuthList(data)
+	if err != nil {
+		return err
+	}
+	if actual.env {
+		return fmt.Errorf("agent: OpenCode isolated login unexpectedly uses an environment credential")
+	}
+	type expectedCredential struct {
+		method string
+		active bool
+		seen   bool
+	}
+	expected := make(map[openCodeCredentialIdentity]*expectedCredential, len(want))
+	for _, credential := range want {
+		identity := openCodeCredentialIdentity{id: credential.id, integrationID: credential.integrationID}
+		if expected[identity] != nil {
+			return fmt.Errorf("agent: OpenCode scoped login has duplicate credential metadata")
+		}
+		expected[identity] = &expectedCredential{method: credential.method, active: credential.active}
+	}
+	credentialCount := 0
+	for _, connection := range actual.credentials {
+		credentialCount++
+		identity := openCodeCredentialIdentity{id: connection.id, integrationID: connection.integrationID}
+		wantCredential, ok := expected[identity]
+		if !ok || wantCredential.seen || wantCredential.method != connection.method {
+			return fmt.Errorf("agent: OpenCode auth import created unexpected credential metadata")
+		}
+		if wantCredential.active != connection.effective {
+			return fmt.Errorf("agent: OpenCode auth import did not preserve the active account")
+		}
+		wantCredential.seen = true
+	}
+	seen := 0
+	for _, credential := range expected {
+		if credential.seen {
+			seen++
+		}
+	}
+	if credentialCount != len(want) || seen != len(want) {
 		return fmt.Errorf("agent: OpenCode auth import credential count does not match the scoped login")
 	}
 	return nil
@@ -910,10 +1006,28 @@ type openCodeCredentialMeta struct {
 	active        bool
 }
 
+type openCodeCredentialIdentity struct {
+	id            string
+	integrationID string
+}
+
+type openCodeListedCredential struct {
+	id            string
+	integrationID string
+	method        string
+	effective     bool
+}
+
+type openCodeAuthListData struct {
+	credentials []openCodeListedCredential
+	env         bool
+}
+
 type openCodeScopedCredential struct {
 	id            string
 	integrationID string
 	method        string
+	active        bool
 }
 
 func inspectOpenCodeCredential(raw json.RawMessage) (openCodeCredentialMeta, string, error) {
