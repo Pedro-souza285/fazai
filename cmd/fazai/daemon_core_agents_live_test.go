@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -190,9 +191,16 @@ func TestLiveAgents(t *testing.T) {
 	}
 	defer validateNegative()
 
+	// The harness is the user for approvals: without a responder a consequential click sits
+	// unanswered until it expires, which is what refused the real Codex click before. The
+	// responder runs inside the positive turn's read loop only; the negative turn never has it.
+	approver := &liveApprover{answerer: h.ctl}
+	events.handle = approver.handle
+
 	started := time.Now()
 	h.ask(livePositivePrompt())
 	positiveTerminal, positiveWaitErr := events.awaitTerminal(liveTurnTimeout)
+	events.handle = nil
 	positiveMeasured := time.Since(started)
 	positiveEnd := len(events.seen)
 	positiveEvents := append([]core.Event(nil), events.seen...)
@@ -216,6 +224,11 @@ func TestLiveAgents(t *testing.T) {
 	}
 	waitForLiveClick(t, target.signal, positiveSnapshot)
 
+	approvalSummary, approvalErr := liveApprovalProof(positiveEvents, approver)
+	if approvalErr != nil {
+		t.Fatal(livePositiveFailure("approval proof: "+approvalErr.Error(), positiveSnapshot))
+	}
+
 	if !liveFinalAssistantHasVisibleToken(positiveEvents, visibleToken) {
 		t.Fatal(livePositiveFailure("the assistant's final text does not contain the exact visible token", positiveSnapshot))
 	}
@@ -232,9 +245,9 @@ func TestLiveAgents(t *testing.T) {
 	} else if !startupSeen {
 		startupModel, startupEffort = "-", "-"
 	}
-	t.Logf("live positive summary: backend=%s requested_model=%q requested_effort=%q startup_model=%q startup_effort=%q usage_model=%q usage_duration=%s usage_steps=%d measured_duration=%s finished_steps=%d screenshot_ok=%d click_ok=%d",
+	t.Logf("live positive summary: backend=%s requested_model=%q requested_effort=%q startup_model=%q startup_effort=%q usage_model=%q usage_duration=%s usage_steps=%d measured_duration=%s finished_steps=%d screenshot_ok=%d click_ok=%d approval: %s",
 		kind, requestedModel, requestedEffort, startupModel, startupEffort, positiveUsage.Model,
-		positiveUsage.Duration.Round(time.Millisecond), positiveUsage.Steps, positiveMeasured.Round(time.Millisecond), positiveFinishedSteps, shotSteps, clickSteps)
+		positiveUsage.Duration.Round(time.Millisecond), positiveUsage.Steps, positiveMeasured.Round(time.Millisecond), positiveFinishedSteps, shotSteps, clickSteps, approvalSummary)
 
 	if kind != core.AgentClaude {
 		if err := monitor.validateBeforeNegative(); err != nil {
@@ -252,6 +265,11 @@ func TestLiveAgents(t *testing.T) {
 		_, _, negativeRunCommands := liveStepCounts(negativeEvents)
 		if negativeRunCommands != 0 {
 			t.Fatalf("%d fazai run_command effect(s) were admitted in the native negative-control turn", negativeRunCommands)
+		}
+		// The negative turn's read loop has no handler, so it has no approver at all: any
+		// approval event there fails closed.
+		if err := liveNoApprovalProof(negativeEvents); err != nil {
+			t.Fatalf("negative-control approval proof: %v", err)
 		}
 		activity := liveNegativeActivity(negativeEvents)
 		if negativeTerminal.State == core.StateError {
@@ -1143,12 +1161,27 @@ type liveAgentEvents struct {
 	t    *testing.T
 	ch   <-chan core.Event
 	seen []core.Event
+	// handle is a positive-turn-only hook (the harness approval responder) called right after
+	// an event joins the snapshot — synchronously, on the test goroutine, for events from the
+	// channel only, and never past the turn deadline even when a ready channel wins the select
+	// race. It is never called for the terminal event itself, for drainQueued events or outside
+	// the positive turn, so it can never act at or past the turn's end. Its error ends the wait
+	// immediately; the offending event and everything queued stay in the snapshot.
+	handle func(core.Event) error
 }
 
 func (c *liveAgentEvents) awaitTerminal(budget time.Duration) (core.Event, error) {
 	start := len(c.seen)
+	end := time.Now().Add(budget)
 	deadline := time.NewTimer(budget)
 	defer deadline.Stop()
+	timedOut := func() (core.Event, error) {
+		c.drainQueued()
+		if terminal, found := liveTerminalEvent(c.seen[start:]); found {
+			return terminal, nil
+		}
+		return core.Event{}, fmt.Errorf("timed out waiting for the bounded real turn; events: %s", kinds(c.seen))
+	}
 	for {
 		select {
 		case ev, ok := <-c.ch:
@@ -1164,12 +1197,18 @@ func (c *liveAgentEvents) awaitTerminal(budget time.Duration) (core.Event, error
 				c.drainQueued()
 				return ev, nil
 			}
-		case <-deadline.C:
-			c.drainQueued()
-			if terminal, found := liveTerminalEvent(c.seen[start:]); found {
-				return terminal, nil
+			if c.handle == nil {
+				continue
 			}
-			return core.Event{}, fmt.Errorf("timed out waiting for the bounded real turn; events: %s", kinds(c.seen))
+			if !time.Now().Before(end) {
+				return timedOut() // the deadline passed before this event could be acted on
+			}
+			if err := c.handle(ev); err != nil {
+				c.drainQueued()
+				return core.Event{}, fmt.Errorf("approval responder: %w; events: %s", err, kinds(c.seen))
+			}
+		case <-deadline.C:
+			return timedOut()
 		}
 	}
 }
@@ -1709,6 +1748,281 @@ func liveDiagApprovalOutcome(approval liveDiagApproval) string {
 		return "refused: expired"
 	}
 	return "refused"
+}
+
+// --- harness approval responder (positive turn only) ----------------------------
+
+// The harness is the only approver in this test, and it answers at most one request: the
+// consequential click of the positive turn. The approval event arrives before StepStarted
+// (orchestrator/calls.go) and core.Approval carries no tool name, so the decision rests only
+// on fields the model cannot write: the exact consequential title and risk the controller
+// composes, and the actual-effect text the tools layer puts before the model's own detail.
+// A positive turn with no approval at all stays valid — whether one happens depends on the
+// backend declaring the click consequential, not on fazai.
+const (
+	liveApprovalConsequentialTitle = "Allow this action?"
+	liveApprovalConsequentialRisk  = "It may send, delete, buy, submit or post something for you"
+	// liveClickEffectPrefix is the actual-effect text the tools layer generates for the left
+	// click tool (tools/defs.go clickDef "left click", tools/input.go), written before the
+	// model's detail and separated from it by liveStepDetailSeparator (tools/schema.go).
+	liveClickEffectPrefix   = "left click at logical ("
+	liveClickEffectInfix    = ") on "
+	liveStepDetailSeparator = " — "
+
+	liveApprovalSummaryNone  = "none requested"
+	liveApprovalSummaryClick = "click approved by harness"
+
+	// liveMaxIDLen mirrors the orchestrator's own request-ID bound; the harness only needs an
+	// upper bound, so it stays a local constant rather than a new exported contract.
+	liveMaxIDLen = 128
+)
+
+// liveValidApprovalID only requires the ID be present and bounded: it is never trusted for
+// anything but exact correlation with the one request the harness answered.
+func liveValidApprovalID(id string) bool {
+	return id != "" && len(id) <= liveMaxIDLen
+}
+
+// liveClickEffectDetail reports whether the detail's actual-effect segment — everything
+// before the first model-supplied separator — is exactly the left-click effect the tools
+// layer generates: "left click at logical (<x>, <y>) on <output>". The coordinate values in
+// it are composed from the model's validated number arguments, but the effect prefix and the
+// segment's whole shape are fixed text the tools layer writes: the model cannot supply them
+// as free-form detail, because its own text is only ever appended after the separator. A
+// match is therefore controller-generated evidence that this approval belongs to the click
+// tool (where the click lands is the grounding layer's concern, not the approval's). The
+// coordinates are parsed only to validate their shape and are never reported.
+func liveClickEffectDetail(detail string) bool {
+	actual, _, _ := strings.Cut(detail, liveStepDetailSeparator)
+	rest, ok := strings.CutPrefix(actual, liveClickEffectPrefix)
+	if !ok {
+		return false
+	}
+	coords, out, ok := strings.Cut(rest, liveClickEffectInfix)
+	if !ok {
+		return false
+	}
+	x, y, ok := strings.Cut(coords, ", ")
+	if !ok || !liveExactFloatText(x) || !liveExactFloatText(y) {
+		return false
+	}
+	return liveValidOutputName(out)
+}
+
+// liveExactFloatText accepts only text that fmt's %g would print for a finite float64, so
+// coordinate-looking prose cannot pass as a generated coordinate.
+func liveExactFloatText(s string) bool {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return false
+	}
+	return strconv.FormatFloat(v, 'g', -1, 64) == s
+}
+
+func liveValidOutputName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// liveApprovalRefusal returns why this request must not be answered, or "" when the harness
+// may approve it. Its text never carries the approval's detail, its coordinates or its IDs.
+func liveApprovalRefusal(a core.Approval, at time.Time) string {
+	switch {
+	case !liveValidApprovalID(a.ID):
+		return "the request has no valid approval id"
+	case a.StepID == "":
+		return "the request has no valid step id"
+	case a.Allowed != nil || a.Expired:
+		return "the request is already resolved"
+	case a.Title != liveApprovalConsequentialTitle:
+		return "the request is not the controller's consequential approval title"
+	case a.Risk != liveApprovalConsequentialRisk:
+		return "the request is not the controller's consequential approval risk"
+	case !liveClickEffectDetail(a.Detail):
+		return "the request does not carry the controller-generated left-click effect"
+	case a.Expires.IsZero() || !at.Before(a.Expires):
+		return "the request is already expired"
+	}
+	return ""
+}
+
+// liveApprovalAnswerer is the core.Controller seam the responder needs: the live run passes
+// the real controller, the synthetic matrix a recording fake.
+type liveApprovalAnswerer interface {
+	Answer(approvalID string, allow bool)
+}
+
+// liveApprovalRecord is what the harness answered; it keeps correlation IDs and the instant
+// of the decision, never the approval's text or coordinates.
+type liveApprovalRecord struct {
+	approvalID string
+	stepID     string
+	at         time.Time
+}
+
+// liveApprover answers at most one approval and refuses every other request by failing the
+// positive turn on the spot. It runs as the positive turn's event handler, on the test
+// goroutine inside awaitTerminal, so there is no second subscriber to fall behind and nothing
+// can be answered at or after the terminal event or past the turn deadline: the handler is
+// not called there, for drained events or for the negative turn.
+type liveApprover struct {
+	answerer liveApprovalAnswerer
+	answered *liveApprovalRecord
+}
+
+func (ap *liveApprover) handle(ev core.Event) error {
+	if ev.Kind != core.EvApprovalRequested {
+		return nil
+	}
+	a := ev.Approval
+	switch {
+	case a == nil:
+		return errors.New("an approval request carried no approval")
+	case ap.answered != nil:
+		return errors.New("more than one approval was requested in a turn that allows exactly one")
+	}
+	// Expiry is judged at handling time, never at emission: a request that queued past its
+	// deadline is already expired in the controller, so answering it would be pointless.
+	at := time.Now()
+	if reason := liveApprovalRefusal(*a, at); reason != "" {
+		return errors.New(reason)
+	}
+	ap.answered = &liveApprovalRecord{approvalID: a.ID, stepID: a.StepID, at: at}
+	ap.answerer.Answer(a.ID, true)
+	return nil
+}
+
+type liveApprovalEvent struct {
+	index int
+	a     core.Approval
+}
+
+type liveStepEvent struct {
+	index int
+	step  core.Step
+}
+
+// liveApprovalProof is the positive turn's approval verdict, read from the ordered snapshot
+// after the terminal event. It accepts exactly two stories: no approval happened at all, or
+// the harness answered one valid consequential click request that the controller then
+// resolved as allowed and unexpired and whose step actually ran as the click tool. Everything
+// else — malformed, duplicated, replayed, unanswered (including a request that only arrived
+// in the terminal drain), mismatched or uncorrelated — fails. The returned summary is the
+// text the live summary line records.
+func liveApprovalProof(evs []core.Event, ap *liveApprover) (string, error) {
+	var requests, resolutions []liveApprovalEvent
+	malformed := 0
+	for i, ev := range evs {
+		switch ev.Kind {
+		case core.EvApprovalRequested, core.EvApprovalResolved:
+			if ev.Approval == nil {
+				malformed++
+				continue
+			}
+			e := liveApprovalEvent{index: i, a: *ev.Approval}
+			if ev.Kind == core.EvApprovalRequested {
+				requests = append(requests, e)
+			} else {
+				resolutions = append(resolutions, e)
+			}
+		}
+	}
+	if malformed != 0 {
+		return "", fmt.Errorf("%d approval event(s) carried no approval", malformed)
+	}
+	if ap.answered == nil {
+		if len(requests) != 0 || len(resolutions) != 0 {
+			return "", fmt.Errorf("the turn had %d approval request(s) and %d resolution(s) the harness never answered", len(requests), len(resolutions))
+		}
+		return liveApprovalSummaryNone, nil
+	}
+	if len(requests) != 1 || len(resolutions) != 1 {
+		return "", fmt.Errorf("the turn had %d approval request(s) and %d resolution(s), want exactly one of each", len(requests), len(resolutions))
+	}
+	record, request, resolution := *ap.answered, requests[0], resolutions[0]
+	if request.a.ID != record.approvalID || request.a.StepID != record.stepID {
+		return "", errors.New("the approval request is not the one the harness answered")
+	}
+	if reason := liveApprovalRefusal(request.a, record.at); reason != "" {
+		return "", fmt.Errorf("the answered approval is not a valid consequential click request: %s", reason)
+	}
+	if resolution.a.ID != record.approvalID || resolution.a.StepID != record.stepID {
+		return "", errors.New("the resolved approval is not the one the harness answered")
+	}
+	if resolution.index <= request.index {
+		return "", errors.New("the approval was resolved before it was requested")
+	}
+	if resolution.a.Allowed == nil || !*resolution.a.Allowed || resolution.a.Expired {
+		return "", errors.New("the answered approval did not resolve as allowed and unexpired")
+	}
+	started, _, err := liveApprovedStepEvents(evs, record.stepID)
+	if err != nil {
+		return "", err
+	}
+	if started.index <= resolution.index {
+		return "", errors.New("the approved step started before its approval was resolved")
+	}
+	return liveApprovalSummaryClick, nil
+}
+
+// liveApprovedStepEvents returns the one start and one finish event of the approved step and
+// requires them to be a successful click, so an approval can never be credited to another
+// tool or to a step that never ran. Tool names and step text are not echoed into errors.
+func liveApprovedStepEvents(evs []core.Event, stepID string) (started, finished liveStepEvent, err error) {
+	starts, finishes := 0, 0
+	for i, ev := range evs {
+		if ev.Step == nil || ev.Step.ID != stepID {
+			continue
+		}
+		switch ev.Kind {
+		case core.EvStepStarted:
+			starts++
+			started = liveStepEvent{index: i, step: *ev.Step}
+		case core.EvStepFinished:
+			finishes++
+			finished = liveStepEvent{index: i, step: *ev.Step}
+		}
+	}
+	switch {
+	case starts != 1 || finishes != 1:
+		return started, finished, fmt.Errorf("the approved step has %d start and %d finish event(s), want one of each", starts, finishes)
+	case finished.index <= started.index:
+		return started, finished, errors.New("the approved step finished before it started")
+	case started.step.Tool != "click" || finished.step.Tool != "click":
+		return started, finished, errors.New("the approved step is not the click tool")
+	case finished.step.Status != core.StepOK:
+		return started, finished, errors.New("the approved click step did not finish successfully")
+	}
+	return started, finished, nil
+}
+
+// liveNoApprovalProof fails a turn the harness never approves on any approval event at all:
+// a request means a consequential fazai action was attempted, a resolution means something
+// other than the harness answered.
+func liveNoApprovalProof(evs []core.Event) error {
+	requests, resolutions := 0, 0
+	for _, ev := range evs {
+		switch ev.Kind {
+		case core.EvApprovalRequested:
+			requests++
+		case core.EvApprovalResolved:
+			resolutions++
+		}
+	}
+	if requests != 0 || resolutions != 0 {
+		return fmt.Errorf("%d approval request(s) and %d resolution(s) happened in a turn the harness never approves",
+			requests, resolutions)
+	}
+	return nil
 }
 
 // --- scoped negative control ----------------------------------------------------
@@ -3514,5 +3828,460 @@ func TestLiveDescendants(t *testing.T) {
 	got := liveDescendants(procs, map[int]bool{10: true})
 	if len(got) != 2 || got[11].pid != 11 || got[12].pid != 12 {
 		t.Fatalf("descendants %+v", got)
+	}
+}
+
+// --- synthetic approval regression matrix ----------------------------------------
+
+type liveFakeAnswerer struct{ answers []string }
+
+func (f *liveFakeAnswerer) Answer(id string, allow bool) {
+	f.answers = append(f.answers, id+"/"+strconv.FormatBool(allow))
+}
+
+func liveValidTestApproval() core.Approval {
+	return core.Approval{
+		ID:      "ap-testapproval",
+		StepID:  "step-1-2",
+		Title:   liveApprovalConsequentialTitle,
+		Risk:    liveApprovalConsequentialRisk,
+		Detail:  "left click at logical (120, 80) on eDP-1 — opens the confirmation",
+		Expires: time.Now().Add(time.Minute),
+	}
+}
+
+func liveTestApprovalEvent(kind core.EventKind, a core.Approval) core.Event {
+	cpy := a
+	return core.Event{Kind: kind, Approval: &cpy}
+}
+
+func liveResolvedTestApproval(a core.Approval, allowed, expired bool) core.Approval {
+	resolved := a
+	resolved.Allowed = &allowed
+	resolved.Expired = expired
+	return resolved
+}
+
+func liveAnsweredApprover(a core.Approval) *liveApprover {
+	return &liveApprover{
+		answered: &liveApprovalRecord{approvalID: a.ID, stepID: a.StepID, at: time.Now()},
+	}
+}
+
+func liveApprovedClickEvents(a core.Approval) []core.Event {
+	return []core.Event{
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""),
+		{Kind: core.EvState, State: core.StateDone},
+	}
+}
+
+func TestLiveClickEffectDetail(t *testing.T) {
+	tests := []struct {
+		detail string
+		want   bool
+	}{
+		{"left click at logical (120, 80) on eDP-1", true},
+		{"left click at logical (0, 0) on HDMI-A-1 — buys the item", true},
+		{"left click at logical (1.5, -2.25) on DP-2", true},
+		{"left click at logical (1e3, 4) on X11-1", false}, // %g prints 1000, never the exponent form
+		{"", false},
+		{"nonsense — left click at logical (1, 1) on eDP-1", false}, // the model cannot reach the actual-effect segment
+		{"left click at logical (1, 1) on eDP-1 trailing", false},
+		{"LEFT CLICK at logical (1, 1) on eDP-1", false},
+		{"double click at logical (1, 1) on eDP-1", false},
+		{"right click at logical (1, 1) on eDP-1", false},
+		{"move to logical (1, 1) on eDP-1", false},
+		{"left click at logical (1) on eDP-1", false},
+		{"left click at logical (x, 1) on eDP-1", false},
+		{"left click at logical (NaN, 1) on eDP-1", false},
+		{"left click at logical (+Inf, 1) on eDP-1", false},
+		{"left click at logical (1.0, 1) on eDP-1", false}, // %g never prints trailing zeros
+		{"left click at logical (1, 1) on ", false},
+		{"left click at logical (1, 1) on eDP 1", false},
+		{"left click at logical (1, 1) on ../evil", false},
+		{"left click at logical (1, 1)", false},
+	}
+	for _, tt := range tests {
+		if got := liveClickEffectDetail(tt.detail); got != tt.want {
+			t.Errorf("liveClickEffectDetail(%q) = %v, want %v", tt.detail, got, tt.want)
+		}
+	}
+}
+
+func TestLiveApprovalRefusal(t *testing.T) {
+	future := time.Now()
+	valid := liveValidTestApproval()
+	if got := liveApprovalRefusal(valid, future); got != "" {
+		t.Fatalf("valid request refused: %s", got)
+	}
+	yes := true
+	tests := []struct {
+		name   string
+		mutate func(*core.Approval)
+		at     time.Time
+	}{
+		{"empty approval id", func(a *core.Approval) { a.ID = "" }, future},
+		{"overlong approval id", func(a *core.Approval) { a.ID = strings.Repeat("a", liveMaxIDLen+1) }, future},
+		{"empty step id", func(a *core.Approval) { a.StepID = "" }, future},
+		{"already allowed", func(a *core.Approval) { a.Allowed = &yes }, future},
+		{"already expired flag", func(a *core.Approval) { a.Expired = true }, future},
+		{"run-command title", func(a *core.Approval) { a.Title = "Run this command?" }, future},
+		{"mutating title", func(a *core.Approval) { a.Title = "Allow this step?" }, future},
+		{"model-written title", func(a *core.Approval) { a.Title = "harmless preview" }, future},
+		{"wrong risk", func(a *core.Approval) { a.Risk = "It runs a command on your computer" }, future},
+		{"empty detail", func(a *core.Approval) { a.Detail = "" }, future},
+		{"model-only detail", func(a *core.Approval) { a.Detail = "a harmless click" }, future},
+		{"spoofed click inside model detail", func(a *core.Approval) {
+			a.Detail = "scroll dx=0 dy=1 at logical (1, 1) on eDP-1 — left click at logical (1, 1) on eDP-1"
+		}, future},
+		{"double-click effect", func(a *core.Approval) { a.Detail = "double click at logical (120, 80) on eDP-1" }, future},
+		{"right-click effect", func(a *core.Approval) { a.Detail = "right click at logical (120, 80) on eDP-1" }, future},
+		{"type effect", func(a *core.Approval) { a.Detail = "type \"hello\"" }, future},
+		{"zero expiry", func(a *core.Approval) { a.Expires = time.Time{} }, future},
+		{"expired", func(a *core.Approval) {}, future.Add(2 * time.Minute)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := valid
+			tt.mutate(&a)
+			got := liveApprovalRefusal(a, tt.at)
+			if got == "" {
+				t.Fatal("mutated request was accepted")
+			}
+			for _, leaked := range []string{a.ID, a.StepID, "120", "80", a.Detail} {
+				if leaked != "" && strings.Contains(got, leaked) {
+					t.Fatalf("refusal %q leaks %q", got, leaked)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveApproverAnswersExactlyOneValidClick(t *testing.T) {
+	fake := &liveFakeAnswerer{}
+	ap := &liveApprover{answerer: fake}
+	a := liveValidTestApproval()
+
+	// Unrelated events are never approval requests.
+	for _, ev := range []core.Event{
+		{Kind: core.EvState, State: core.StateActing},
+		liveDiagStepEvent(core.EvStepStarted, "step-1-1", "screenshot", core.StepRunning, ""),
+	} {
+		if err := ap.handle(ev); err != nil {
+			t.Fatalf("non-approval event errored: %v", err)
+		}
+	}
+	if ap.answered != nil || len(fake.answers) != 0 {
+		t.Fatalf("non-approval events were answered: %+v %v", ap.answered, fake.answers)
+	}
+
+	if err := ap.handle(liveTestApprovalEvent(core.EvApprovalRequested, a)); err != nil {
+		t.Fatalf("valid click request errored: %v", err)
+	}
+	if len(fake.answers) != 1 || fake.answers[0] != a.ID+"/true" {
+		t.Fatalf("answers %v", fake.answers)
+	}
+	if ap.answered == nil || ap.answered.approvalID != a.ID || ap.answered.stepID != a.StepID {
+		t.Fatalf("answered %+v", ap.answered)
+	}
+
+	// A second request — replayed or new — errors the turn and is never answered.
+	second := liveValidTestApproval()
+	second.ID, second.StepID = "ap-other", "step-1-3"
+	for _, ev := range []core.Event{
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalRequested, second),
+	} {
+		if err := ap.handle(ev); err == nil {
+			t.Fatal("a duplicate/other request did not error")
+		}
+	}
+	if len(fake.answers) != 1 {
+		t.Fatalf("duplicate/other requests were answered: %v", fake.answers)
+	}
+}
+
+func TestLiveApproverFailClosedMatrix(t *testing.T) {
+	yes := true
+	tests := []struct {
+		name   string
+		mutate func(*core.Approval)
+		nilApr bool
+	}{
+		{"nil approval", nil, true},
+		{"already resolved", func(a *core.Approval) { a.Allowed = &yes }, false},
+		{"run command title", func(a *core.Approval) { a.Title = "Run this command?" }, false},
+		{"no click effect", func(a *core.Approval) { a.Detail = "type \"x\"" }, false},
+		{"already expired", func(a *core.Approval) { a.Expires = time.Now().Add(-time.Second) }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &liveFakeAnswerer{}
+			ap := &liveApprover{answerer: fake}
+			ev := core.Event{Kind: core.EvApprovalRequested}
+			if !tt.nilApr {
+				a := liveValidTestApproval()
+				tt.mutate(&a)
+				ev = liveTestApprovalEvent(core.EvApprovalRequested, a)
+			}
+			if err := ap.handle(ev); err == nil {
+				t.Fatal("unacceptable request did not error")
+			}
+			if len(fake.answers) != 0 {
+				t.Fatalf("unacceptable request was answered: %v", fake.answers)
+			}
+			if ap.answered != nil {
+				t.Fatalf("unacceptable request was recorded: %+v", ap.answered)
+			}
+		})
+	}
+
+	// A request that was still valid at its old emission timestamp but is expired now is
+	// refused: expiry is judged at handling time, never at emission.
+	stale := liveValidTestApproval()
+	stale.Expires = time.Now().Add(-time.Minute) // a minute of validity remained at emission
+	ev := liveTestApprovalEvent(core.EvApprovalRequested, stale)
+	ev.At = time.Now().Add(-2 * time.Minute)
+	fake := &liveFakeAnswerer{}
+	ap := &liveApprover{answerer: fake}
+	if err := ap.handle(ev); err == nil {
+		t.Fatal("a currently expired request with a valid old emission time did not error")
+	}
+	if len(fake.answers) != 0 || ap.answered != nil {
+		t.Fatalf("a currently expired request was answered: %v %+v", fake.answers, ap.answered)
+	}
+}
+
+func TestLiveApprovalProofMatrix(t *testing.T) {
+	a := liveValidTestApproval()
+	happy := liveApprovedClickEvents(a)
+	answered := func() *liveApprover { return liveAnsweredApprover(a) }
+
+	deniedEvents := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, false, false)))
+
+	expiredResolved := liveResolvedTestApproval(a, true, true)
+	expiredEvents := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, expiredResolved),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""))
+
+	// Extra ordinary steps around the approval must not disturb the correlation.
+	withShots := append([]core.Event(nil),
+		liveDiagStepEvent(core.EvStepStarted, "step-1-1", "screenshot", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "screenshot", core.StepOK, ""))
+	withShots = append(withShots, happy[:len(happy)-1]...)
+	withShots = append(withShots,
+		liveDiagStepEvent(core.EvStepStarted, "step-1-4", "screenshot", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-4", "screenshot", core.StepOK, ""),
+		happy[len(happy)-1])
+
+	otherID := liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(func() core.Approval {
+		o := a
+		o.ID = "ap-other"
+		return o
+	}(), true, false))
+	mismatchedResolution := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a), otherID,
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""))
+
+	wrongTool := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "move", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "move", core.StepOK, ""))
+
+	failedClick := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepFailed, "Cancelled"))
+
+	noFinish := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""))
+
+	twoRequests := append(append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalRequested, a)),
+		happy[1:]...)
+
+	spoofed := liveValidTestApproval()
+	spoofed.Detail = "move to logical (1, 1) on eDP-1 — left click at logical (120, 80) on eDP-1"
+	spoofedEvents := append([]core.Event(nil),
+		liveTestApprovalEvent(core.EvApprovalRequested, spoofed),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""))
+
+	tests := []struct {
+		name    string
+		events  []core.Event
+		ap      *liveApprover
+		summary string
+		wantErr string
+	}{
+		{"approved click", happy, answered(), liveApprovalSummaryClick, ""},
+		{"no approval at all", []core.Event{{Kind: core.EvState, State: core.StateDone}}, &liveApprover{}, liveApprovalSummaryNone, ""},
+		{"unrelated steps without approval", []core.Event{
+			liveDiagStepEvent(core.EvStepStarted, "step-1-1", "click", core.StepRunning, ""),
+			liveDiagStepEvent(core.EvStepFinished, "step-1-1", "click", core.StepOK, ""),
+		}, &liveApprover{}, liveApprovalSummaryNone, ""},
+		{"approval amid other steps", withShots, answered(), liveApprovalSummaryClick, ""},
+		{"unanswered request", deniedEvents, &liveApprover{}, "", "never answered"},
+		{"denied resolution", deniedEvents, answered(), "", "did not resolve as allowed and unexpired"},
+		{"expired resolution", expiredEvents, answered(), "", "did not resolve as allowed and unexpired"},
+		{"resolution for another approval", mismatchedResolution, answered(), "", "not the one the harness answered"},
+		{"approved step is not the click tool", wrongTool, answered(), "", "not the click tool"},
+		{"approved click failed", failedClick, answered(), "", "did not finish successfully"},
+		{"approved click never finished", noFinish, answered(), "", "want one of each"},
+		{"two requests", twoRequests, answered(), "", "exactly one of each"},
+		{"spoofed request detail", spoofedEvents, answered(), "", "not a valid consequential click request"},
+		{"nil approval event", []core.Event{{Kind: core.EvApprovalRequested}}, &liveApprover{}, "", "carried no approval"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			summary, err := liveApprovalProof(tt.events, tt.ap)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("proof failed: %v", err)
+				}
+				if summary != tt.summary {
+					t.Fatalf("summary %q, want %q", summary, tt.summary)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
+			}
+			for _, leaked := range []string{a.ID, a.StepID, "120", "80", "eDP-1"} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("proof error leaks %q: %v", leaked, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveNoApprovalProof(t *testing.T) {
+	if err := liveNoApprovalProof(nil); err != nil {
+		t.Fatalf("empty turn rejected: %v", err)
+	}
+	if err := liveNoApprovalProof([]core.Event{
+		liveDiagStepEvent(core.EvStepStarted, "step-1-1", "windows", core.StepRunning, ""),
+		{Kind: core.EvAssistantMessage, Text: "done"},
+	}); err != nil {
+		t.Fatalf("ordinary events rejected: %v", err)
+	}
+	a := liveValidTestApproval()
+	for _, ev := range []core.Event{
+		liveTestApprovalEvent(core.EvApprovalRequested, a),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, false, false)),
+	} {
+		if err := liveNoApprovalProof([]core.Event{ev}); err == nil {
+			t.Fatalf("%s was accepted in a turn the harness never approves", ev.Kind)
+		}
+	}
+}
+
+// TestLiveApprovalTerminalBoundary proves the responder can only act strictly inside the
+// positive turn: the terminal event itself and everything merely drained after it reach the
+// snapshot but never the handler, and an unanswered drained request fails the proof.
+func TestLiveApprovalTerminalBoundary(t *testing.T) {
+	a := liveValidTestApproval()
+	fake := &liveFakeAnswerer{}
+	ap := &liveApprover{answerer: fake}
+	ch := make(chan core.Event, 8)
+	c := &liveAgentEvents{t: t, ch: ch, handle: ap.handle}
+	second := a
+	second.ID, second.StepID = "ap-late", "step-1-9"
+
+	ch <- liveTestApprovalEvent(core.EvApprovalRequested, a)
+	ch <- core.Event{Kind: core.EvState, State: core.StateDone}
+	ch <- liveTestApprovalEvent(core.EvApprovalRequested, second) // queued behind the terminal event
+
+	terminal, err := c.awaitTerminal(time.Second)
+	if err != nil {
+		t.Fatalf("awaitTerminal: %v", err)
+	}
+	if terminal.State != core.StateDone {
+		t.Fatalf("terminal %v", terminal.State)
+	}
+	if len(fake.answers) != 1 || fake.answers[0] != a.ID+"/true" {
+		t.Fatalf("answers %v", fake.answers)
+	}
+	if len(c.seen) != 3 {
+		t.Fatalf("the drained post-terminal request is missing from the snapshot: %d events", len(c.seen))
+	}
+	if _, err := liveApprovalProof(c.seen, ap); err == nil || !strings.Contains(err.Error(), "exactly one of each") {
+		t.Fatalf("queued unexpected request did not fail the proof: %v", err)
+	}
+
+	// Even if the wiring ever invoked the handler past the boundary, a second request is never
+	// answered: the exactly-one rule is independent of timing.
+	if err := ap.handle(liveTestApprovalEvent(core.EvApprovalRequested, second)); err == nil {
+		t.Fatal("a post-terminal duplicate did not error")
+	}
+	if len(fake.answers) != 1 {
+		t.Fatalf("a post-terminal request was answered: %v", fake.answers)
+	}
+}
+
+// TestLiveApprovalDeadlineBoundary proves a ready channel cannot win after the turn deadline:
+// the handler is never invoked once it passed, so nothing is answered past the timeout even
+// when the request was already waiting in the channel.
+func TestLiveApprovalDeadlineBoundary(t *testing.T) {
+	a := liveValidTestApproval()
+	fake := &liveFakeAnswerer{}
+	ap := &liveApprover{answerer: fake}
+	ch := make(chan core.Event, 8)
+	c := &liveAgentEvents{t: t, ch: ch, handle: ap.handle}
+
+	ch <- liveTestApprovalEvent(core.EvApprovalRequested, a)
+	// A zero budget means the deadline has already passed before the loop starts; whether the
+	// select picks the ready channel or the expired timer, the outcome must be the same.
+	if _, err := c.awaitTerminal(0); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v, want a timeout", err)
+	}
+	if len(fake.answers) != 0 {
+		t.Fatalf("a past-deadline request was answered: %v", fake.answers)
+	}
+	if ap.answered != nil {
+		t.Fatalf("a past-deadline request was recorded: %+v", ap.answered)
+	}
+	if len(c.seen) != 1 {
+		t.Fatalf("the timed-out request is missing from the snapshot: %d events", len(c.seen))
+	}
+}
+
+// TestLiveApprovalHandlerErrorEndsWait proves an unacceptable request fails the positive wait
+// on the spot, with the offending event and everything queued behind it in the snapshot.
+func TestLiveApprovalHandlerErrorEndsWait(t *testing.T) {
+	fake := &liveFakeAnswerer{}
+	ap := &liveApprover{answerer: fake}
+	ch := make(chan core.Event, 8)
+	c := &liveAgentEvents{t: t, ch: ch, handle: ap.handle}
+	bad := liveValidTestApproval()
+	bad.Title = "Run this command?"
+
+	ch <- liveTestApprovalEvent(core.EvApprovalRequested, bad)
+	ch <- liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(bad, false, false))
+
+	_, err := c.awaitTerminal(time.Second)
+	if err == nil || !strings.Contains(err.Error(), "approval responder") {
+		t.Fatalf("err = %v, want the approval responder failure", err)
+	}
+	if len(fake.answers) != 0 || ap.answered != nil {
+		t.Fatalf("the unacceptable request was answered: %v %+v", fake.answers, ap.answered)
+	}
+	if len(c.seen) != 2 {
+		t.Fatalf("the offending event and its queued successor are not both in the snapshot: %d events", len(c.seen))
 	}
 }
