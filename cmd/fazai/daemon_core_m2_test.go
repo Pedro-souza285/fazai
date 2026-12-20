@@ -280,6 +280,9 @@ var m2ToolNames = []string{
 	"screenshot", "click", "double_click", "right_click", "move", "drag", "scroll", "type_text",
 	"press_keys", "windows", "focus_window", "elements", "click_element", "set_text", "launch_app",
 	"open_url", "clipboard_get", "clipboard_set", "annotate", "clear_annotations", "wait", "run_command",
+	"browser_tabs", "browser_activate", "browser_open", "browser_close", "browser_navigate",
+	"browser_snapshot", "browser_click", "browser_fill", "browser_select", "browser_press",
+	"browser_scroll", "browser_text", "browser_screenshot", "browser_wait",
 }
 
 func TestM2ToolsListIsCompleteAndSchemasAreSound(t *testing.T) {
