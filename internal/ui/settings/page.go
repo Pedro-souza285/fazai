@@ -92,20 +92,19 @@ func (p *Page) Apply(ev core.Event) {
 	if !p.st.apply(ev) {
 		return
 	}
+	if ev.Kind == core.EvNotice {
+		p.renderStrips()
+		return
+	}
 	switch ev.Kind {
 	case core.EvSettings:
 		p.load()
 		p.requestModelsForDraft()
 		p.refresh()
-		p.render()
 	case core.EvModels, core.EvHealth:
 		p.refresh()
-		p.render()
-	case core.EvNotice:
-		p.renderStrips()
-	default:
-		p.render()
 	}
+	p.render()
 }
 
 // Close releases the callbacks for good; the widgets stop responding.
