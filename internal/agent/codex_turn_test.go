@@ -265,6 +265,10 @@ func opNotify(method string, params any) map[string]any {
 	return map[string]any{"op": "notify", "method": method, "params": params}
 }
 
+func opRawNotification(method, rawParams string) map[string]any {
+	return map[string]any{"op": "raw", "line": fmt.Sprintf(`{"method":%q,"params":%s}`, method, rawParams)}
+}
+
 func opSleep(ms int) map[string]any {
 	return map[string]any{"op": "sleep", "ms": ms}
 }
@@ -287,6 +291,20 @@ func fakeItemParams(method, turnID string, item map[string]any) map[string]any {
 
 func fakeDeltaParams(turnID, itemID, delta string) map[string]any {
 	return map[string]any{"threadId": fakeCodexThreadID, "turnId": turnID, "itemId": itemID, "delta": delta}
+}
+
+const exactCodexCodeModeHostWarning = "Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
+
+func fakeWarningParams(threadID any, message string) map[string]any {
+	out := map[string]any{"message": message}
+	if threadID != nil {
+		out["threadId"] = threadID
+	}
+	return out
+}
+
+func fakeModerationParams(threadID, turnID string, metadata any) map[string]any {
+	return map[string]any{"threadId": threadID, "turnId": turnID, "metadata": metadata}
 }
 
 type fakeTokenUsage struct {
@@ -942,6 +960,264 @@ func TestCodexTurnHarmlessItemsAndLateAccountMetadata(t *testing.T) {
 		t.Fatalf("events = %v, want only assistant text events %v", got, want)
 	}
 	requireNoRemoteData(t, evs.snapshot())
+}
+
+func TestCodexTurnReal1774WarningAndModerationSequence(t *testing.T) {
+	turnID := "turn-real-1774"
+	itemID := "agent-real-1774"
+	user := fakeUserItem("Reply with OK")
+	userStarted := fakeUserItem("Reply with OK")
+	userDone := fakeUserItem("Reply with OK")
+	agentStarted := fakeAgentItem(itemID, "", "")
+	agentDone := fakeAgentItem(itemID, "OK", "final_answer")
+	ops := []map[string]any{
+		opNotify("warning", fakeWarningParams(fakeCodexThreadID, exactCodexCodeModeHostWarning)),
+		opAnswer(map[string]any{"turn": fakeTurnObject(turnID, "inProgress", user)}),
+		opNotify("thread/status/changed", map[string]any{"threadId": fakeCodexThreadID, "status": map[string]any{"type": "active", "activeFlags": []any{}}}),
+		opNotify("turn/started", fakeTurnParams(fakeTurnObject(turnID, "inProgress", user))),
+		opNotify("account/updated", map[string]any{"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"}),
+		opNotify("item/started", fakeItemParams("item/started", turnID, userStarted)),
+		opNotify("item/completed", fakeItemParams("item/completed", turnID, userDone)),
+		opNotify("item/started", fakeItemParams("item/started", turnID, agentStarted)),
+		opNotify("item/agentMessage/delta", fakeDeltaParams(turnID, itemID, "O")),
+		opNotify("item/agentMessage/delta", fakeDeltaParams(turnID, itemID, "K")),
+		opNotify("turn/moderationMetadata", fakeModerationParams(fakeCodexThreadID, turnID, map[string]any{"presentation": fakeCodexRemoteData})),
+		opNotify("item/completed", fakeItemParams("item/completed", turnID, agentDone)),
+		opNotify("thread/tokenUsage/updated", fakeUsageParams(turnID, 11, 3, 2, 7)),
+		opNotify("account/rateLimits/updated", map[string]any{"rateLimits": map[string]any{}}),
+		opNotify("thread/status/changed", map[string]any{"threadId": fakeCodexThreadID, "status": map[string]any{"type": "idle"}}),
+		opNotify("turn/completed", fakeTurnParams(fakeTurnObject(turnID, "completed", user, agentDone))),
+	}
+	sess, _ := newTurnSession(t, turnScriptScenario(t, fakeCodexTurnOps{Start: ops}), nil)
+	var evs turnEvents
+	res, err := sess.Turn(turnTestContext(t), "Reply with OK", evs.fn)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	if res.Cancelled || res.SessionID != fakeCodexThreadID || res.Usage.Turns != 1 {
+		t.Fatalf("terminal result = %+v", res)
+	}
+	got := evs.snapshot()
+	want := []string{"agent.Init", "agent.Delta", "agent.Delta", "agent.AssistantText"}
+	if !reflect.DeepEqual(eventTypes(got), want) {
+		t.Fatalf("events = %v, want %v", eventTypes(got), want)
+	}
+	final := got[len(got)-1].(AssistantText)
+	if final.Text != "OK" || final.Replace {
+		t.Fatalf("final assistant event = %+v, want OK", final)
+	}
+	requireNoRemoteData(t, got)
+}
+
+func TestCodexTurnExactCodeModeWarningCorrelationAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{"thread scoped", fakeWarningParams(fakeCodexThreadID, exactCodexCodeModeHostWarning)},
+		{"thread omitted", fakeWarningParams(nil, exactCodexCodeModeHostWarning)},
+		{"thread null", map[string]any{"message": exactCodexCodeModeHostWarning, "threadId": nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turnID := "turn-warning-" + strings.ReplaceAll(tc.name, " ", "-")
+			ops := append([]map[string]any{opNotify("warning", tc.params)}, fakeTerminalOnlyTurnOps(turnID)...)
+			sess, _ := newTurnSession(t, turnScriptScenario(t, fakeCodexTurnOps{Start: ops}), nil)
+			if _, err := sess.Turn(turnTestContext(t), "request", nil); err != nil {
+				t.Fatalf("exact warning before start ack rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestCodexTurnWarningValidationFailsClosed(t *testing.T) {
+	turnID := "turn-warning-invalid"
+	cases := []struct {
+		name   string
+		params map[string]any
+	}{
+		{"different message", fakeWarningParams(fakeCodexThreadID, "untrusted warning "+fakeCodexRemoteData)},
+		{"wrong thread", fakeWarningParams("other-thread", exactCodexCodeModeHostWarning)},
+		{"numeric thread", map[string]any{"message": exactCodexCodeModeHostWarning, "threadId": 7}},
+		{"missing message", map[string]any{"threadId": fakeCodexThreadID}},
+		{"null message", map[string]any{"message": nil, "threadId": fakeCodexThreadID}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...), opNotify("warning", tc.params))
+			err := requireProtocolTurnFailure(t, ops)
+			if !strings.Contains(err.Error(), "warning") {
+				t.Fatalf("warning error = %q, want a fixed warning rejection", err.Error())
+			}
+		})
+	}
+}
+
+func TestCodexTurnWarningDuplicateKeysFailClosed(t *testing.T) {
+	turnID := "turn-warning-duplicate"
+	cases := []struct {
+		name      string
+		rawParams string
+	}{
+		{"duplicate message", fmt.Sprintf(`{"message":%q,"message":%q,"threadId":%q}`, exactCodexCodeModeHostWarning, exactCodexCodeModeHostWarning, fakeCodexThreadID)},
+		{"duplicate thread", fmt.Sprintf(`{"message":%q,"threadId":%q,"threadId":%q}`, exactCodexCodeModeHostWarning, fakeCodexThreadID, fakeCodexThreadID)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...), opRawNotification("warning", tc.rawParams))
+			ops = append(ops, opNotify("turn/completed", fakeTurnParams(fakeTurnObject(turnID, "completed"))))
+			err := requireProtocolTurnFailure(t, ops)
+			if !strings.Contains(err.Error(), "warning notification was malformed") {
+				t.Fatalf("duplicate warning error = %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestCodexTurnModerationMetadataValidationFailsClosed(t *testing.T) {
+	turnID := "turn-moderation-invalid"
+	cases := []struct {
+		name   string
+		params map[string]any
+	}{
+		{"missing metadata", map[string]any{"threadId": fakeCodexThreadID, "turnId": turnID}},
+		{"missing thread", map[string]any{"turnId": turnID, "metadata": map[string]any{}}},
+		{"numeric thread", map[string]any{"threadId": 7, "turnId": turnID, "metadata": map[string]any{}}},
+		{"numeric turn", map[string]any{"threadId": fakeCodexThreadID, "turnId": 7, "metadata": map[string]any{}}},
+		{"wrong thread", fakeModerationParams("other-thread", turnID, map[string]any{"presentation": fakeCodexRemoteData})},
+		{"wrong turn", fakeModerationParams(fakeCodexThreadID, "other-turn", map[string]any{"presentation": fakeCodexRemoteData})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...), opNotify("turn/moderationMetadata", tc.params))
+			err := requireProtocolTurnFailure(t, ops)
+			if !strings.Contains(err.Error(), "Codex turn protocol violation") {
+				t.Fatalf("moderation error = %q, want fixed protocol violation", err.Error())
+			}
+		})
+	}
+}
+
+func TestCodexTurnModerationMetadataDuplicateKeysFailClosed(t *testing.T) {
+	turnID := "turn-moderation-duplicate"
+	cases := []struct {
+		name      string
+		rawParams string
+	}{
+		{"duplicate thread", fmt.Sprintf(`{"threadId":%q,"threadId":%q,"turnId":%q,"metadata":{}}`, fakeCodexThreadID, fakeCodexThreadID, turnID)},
+		{"duplicate turn", fmt.Sprintf(`{"threadId":%q,"turnId":%q,"turnId":%q,"metadata":{}}`, fakeCodexThreadID, turnID, turnID)},
+		{"duplicate metadata", fmt.Sprintf(`{"threadId":%q,"turnId":%q,"metadata":{},"metadata":{}}`, fakeCodexThreadID, turnID)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...), opRawNotification("turn/moderationMetadata", tc.rawParams))
+			ops = append(ops, opNotify("turn/completed", fakeTurnParams(fakeTurnObject(turnID, "completed"))))
+			err := requireProtocolTurnFailure(t, ops)
+			if !strings.Contains(err.Error(), "turn/moderationMetadata was malformed") {
+				t.Fatalf("duplicate moderation metadata error = %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestCodexTurnModerationMetadataBeforeKnownTurnFailsClosed(t *testing.T) {
+	turnID := "turn-moderation-prestart"
+	ops := []map[string]any{
+		opNotify("turn/moderationMetadata", fakeModerationParams(fakeCodexThreadID, turnID, map[string]any{"presentation": fakeCodexRemoteData})),
+		opAnswer(map[string]any{"turn": fakeTurnObject(turnID, "inProgress")}),
+	}
+	err := requireProtocolTurnFailure(t, ops)
+	if !strings.Contains(err.Error(), "before its turn was known") {
+		t.Fatalf("pre-start moderation error = %q", err.Error())
+	}
+}
+
+func TestCodexTurnModerationMetadataAfterTerminalFailsClosed(t *testing.T) {
+	turnID := "turn-moderation-postterminal"
+	ops := []map[string]any{
+		opNotify("turn/started", fakeTurnParams(fakeTurnObject(turnID, "inProgress"))),
+		opNotify("turn/completed", fakeTurnParams(fakeTurnObject(turnID, "completed"))),
+		opNotify("turn/moderationMetadata", fakeModerationParams(fakeCodexThreadID, turnID, map[string]any{"presentation": fakeCodexRemoteData})),
+		opAnswer(map[string]any{"turn": fakeTurnObject(turnID, "inProgress")}),
+	}
+	err := requireProtocolTurnFailure(t, ops)
+	if !strings.Contains(err.Error(), "turn/moderationMetadata arrived after the terminal turn") {
+		t.Fatalf("post-terminal moderation error = %q", err.Error())
+	}
+}
+
+func TestCodexTurnMalformedParamsDiagnosticIncludesSafeMethod(t *testing.T) {
+	turnID := "turn-malformed-params"
+	safeMethod := "vendorProbe/status/changed"
+	unsafeMethod := "unsafe method " + fakeCodexRemoteData
+	for _, tc := range []struct {
+		name    string
+		method  string
+		wantErr string
+	}{
+		{"safe method", safeMethod, "Codex turn protocol violation: notification was malformed: " + safeMethod},
+		{"unsafe method", unsafeMethod, "Codex turn protocol violation: notification was malformed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...),
+				opNotify(tc.method, []any{fakeCodexRemoteData}),
+			)
+			err := requireProtocolTurnFailure(t, ops)
+			if err.Error() != tc.wantErr {
+				t.Fatalf("malformed-params error = %q, want %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCodexTurnUnexpectedNotificationDiagnosticIsBounded(t *testing.T) {
+	turnID := "turn-unknown-method"
+	ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...),
+		opNotify("vendorProbe/status/changed", map[string]any{"payload": fakeCodexRemoteData}),
+	)
+	err := requireProtocolTurnFailure(t, ops)
+	if !strings.Contains(err.Error(), "vendorProbe/status/changed") {
+		t.Fatalf("bounded unknown-method error = %q, want safe method token", err.Error())
+	}
+}
+
+func TestCodexTurnUnexpectedNotificationDiagnosticOmitsUnsafeMethod(t *testing.T) {
+	turnID := "turn-unsafe-method"
+	method := "unsafe method " + fakeCodexRemoteData
+	ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...),
+		opNotify(method, map[string]any{"payload": "payload"}),
+	)
+	err := requireProtocolTurnFailure(t, ops)
+	if strings.Contains(err.Error(), "unsafe method") {
+		t.Fatalf("unsafe server method leaked in error %q", err.Error())
+	}
+}
+
+func TestCodexTurnMalformedOrOverlongMethodDiagnosticFailsClosed(t *testing.T) {
+	turnID := "turn-malformed-method"
+	overlongTotal := strings.Repeat("aa/", 43) + "aa"
+	cases := []struct {
+		name    string
+		op      map[string]any
+		method  string
+		wantErr string
+	}{
+		{"missing method", map[string]any{"op": "raw", "line": `{"params":{}}`}, "", "agent process is closed: agent process sent invalid JSON-RPC: neither method nor response id"},
+		{"overlong method", opNotify(overlongTotal, map[string]any{}), overlongTotal, "Codex turn protocol violation: server sent an unexpected notification"},
+		{"overlong segment", opNotify("a"+strings.Repeat("b", 32), map[string]any{}), "a" + strings.Repeat("b", 32), "Codex turn protocol violation: server sent an unexpected notification"},
+		{"digit leading segment", opNotify("1bad/status", map[string]any{}), "1bad/status", "Codex turn protocol violation: server sent an unexpected notification"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := append(append([]map[string]any{}, validTurnPrefix(turnID)...), tc.op)
+			err := requireProtocolTurnFailure(t, ops)
+			if err.Error() != tc.wantErr {
+				t.Fatalf("malformed-method error = %q, want fixed %q", err.Error(), tc.wantErr)
+			}
+			if tc.method != "" && strings.Contains(err.Error(), tc.method) {
+				t.Fatalf("malformed server method leaked in error %q", err.Error())
+			}
+		})
+	}
 }
 
 func TestCodexTurnUnexpectedAuthUpdateFailsClosed(t *testing.T) {
@@ -1889,6 +2165,8 @@ func TestCodexTurnPreflightRejectsStaleTurnActivityBeforeStart(t *testing.T) {
 	}{
 		{"item activity", opNotify("item/started", fakeItemParams("item/started", "turn-preflight-stale-1", staleItem))},
 		{"fresh turn started", opNotify("turn/started", fakeTurnParams(fakeTurnObject("turn-preflight-unowned", "inProgress")))},
+		{"exact warning", opNotify("warning", fakeWarningParams(fakeCodexThreadID, exactCodexCodeModeHostWarning))},
+		{"moderation metadata", opNotify("turn/moderationMetadata", fakeModerationParams(fakeCodexThreadID, "turn-preflight-stale-1", map[string]any{"presentation": fakeCodexRemoteData}))},
 		{"unsolicited id zero response", map[string]any{"op": "emit", "message": map[string]any{"id": 0, "result": map[string]any{"turn": fakeTurnObject("turn-preflight-response", "inProgress")}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
