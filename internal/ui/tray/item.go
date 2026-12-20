@@ -31,7 +31,7 @@ type sniToolTip struct {
 	Description string
 }
 
-// sniView is everything on the SNI item that can change with the snapshot. Pixmarks alias the
+// sniView is everything on the SNI item that can change with the snapshot. Pixmaps alias the
 // immutable icon cache and are shared directly.
 type sniView struct {
 	title     string
@@ -130,14 +130,16 @@ func sniViewDiff(prev, next sniView) (map[string]dbus.Variant, []sniEmission) {
 	return changed, emissions
 }
 
-// sniItem implements org.kde.StatusNotifierItem at /StatusNotifierItem. Its cached view is read
-// by D-Bus method handlers on godbus goroutines and replaced only by update on the Run goroutine.
+// sniItem implements org.kde.StatusNotifierItem at /StatusNotifierItem. Its cached view and
+// immutable property map are read by D-Bus method handlers on godbus goroutines and replaced
+// together only by update on the Run goroutine.
 type sniItem struct {
 	conn *dbus.Conn
 	act  func(Action)
 
-	mu   sync.RWMutex
-	view sniView
+	mu    sync.RWMutex
+	view  sniView
+	props map[string]dbus.Variant
 }
 
 // newSNIItem exports the item, its properties and its introspection at sniItemPath.
@@ -148,7 +150,8 @@ func newSNIItem(conn *dbus.Conn, initial Snapshot, act func(Action)) (*sniItem, 
 	if conn == nil {
 		return nil, errors.New("nil bus connection")
 	}
-	it := &sniItem{conn: conn, act: act, view: sniViewOf(initial)}
+	view := sniViewOf(initial)
+	it := &sniItem{conn: conn, act: act, view: view, props: sniPropertiesMap(view)}
 	if err := conn.Export(it, sniItemPath, sniItemInterface); err != nil {
 		return nil, fmt.Errorf("exporting %s: %w", sniItemInterface, err)
 	}
@@ -177,15 +180,15 @@ func (it *sniItem) ContextMenu(x, y int32) *dbus.Error { return nil }
 // Scroll is a wheel event over the icon; fazai has no scroll action.
 func (it *sniItem) Scroll(delta int32, orientation string) *dbus.Error { return nil }
 
-func (it *sniItem) currentView() sniView {
+func (it *sniItem) currentProps() map[string]dbus.Variant {
 	it.mu.RLock()
-	v := it.view
+	props := it.props
 	it.mu.RUnlock()
-	return v
+	return props
 }
 
-// sniPropertiesMap builds the wire property set from an already cached view. Building it outside
-// the item lock keeps property queries from regenerating icons or blocking update.
+// sniPropertiesMap builds the canonical wire property set for a view; update caches it per
+// change so Get and Set use one immutable source of property names without regenerating icons.
 func sniPropertiesMap(v sniView) map[string]dbus.Variant {
 	return map[string]dbus.Variant{
 		"Category":            dbus.MakeVariant(sniItemCategory),
@@ -207,23 +210,15 @@ func sniPropertiesMap(v sniView) map[string]dbus.Variant {
 	}
 }
 
-func sniKnownProperty(name string) bool {
-	switch name {
-	case "Category", "Id", "Title", "Status", "WindowId", "IconThemePath", "Menu",
-		"ItemIsMenu", "IconName", "IconPixmap", "OverlayIconName", "OverlayIconPixmap",
-		"AttentionIconName", "AttentionIconPixmap", "AttentionMovieName", "ToolTip":
-		return true
-	}
-	return false
-}
-
-// update installs next's cached view and emits only the change signals and PropertiesChanged
-// entries for values that actually changed. It runs on the Run goroutine.
+// update installs next's cached view and property map and emits only the change signals and
+// PropertiesChanged entries for values that actually changed. It runs on the Run goroutine.
 func (it *sniItem) update(next Snapshot) error {
 	nextView := sniViewOf(next)
+	nextProps := sniPropertiesMap(nextView)
 	it.mu.Lock()
 	prevView := it.view
 	it.view = nextView
+	it.props = nextProps
 	it.mu.Unlock()
 
 	changed, emissions := sniViewDiff(prevView, nextView)
@@ -257,10 +252,7 @@ func (p *sniProperties) Get(iface, name string) (dbus.Variant, *dbus.Error) {
 	if iface != sniItemInterface {
 		return dbus.Variant{}, prop.ErrIfaceNotFound
 	}
-	if !sniKnownProperty(name) {
-		return dbus.Variant{}, prop.ErrPropNotFound
-	}
-	v, ok := sniPropertiesMap(p.item.currentView())[name]
+	v, ok := p.item.currentProps()[name]
 	if !ok {
 		return dbus.Variant{}, prop.ErrPropNotFound
 	}
@@ -271,14 +263,14 @@ func (p *sniProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Err
 	if iface != sniItemInterface {
 		return nil, prop.ErrIfaceNotFound
 	}
-	return sniPropertiesMap(p.item.currentView()), nil
+	return p.item.currentProps(), nil
 }
 
 func (p *sniProperties) Set(iface, name string, _ dbus.Variant) *dbus.Error {
 	if iface != sniItemInterface {
 		return prop.ErrIfaceNotFound
 	}
-	if !sniKnownProperty(name) {
+	if _, ok := p.item.currentProps()[name]; !ok {
 		return prop.ErrPropNotFound
 	}
 	return prop.ErrReadOnly

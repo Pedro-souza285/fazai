@@ -168,8 +168,9 @@ func TestSNIViewDiff(t *testing.T) {
 
 func TestSNIPropertySignaturesAndValues(t *testing.T) {
 	snap := Snapshot{State: core.StateWaiting}
-	it := &sniItem{view: sniViewOf(snap)}
-	props := sniPropertiesMap(it.currentView())
+	view := sniViewOf(snap)
+	it := &sniItem{view: view, props: sniPropertiesMap(view)}
+	props := it.currentProps()
 
 	wantSig := map[string]string{
 		"Category":            "s",
@@ -244,7 +245,8 @@ func TestSNIPropertySignaturesAndValues(t *testing.T) {
 }
 
 func TestSNIPropertiesErrors(t *testing.T) {
-	p := &sniProperties{item: &sniItem{view: sniViewOf(Snapshot{State: core.StateIdle})}}
+	view := sniViewOf(Snapshot{State: core.StateIdle})
+	p := &sniProperties{item: &sniItem{view: view, props: sniPropertiesMap(view)}}
 	if _, err := p.Get("org.example.Other", "Title"); err != prop.ErrIfaceNotFound {
 		t.Errorf("Get other iface error = %v", err)
 	}

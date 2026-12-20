@@ -132,13 +132,11 @@ func run(ctx context.Context, bc *busConn, initial Snapshot, changes <-chan Snap
 				}
 				return fmt.Errorf("tray: updating status notifier item: %w", err)
 			}
-			if m != nil {
-				if err := m.update(next); err != nil {
-					if ctx.Err() != nil || conn.Context().Err() != nil {
-						return nil
-					}
-					return fmt.Errorf("tray: updating tray menu: %w", err)
+			if err := m.update(next); err != nil {
+				if ctx.Err() != nil || conn.Context().Err() != nil {
+					return nil
 				}
+				return fmt.Errorf("tray: updating tray menu: %w", err)
 			}
 		}
 	}
