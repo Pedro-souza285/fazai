@@ -614,6 +614,11 @@ func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, 
 	if err := prepareImport(metadata); err != nil {
 		return false, err
 	}
+	// v2.5 Console resolves active opencode integration (plugin/provider/opencode.ts load/publish).
+	// ConfigProviderPlugin.integrate binds returned provider aliases (e.g. opencode-go) to
+	// document.integrationID and sourceConnection (config/plugin/provider.ts), and model-resolver.ts
+	// prepare resolves credential from provider.integrationID. OPENCODE_API_KEY is stripped and private
+	// auth-list verification rejects env connections, so Console-discovered opencode-go authenticates via imported stored opencode OAuth.
 	importOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "import", "--standalone", "--log-level", "none"}, importEnv, cwd, scoped, "auth import")
 	zeroBytes(importOut)
 	if err != nil {

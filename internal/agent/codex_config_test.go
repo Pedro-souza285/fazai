@@ -544,7 +544,6 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`plugin_sharing = false`,
 		`recommended_plugins = false`,
 		`remote_plugin = false`,
-		`multi_agent = false`,
 		`multi_agent_mode = false`,
 		`multi_agent_v2 = false`,
 		`collab = false`,
@@ -608,6 +607,15 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`tool_timeout_sec = 600.0`,
 	} {
 		requireLine(t, cfg, line)
+	}
+	if !strings.Contains(cfg, "\n[agents]\nenabled = false\n") {
+		t.Errorf("config does not keep [agents] enabled = false")
+	}
+	if !strings.Contains(cfg, "\nmulti_agent_v2 = false\n") {
+		t.Errorf("config does not keep [features] multi_agent_v2 = false")
+	}
+	if hasLine(cfg, `multi_agent = false`) || hasLine(cfg, `multi_agent = true`) {
+		t.Errorf("config contains deprecated [features].multi_agent key")
 	}
 	if strings.Count(cfg, "[mcp_servers.") != 1 {
 		t.Fatalf("config has multiple/zero MCP servers:\n%s", cfg)

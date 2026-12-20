@@ -29,6 +29,10 @@ const (
 	fakeCodexRemoteControlHost       = "remote-control-host-should-never-leak"
 	fakeCodexRemoteControlInstallID  = "018f4d74-aaaa-7bbb-8ccc-ddddeeeeffff"
 	fakeCodexRemoteControlCredential = "remote-control-credential-should-never-leak"
+
+	fakeCodex01671DeprecationWarning = "`[features].multi_agent` is deprecated. It still controls the V1 fallback. " +
+		"`[agents].enabled = false` disables subagent tools even when the model selects a subagent version, " +
+		"unless `[features].multi_agent_v2` is enabled."
 )
 
 func init() {
@@ -133,6 +137,48 @@ func fakeCodexEmitStartupRemoteControl(scenario string) {
 	}
 }
 
+// fakeCodexConfigHasDeprecatedMultiAgent inspects the generated TOML rather than merely
+// substring-matching: multi_agent_v2 and multi_agent_mode are distinct keys and must not
+// trip the 0.167.1 deprecation path.
+func fakeCodexConfigHasDeprecatedMultiAgent(content string) bool {
+	inFeatures := false
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inFeatures = line == "[features]"
+			continue
+		}
+		if !inFeatures {
+			continue
+		}
+		key, _, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(key) == "multi_agent" {
+			return true
+		}
+	}
+	return false
+}
+
+func fakeCodexEmit01671InitializeNotifications() {
+	home := os.Getenv("CODEX_HOME")
+	if home == "" {
+		os.Exit(2)
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err != nil {
+		os.Exit(2)
+	}
+	if fakeCodexConfigHasDeprecatedMultiAgent(string(raw)) {
+		fakeCodexNotify("configWarning", map[string]any{"summary": fakeCodex01671DeprecationWarning})
+	}
+	params := fakeCodexRemoteControlParams("disabled")
+	delete(params, "credential")
+	fakeCodexNotify("remoteControl/status/changed", params)
+}
+
 func fakeCodexModelEntry(name string, isDefault bool, modalities, efforts []string) map[string]any {
 	effortOptions := make([]map[string]any, 0, len(efforts))
 	for _, effort := range efforts {
@@ -196,10 +242,10 @@ func fakeCodexCatalog(scenario string) []map[string]any {
 	return entries
 }
 
-func fakeCodexThreadObject(cwd, model string) map[string]any {
+func fakeCodexThreadObject(cwd, model, version string) map[string]any {
 	return map[string]any{
 		"id":            fakeCodexThreadID,
-		"cliVersion":    "0.177.4",
+		"cliVersion":    version,
 		"createdAt":     1,
 		"updatedAt":     1,
 		"cwd":           cwd,
@@ -313,6 +359,10 @@ func fakeCodexMCPStatus(scenario, name string) map[string]any {
 	case "mcpmissingtemplates":
 		delete(status, "resourceTemplates")
 	}
+	if scenario == "v01671" {
+		delete(status, "environmentId")
+		delete(status, "httpUrl")
+	}
 	return status
 }
 
@@ -355,7 +405,11 @@ func fakeCodexHandleThreadStart(scenario, cwd string, params map[string]any) map
 	case "texteffective":
 		effective = "gpt-text-only"
 	}
-	thread := fakeCodexThreadObject(cwd, effective)
+	threadVersion := "0.177.4"
+	if scenario == "v01671" {
+		threadVersion = "0.167.1"
+	}
+	thread := fakeCodexThreadObject(cwd, effective, threadVersion)
 	threadCwd := cwd
 	if scenario == "wrongcwd" {
 		threadCwd = "/tmp/not-the-private-cwd"
@@ -524,11 +578,19 @@ func runFakeCodex(scenario string) {
 							if scenario == "wronghome" {
 								home = "/hostile/codex-home"
 							}
+							userAgent := "codex/0.177.4"
+							if scenario == "v01671" {
+								userAgent = "codex/0.167.1"
+							}
 							fakeCodexAnswer(answerID, map[string]any{
-								"userAgent": "codex/0.177.4", "codexHome": home,
+								"userAgent": userAgent, "codexHome": home,
 								"platformFamily": "unix", "platformOs": "linux",
 							})
-							fakeCodexEmitStartupRemoteControl(scenario)
+							if scenario == "v01671" {
+								fakeCodexEmit01671InitializeNotifications()
+							} else {
+								fakeCodexEmitStartupRemoteControl(scenario)
+							}
 						}
 					case "account/read":
 						chatgpt := map[string]any{"type": "chatgpt", "email": nil, "planType": "plus", "workspaceName": nil}
@@ -572,6 +634,9 @@ func runFakeCodex(scenario string) {
 							fakeCodexNotify("account/updated", update)
 						}
 						fakeCodexAnswer(id, map[string]any{"account": account, "requiresOpenaiAuth": requires, "userId": nil})
+						if scenario == "v01671" {
+							fakeCodexNotify("account/updated", map[string]any{"authMode": "chatgpt", "planType": "plus"})
+						}
 					case "model/list":
 						result := fakeCodexHandleModelList(scenario, params)
 						if result == nil {
@@ -904,6 +969,129 @@ func TestNewCodexRejectsRemoteControlUnlessExactlyDisabled(t *testing.T) {
 	}
 }
 
+func TestNewCodex01671StartupAcceptsSafeMetadataAndExactInventory(t *testing.T) {
+	sess, rec, err := newCodexSessionForTest(t, "v01671", nil)
+	if err != nil {
+		t.Fatalf("NewCodex 0.167.1 startup: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("NewCodex returned no session")
+	}
+	inventory := fakeCodexMCPStatus("v01671", "fazai")
+	requireExactKeys(t, "0.167.1 MCP inventory", inventory,
+		"authStatus", "httpOrigin", "name", "pluginId", "resourceTemplates", "resources",
+		"runtimeStatus", "serverCapabilities", "serverInfo", "toolListMeta", "tools", "toolsError")
+	inventoryTools, ok := inventory["tools"].(map[string]any)
+	if !ok {
+		t.Fatalf("0.167.1 MCP inventory tools = %#v, want object", inventory["tools"])
+	}
+	requireExactKeys(t, "0.167.1 MCP inventory tool keys", inventoryTools, "click", "screenshot")
+	_, requests := readFakeCodexRecord(t, rec)
+	wantMethods := []string{"initialize", "initialized", "account/read", "model/list", "thread/start", "mcpServerStatus/list"}
+	if got := requestMethods(requests); !reflect.DeepEqual(got, wantMethods) {
+		t.Fatalf("0.167.1 startup methods = %v, want %v", got, wantMethods)
+	}
+	wantTools := []string{"mcp__fazai__click", "mcp__fazai__screenshot"}
+	if got := sess.Init().Tools; !reflect.DeepEqual(got, wantTools) {
+		t.Fatalf("0.167.1 MCP inventory tools = %v, want exactly %v", got, wantTools)
+	}
+	for _, tool := range sess.Init().Tools {
+		for _, subagent := range []string{
+			"spawn_agent", "send_input", "resume_agent", "wait_agent", "close_agent",
+			"send_message", "followup_task", "list_agents", "interrupt_agent",
+		} {
+			if tool == toolPrefix+subagent {
+				t.Fatalf("0.167.1 MCP inventory exposed subagent tool %q", tool)
+			}
+		}
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
+	fixture := newCodexTestFixture(t)
+	exe, rec := newFakeCodex(t, "v01671")
+	opts := fixture.options()
+	opts.Executable = exe
+	startProc := func(ctx context.Context, launch rpcLaunch) (*rpcProcess, error) {
+		codexHome := envValue(launch.env, "CODEX_HOME")
+		if codexHome == "" {
+			_ = launch.cleanup()
+			return nil, fmt.Errorf("inject deprecated multi_agent: launch has no CODEX_HOME")
+		}
+		configPath := filepath.Join(codexHome, "config.toml")
+		raw, err := os.ReadFile(configPath)
+		if err != nil {
+			_ = launch.cleanup()
+			return nil, fmt.Errorf("inject deprecated multi_agent: %w", err)
+		}
+		if !fakeCodexConfigHasDeprecatedMultiAgent(string(raw)) {
+			const header = "[features]\n"
+			if !strings.Contains(string(raw), header) {
+				_ = launch.cleanup()
+				return nil, fmt.Errorf("inject deprecated multi_agent: generated config has no features table")
+			}
+			updated := strings.Replace(string(raw), header, header+"multi_agent = false\n", 1)
+			if err := os.WriteFile(configPath, []byte(updated), 0o600); err != nil {
+				_ = launch.cleanup()
+				return nil, fmt.Errorf("inject deprecated multi_agent: %w", err)
+			}
+		}
+		return startRPCProcess(ctx, launch)
+	}
+	sess, err := newCodexWithProcessStarter(context.Background(), opts, startProc)
+	if sess != nil {
+		t.Cleanup(func() { _ = sess.Close() })
+	}
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want configWarning rejection", sess, err)
+	}
+	if strings.Contains(err.Error(), "inject deprecated multi_agent") {
+		t.Fatalf("test could not prepare deprecated config: %v", err)
+	}
+	if !strings.Contains(err.Error(), "unexpected startup notification: configWarning") {
+		t.Fatalf("error = %q, want the visible bounded configWarning method", err.Error())
+	}
+	for _, leaked := range []string{
+		fakeCodex01671DeprecationWarning,
+		"[features].multi_agent",
+		"V1 fallback",
+		fakeCodexRemoteData,
+		testCapability,
+		testCodexAuthToken,
+	} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("configWarning payload or secret leaked in error %q", err.Error())
+		}
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestFakeCodexConfigHasDeprecatedMultiAgent(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"exact key", "[features]\nmulti_agent = false\n", true},
+		{"spaced key", "[features]\n  multi_agent   =   true\n", true},
+		{"distinct v2 key", "[features]\nmulti_agent_v2 = false\n", false},
+		{"distinct mode key", "[features]\nmulti_agent_mode = false\n", false},
+		{"other table", "[agents]\nmulti_agent = false\n", false},
+		{"table ended", "[features]\n[agents]\nmulti_agent = false\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fakeCodexConfigHasDeprecatedMultiAgent(tc.content); got != tc.want {
+				t.Fatalf("fakeCodexConfigHasDeprecatedMultiAgent = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewCodexUnknownStartupNotificationDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		scenario string
@@ -950,6 +1138,38 @@ func TestNewCodexUnknownStartupNotificationDiagnostics(t *testing.T) {
 				t.Fatalf("unsafe method or params leaked in error %q", err.Error())
 			}
 			requireFakeCodexCleanup(t, rec)
+		})
+	}
+}
+
+func TestCodexMethodDiagnosticSingleSegmentBounds(t *testing.T) {
+	maxSafe := strings.Repeat("a", codexMethodDiagnosticMaxSegmentBytes)
+	cases := []struct {
+		method string
+		want   bool
+	}{
+		{"configWarning", true},
+		{"warning", true},
+		{maxSafe, true},
+		{maxSafe + "x", false},
+		{"vendorProbe/status/changed", true},
+		{"9server", false},
+		{fakeCodexRemoteControlHost, false},
+		{fakeCodexRemoteControlInstallID, false},
+		{"bad method", false},
+		{"bad-method", false},
+		{"bad_method", false},
+		{"bad\x1bmethod", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			got, ok := codexMethodDiagnostic(tc.method)
+			if ok != tc.want {
+				t.Fatalf("codexMethodDiagnostic(%q) ok = %v, want %v", tc.method, ok, tc.want)
+			}
+			if ok && got != tc.method {
+				t.Fatalf("codexMethodDiagnostic(%q) = %q, want exact token", tc.method, got)
+			}
 		})
 	}
 }

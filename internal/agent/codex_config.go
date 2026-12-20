@@ -380,7 +380,6 @@ js_repl_tools_only = false
 mcp_refresh_reason_telemetry = false
 memories = false
 memory_tool = false
-multi_agent = false
 multi_agent_mode = false
 multi_agent_v2 = false
 omit_app_server_notification_media = true

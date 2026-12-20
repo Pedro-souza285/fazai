@@ -491,16 +491,14 @@ func validCodexRemoteControlDisabled(params json.RawMessage) bool {
 }
 
 // codexMethodDiagnostic returns a server method only when it is a bounded Codex-shaped
-// slash-separated ASCII identifier. Hosts, UUIDs, whitespace, control characters and other
-// arbitrary payloads stay out of errors even when the peer uses them as a method string.
+// slash-separated or single-segment ASCII identifier. Hosts, UUIDs, whitespace, control
+// characters and other arbitrary payloads stay out of errors even when the peer uses them
+// as a method string.
 func codexMethodDiagnostic(method string) (string, bool) {
 	if method == "" || len(method) > codexMethodDiagnosticMaxBytes {
 		return "", false
 	}
 	segments := strings.Split(method, "/")
-	if len(segments) < 2 {
-		return "", false
-	}
 	for _, segment := range segments {
 		if segment == "" || len(segment) > codexMethodDiagnosticMaxSegmentBytes {
 			return "", false
