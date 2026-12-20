@@ -79,6 +79,15 @@ func runRPCChild(scenario string) {
 			})
 		}
 		os.Exit(0)
+	case "manyexitdelayed":
+		for i := 0; i < 8; i++ {
+			rpcFakeWrite(rpcFakeMsg{
+				ID:     json.RawMessage(strconv.Itoa(i)),
+				Result: json.RawMessage(fmt.Sprintf(`{"i":%d}`, i)),
+			})
+		}
+		time.Sleep(1300 * time.Millisecond)
+		os.Exit(0)
 	case "four":
 		for i := 0; i < 4; i++ {
 			rpcFakeWrite(rpcFakeMsg{
@@ -611,23 +620,27 @@ func TestRPCFinalMessagesBeforeEOF(t *testing.T) {
 	})
 
 	t.Run("queue backpressure delivers all final messages", func(t *testing.T) {
-		p, cleanups := startRPCTest(t, context.Background(), "manyexit", nil)
-		for i := 0; i < 8; i++ {
-			m, err := recvRPCTimeout(t, p, 10*time.Second)
-			if err != nil {
-				t.Fatalf("recv %d: %v", i, err)
-			}
-			if string(m.ID) != strconv.Itoa(i) || string(m.Result) != fmt.Sprintf(`{"i":%d}`, i) {
-				t.Fatalf("message %d = id %q result %q", i, string(m.ID), string(m.Result))
-			}
-		}
-		_, err := recvRPCTimeout(t, p, time.Second)
-		if !errors.Is(err, errRPCClosed) {
-			t.Fatalf("final recv error = %v, want errRPCClosed", err)
-		}
-		waitRPCDone(t, p, 5*time.Second)
-		if got := cleanups.Load(); got != 1 {
-			t.Fatalf("cleanup ran %d times", got)
+		for _, scenario := range []string{"manyexit", "manyexitdelayed"} {
+			t.Run(scenario, func(t *testing.T) {
+				p, cleanups := startRPCTest(t, context.Background(), scenario, nil)
+				for i := 0; i < 8; i++ {
+					m, err := recvRPCTimeout(t, p, 10*time.Second)
+					if err != nil {
+						t.Fatalf("recv %d: %v", i, err)
+					}
+					if string(m.ID) != strconv.Itoa(i) || string(m.Result) != fmt.Sprintf(`{"i":%d}`, i) {
+						t.Fatalf("message %d = id %q result %q", i, string(m.ID), string(m.Result))
+					}
+				}
+				waitRPCDone(t, p, 5*time.Second)
+				_, err := recvRPCTimeout(t, p, time.Second)
+				if !errors.Is(err, errRPCClosed) {
+					t.Fatalf("final recv error = %v, want errRPCClosed", err)
+				}
+				if got := cleanups.Load(); got != 1 {
+					t.Fatalf("cleanup ran %d times", got)
+				}
+			})
 		}
 	})
 
