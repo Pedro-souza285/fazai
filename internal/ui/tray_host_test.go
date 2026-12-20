@@ -17,9 +17,13 @@ import (
 // --- Tray runner and controller fakes ---------------------------------------
 
 type trayRunnerSpy struct {
-	hold            <-chan struct{}
 	runErr          error
 	exitImmediately bool
+	// direct leaves the changes channel to the test instead of consuming it. Because
+	// publishing is synchronous on the GTK thread, a test that observes event processing
+	// can then prove exactly what was published with blocking and non-blocking reads; a
+	// consuming runner could hide duplicates behind the capacity-one replacement.
+	direct bool
 
 	started chan struct{}
 	exited  chan struct{}
@@ -29,6 +33,7 @@ type trayRunnerSpy struct {
 	initial   tray.Snapshot
 	act       func(tray.Action)
 	ctx       context.Context
+	changes   <-chan tray.Snapshot
 	cancelled bool
 }
 
@@ -45,6 +50,7 @@ func (s *trayRunnerSpy) run(ctx context.Context, initial tray.Snapshot, changes 
 	s.initial = initial
 	s.act = act
 	s.ctx = ctx
+	s.changes = changes
 	s.mu.Unlock()
 	close(s.started)
 
@@ -58,12 +64,9 @@ func (s *trayRunnerSpy) run(ctx context.Context, initial tray.Snapshot, changes 
 	if s.exitImmediately {
 		return s.runErr
 	}
-	if s.hold != nil {
-		select {
-		case <-s.hold:
-		case <-ctx.Done():
-			return s.runErr
-		}
+	if s.direct {
+		<-ctx.Done()
+		return s.runErr
 	}
 	for {
 		select {
@@ -148,6 +151,40 @@ func nextTrayUpdate(t *testing.T, s *trayRunnerSpy) tray.Snapshot {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for a tray snapshot update")
 		return tray.Snapshot{}
+	}
+}
+
+func (s *trayRunnerSpy) directChanges(t *testing.T) <-chan tray.Snapshot {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.changes == nil {
+		t.Fatal("the tray runner never received its changes channel")
+	}
+	return s.changes
+}
+
+// nextDirectTrayUpdate receives one publication from a direct runner's changes channel.
+func nextDirectTrayUpdate(t *testing.T, s *trayRunnerSpy) tray.Snapshot {
+	t.Helper()
+	select {
+	case next := <-s.directChanges(t):
+		return next
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for a tray snapshot publication")
+		return tray.Snapshot{}
+	}
+}
+
+// noTrayUpdateQueued proves nothing was published up to a barrier the test has already
+// observed. Publishing is synchronous on the GTK thread, so anything published before
+// that barrier sits in the capacity-one channel: nothing consumes it in a direct runner.
+func noTrayUpdateQueued(t *testing.T, s *trayRunnerSpy) {
+	t.Helper()
+	select {
+	case next := <-s.directChanges(t):
+		t.Fatalf("unexpected tray publication %+v", next)
+	default:
 	}
 }
 
@@ -328,8 +365,8 @@ type trayRig struct {
 }
 
 // wrapTrayActivation gives the manual loop the same activation boundary as runGTKLoop:
-// the tray starts only after activation has fully succeeded, with Quit marshaled back
-// onto the loop. Production uses gtkApp.Quit; this helper uses the fake loop's quit.
+// the tray starts only after activation has fully succeeded. Tray actions already execute
+// on the loop, so the Quit callback is the loop's own quit, mirroring gtkApp.Quit.
 func wrapTrayActivation(r *windowRig, run trayRunFunc) {
 	base := r.app.runLoop
 	r.app.runLoop = func(ctx context.Context, onActivate func(makeHUD hudFactory) error, onShutdown func()) error {
@@ -337,7 +374,7 @@ func wrapTrayActivation(r *windowRig, run trayRunFunc) {
 			if err := onActivate(makeHUD); err != nil {
 				return err
 			}
-			r.app.startTray(func() { r.app.dispatch.ScheduleDirect(r.loop.quit) }, run)
+			r.app.startTray(r.loop.quit, run)
 			return nil
 		}, onShutdown)
 	}
@@ -376,6 +413,24 @@ func waitHUDState(t *testing.T, r *trayRig, state core.State) {
 		v, _, _, _, _ := h.snapshot()
 		return v.State == state
 	})
+}
+
+// syncTrayEvents publishes an EvHealth sentinel after the events under test and waits until
+// the HUD shows it. Events travel one ordered pipeline (bus, pump, dispatcher drain), so
+// once the sentinel is visible every earlier event has been fully processed on the GTK
+// thread, including any tray publication decision. EvHealth itself never publishes.
+func syncTrayEvents(t *testing.T, r *trayRig, tag string) {
+	t.Helper()
+	r.ctl.Publish(core.Event{Kind: core.EvHealth, Health: &core.Health{Hex: tag}})
+	waitCondition(t, 3*time.Second, func() bool {
+		h := r.loop.currentHUD()
+		if h == nil {
+			return false
+		}
+		v, _, _, _, _ := h.snapshot()
+		return v.Health.Hex == tag
+	})
+	r.loop.flush(t)
 }
 
 // --- Tests --------------------------------------------------------------------
@@ -447,55 +502,64 @@ func TestTrayQuitActionExitsRunCleanly(t *testing.T) {
 }
 
 func TestTrayCoalescesPendingStateChangesToLatest(t *testing.T) {
-	hold := make(chan struct{})
 	runner := newTrayRunnerSpy()
-	runner.hold = hold
+	runner.direct = true
 	r, stop := startTrayRig(t, idleStatus(), runner)
 
+	// Nothing consumes the changes channel, so the second publication replaces the first
+	// in place: exactly one pending snapshot survives and it is the latest state.
 	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateThinking})
 	waitHUDState(t, r, core.StateThinking)
 	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateActing})
 	waitHUDState(t, r, core.StateActing)
 
-	close(hold)
-	got := nextTrayUpdate(t, runner)
+	got := nextDirectTrayUpdate(t, runner)
 	if got.State != core.StateActing || got.Yolo {
-		t.Fatalf("first released snapshot = %+v, want only the latest acting state", got)
+		t.Fatalf("pending snapshot after two state changes = %+v, want only the latest acting state", got)
 	}
+	noTrayUpdateQueued(t, runner)
 
-	// Per-frame events are ordered before this state sentinel. If either one produced a
-	// snapshot, it would arrive first; the next update must therefore be Paused itself.
+	// Per-frame events are observed one at a time so the capacity-one replacement cannot
+	// hide a publication: each must leave the channel empty, and neither may read Status.
 	reads := r.ctl.statusReadCount()
 	r.ctl.Publish(core.Event{Kind: core.EvLevel, Conversation: "c1", Turn: 1, Level: 0.8})
+	syncTrayEvents(t, r, "level")
+	noTrayUpdateQueued(t, runner)
 	r.ctl.Publish(core.Event{Kind: core.EvPartial, Conversation: "c1", Turn: 1, Text: "open"})
-	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StatePaused})
-	waitHUDState(t, r, core.StatePaused)
-	if got = nextTrayUpdate(t, runner); got.State != core.StatePaused || got.Yolo {
-		t.Fatalf("snapshot after per-frame events and state sentinel = %+v, want paused", got)
-	}
+	syncTrayEvents(t, r, "partial")
+	noTrayUpdateQueued(t, runner)
 	if got := r.ctl.statusReadCount(); got != reads {
 		t.Fatalf("Status reads across unrelated events = %d, want unchanged %d", got, reads)
 	}
+
+	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StatePaused})
+	waitHUDState(t, r, core.StatePaused)
+	if got = nextDirectTrayUpdate(t, runner); got.State != core.StatePaused || got.Yolo {
+		t.Fatalf("snapshot after per-frame events = %+v, want paused", got)
+	}
+	noTrayUpdateQueued(t, runner)
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
 }
 
 func TestTrayFollowsOnlyEffectiveYoloChanges(t *testing.T) {
-	r, stop := startTrayRig(t, idleStatus(), nil)
+	runner := newTrayRunnerSpy()
+	runner.direct = true
+	r, stop := startTrayRig(t, idleStatus(), runner)
 
 	on := r.ctl.Settings()
 	on.Approvals = core.ApproveYolo
 	if err := r.ctl.UpdateSettings(on); err != nil {
 		t.Fatalf("enable Yolo: %v", err)
 	}
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
 		t.Fatalf("Yolo-on snapshot = %+v, want idle+yolo", got)
 	}
 
-	// A duplicate signal and an unrelated successful save are ordered before the disabling
-	// save. If either emitted a redundant snapshot, it would arrive before this sentinel;
-	// the next update must be the one effective Yolo-off change.
+	// A duplicate signal and an unrelated successful save must not republish. The off save
+	// is delayed until both are observed processed, so the capacity-one replacement cannot
+	// hide a redundant publication: anything emitted would still sit in the channel here.
 	r.ctl.Publish(core.Event{Kind: core.EvSettings})
 	unrelated := on
 	unrelated.Model = "claude-sonnet-4-7"
@@ -504,44 +568,64 @@ func TestTrayFollowsOnlyEffectiveYoloChanges(t *testing.T) {
 	if err := r.ctl.UpdateSettings(unrelated); err != nil {
 		t.Fatalf("unrelated save: %v", err)
 	}
+	syncTrayEvents(t, r, "unrelated-observed")
+	noTrayUpdateQueued(t, runner)
 
 	off := unrelated
 	off.Approvals = core.ApproveConsequential
 	if err := r.ctl.UpdateSettings(off); err != nil {
 		t.Fatalf("disable Yolo: %v", err)
 	}
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle}) {
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle}) {
 		t.Fatalf("Yolo-off snapshot = %+v, want idle with Yolo off", got)
 	}
+	noTrayUpdateQueued(t, runner)
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
 }
 
 func TestTrayLocalSettingsApplyAndEchoPublishOnce(t *testing.T) {
-	r, stop := startTrayRig(t, idleStatus(), nil)
+	runner := newTrayRunnerSpy()
+	runner.direct = true
+	r, stop := startTrayRig(t, idleStatus(), runner)
 	r.showWindow(t)
 	w := r.wins.only(t)
 
 	on := r.ctl.Settings()
 	on.Approvals = core.ApproveYolo
 	r.ctl.storeSettings(on)
+	// applied is the window's successful-save hook and runs synchronously here, so the
+	// local apply's publication is already in the changes channel before any echo exists.
 	r.onMain(t, func() { w.hooks.applied(on) })
-	r.ctl.Publish(core.Event{Kind: core.EvSettings})
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
-		t.Fatalf("first snapshot after save echo = %+v, want idle+yolo", got)
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
+		t.Fatalf("snapshot from the local apply = %+v, want idle+yolo before the echo", got)
 	}
 
-	// The echo is ordered before this sentinel. A duplicate publication from the local
-	// apply plus its echo would arrive before the sentinel and fail this equality.
+	// The echo re-applies the same settings, an effective no-change. Once the recorder
+	// window has the event, applySettings has run for it; nothing may be queued.
+	r.ctl.Publish(core.Event{Kind: core.EvSettings})
+	prefix := string(core.EvSettings) + ":"
+	waitCondition(t, 3*time.Second, func() bool {
+		for _, text := range w.eventTexts() {
+			if strings.HasPrefix(text, prefix) {
+				return true
+			}
+		}
+		return false
+	})
+	noTrayUpdateQueued(t, runner)
+
+	// The echo pipeline is still live afterwards: a real later change publishes exactly once.
 	off := on
 	off.Approvals = core.ApproveConsequential
 	if err := r.ctl.UpdateSettings(off); err != nil {
 		t.Fatalf("disable Yolo: %v", err)
 	}
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle}) {
-		t.Fatalf("sentinel snapshot after local apply and echo = %+v, want idle with Yolo off", got)
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle}) {
+		t.Fatalf("snapshot after the echo and a real change = %+v, want idle with Yolo off", got)
 	}
+	noTrayUpdateQueued(t, runner)
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
@@ -684,7 +768,10 @@ func TestTrayStaleActionRechecksLatestControllerState(t *testing.T) {
 	t.Cleanup(unblock)
 	r.loop.schedule(func() {
 		close(entered)
-		<-release
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
 	})
 	select {
 	case <-entered:
@@ -764,7 +851,9 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	var out lockedBuffer
 	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
 
-	r, stop := startTrayRig(t, idleStatus(), nil)
+	runner := newTrayRunnerSpy()
+	runner.direct = true
+	r, stop := startTrayRig(t, idleStatus(), runner)
 	refusal := errors.New("settings are locked")
 	r.ctl.setUpdateErr(refusal)
 
@@ -780,6 +869,9 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	if logText := out.String(); !strings.Contains(logText, "yolo") || !strings.Contains(logText, "settings are locked") {
 		t.Fatalf("refusal log = %q, want yolo and the refusal", logText)
 	}
+	// The flush drained the refused click synchronously; a false checked publication
+	// would sit in the direct channel here.
+	noTrayUpdateQueued(t, runner)
 
 	// Because the refused click never became checked, the next click still asks to enable it.
 	r.ctl.setUpdateErr(nil)
@@ -789,12 +881,15 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	if len(updates) != 2 || updates[1].Approvals != core.ApproveYolo {
 		t.Fatalf("update attempts after refusal = %+v, want a second Yolo-on attempt", updates)
 	}
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
 		t.Fatalf("snapshot after later success = %+v, want idle with Yolo checked", got)
 	}
+	noTrayUpdateQueued(t, runner)
+
 	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateThinking})
-	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateThinking, Yolo: true}) {
-		t.Fatalf("state sentinel after refusal and success = %+v, want thinking with Yolo checked", got)
+	waitHUDState(t, r, core.StateThinking)
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateThinking, Yolo: true}) {
+		t.Fatalf("state snapshot after refusal and success = %+v, want thinking with Yolo checked", got)
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
