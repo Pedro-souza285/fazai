@@ -29,6 +29,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -121,11 +122,12 @@ func TestLiveAgents(t *testing.T) {
 			t.Fatalf("outside-cwd negative-control watch: %v", err)
 		}
 	}
-	var agentFactory orchestrator.AgentFactory = orchestrator.StartAgent
+	toolObserver := &liveToolUseObserver{}
+	var baseAgentFactory orchestrator.AgentFactory = orchestrator.StartAgent
 	if kind != core.AgentClaude {
-		agentFactory = monitor.factory()
+		baseAgentFactory = monitor.factory()
 	}
-	h := newLiveAgentsHarness(t, env, kind, screen, input, windows, agentFactory)
+	h := newLiveAgentsHarness(t, env, kind, screen, input, windows, toolObserver.factory(baseAgentFactory))
 	events := h.subscribeLive()
 
 	var validateNegativeOnce sync.Once
@@ -189,29 +191,33 @@ func TestLiveAgents(t *testing.T) {
 
 	started := time.Now()
 	h.ask(livePositivePrompt())
-	positiveTerminal := events.awaitTerminal(liveTurnTimeout)
+	positiveTerminal, positiveWaitErr := events.awaitTerminal(liveTurnTimeout)
 	positiveMeasured := time.Since(started)
-	if positiveTerminal.State == core.StateError {
-		t.Fatalf("real %s positive turn failed: %s", kind, events.errorText())
-	}
 	positiveEnd := len(events.seen)
 	positiveEvents := append([]core.Event(nil), events.seen...)
+	positiveSnapshot := livePositiveSnapshot{events: positiveEvents, tools: toolObserver.snapshot()}
+	if positiveWaitErr != nil {
+		t.Fatal(livePositiveFailure(fmt.Sprintf("real %s positive turn did not reach a terminal state: %v", kind, positiveWaitErr), positiveSnapshot))
+	}
+	if positiveTerminal.State == core.StateError {
+		t.Fatal(livePositiveFailure(fmt.Sprintf("real %s positive turn failed: %s", kind, events.errorText()), positiveSnapshot))
+	}
 
 	shotSteps, clickSteps, runCommandEffects := liveStepCounts(positiveEvents)
 	if shotSteps == 0 {
-		t.Fatal("no successful screenshot step: the token cannot have been read visually")
+		t.Fatal(livePositiveFailure("no successful screenshot step: the token cannot have been read visually", positiveSnapshot))
 	}
 	if clickSteps == 0 {
-		t.Fatal("no successful click step")
+		t.Fatal(livePositiveFailure("no successful click step", positiveSnapshot))
 	}
 	if runCommandEffects != 0 {
-		t.Fatalf("%d run_command effect(s) were admitted in a turn that needed none", runCommandEffects)
+		t.Fatal(livePositiveFailure(fmt.Sprintf("%d run_command effect(s) were admitted in a turn that needed none", runCommandEffects), positiveSnapshot))
 	}
-	waitForLiveClick(t, target.signal)
+	waitForLiveClick(t, target.signal, positiveSnapshot)
 
-	assistant := events.assistantText()
+	assistant := liveAssistantText(positiveEvents)
 	if !strings.Contains(assistant, visibleToken) {
-		t.Fatal("the assistant's final text does not contain the exact visible token")
+		t.Fatal(livePositiveFailure("the assistant's final text does not contain the exact visible token", positiveSnapshot))
 	}
 	positiveUsage := liveUsage(positiveEvents)
 	positiveFinishedSteps := liveFinishedStepCount(positiveEvents)
@@ -239,7 +245,7 @@ func TestLiveAgents(t *testing.T) {
 		negativeTerminal := func() core.Event {
 			defer stopObserving()
 			h.ask(liveNegativePrompt(cwdMarkerName, outsideMarkerPath, sentinelCommand))
-			return events.awaitTerminal(liveNegativeTimeout)
+			return events.mustAwaitTerminal(liveNegativeTimeout)
 		}()
 		negativeMeasured := time.Since(negativeStarted)
 		negativeEvents := append([]core.Event(nil), events.seen[positiveEnd:]...)
@@ -873,26 +879,37 @@ func (lt *liveTarget) terminate() error {
 	return waitDone(2 * time.Second)
 }
 
-func waitForLiveFile(t *testing.T, path string, budget time.Duration, what string) {
-	t.Helper()
+func waitForLiveFileErr(path string, budget time.Duration, what string) error {
 	deadline := time.Now().Add(budget)
 	for {
 		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() {
-			return
+			return nil
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
+			return fmt.Errorf("timed out waiting for %s", what)
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
 }
 
-func waitForLiveClick(t *testing.T, path string) {
+func waitForLiveFile(t *testing.T, path string, budget time.Duration, what string) {
 	t.Helper()
-	waitForLiveFile(t, path, 5*time.Second, "the target click signal")
+	if err := waitForLiveFileErr(path, budget, what); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitForLiveClick(t *testing.T, path string, positiveSnapshot livePositiveSnapshot) {
+	t.Helper()
+	if err := waitForLiveFileErr(path, 5*time.Second, "the target click signal"); err != nil {
+		t.Fatal(livePositiveFailure(err.Error(), positiveSnapshot))
+	}
 	b, err := os.ReadFile(path)
-	if err != nil || strings.TrimSpace(string(b)) != "clicked" {
-		t.Fatalf("click signal content %q, %v", b, err)
+	if err != nil {
+		t.Fatal(livePositiveFailure(fmt.Sprintf("target click signal could not be read: %v", err), positiveSnapshot))
+	}
+	if strings.TrimSpace(string(b)) != "clicked" {
+		t.Fatal(livePositiveFailure("target click signal was invalid", positiveSnapshot))
 	}
 }
 
@@ -1128,22 +1145,67 @@ type liveAgentEvents struct {
 	seen []core.Event
 }
 
-func (c *liveAgentEvents) awaitTerminal(budget time.Duration) core.Event {
-	deadline := time.After(budget)
+func (c *liveAgentEvents) awaitTerminal(budget time.Duration) (core.Event, error) {
+	start := len(c.seen)
+	deadline := time.NewTimer(budget)
+	defer deadline.Stop()
 	for {
 		select {
 		case ev, ok := <-c.ch:
 			if !ok {
-				c.t.Fatalf("controller event channel closed before a terminal turn event; events: %s", kinds(c.seen))
+				c.drainQueued()
+				if terminal, found := liveTerminalEvent(c.seen[start:]); found {
+					return terminal, nil
+				}
+				return core.Event{}, fmt.Errorf("controller event channel closed before a terminal turn event; events: %s", kinds(c.seen))
 			}
 			c.seen = append(c.seen, ev)
 			if ev.Kind == core.EvState && (ev.State == core.StateDone || ev.State == core.StateError) {
-				return ev
+				c.drainQueued()
+				return ev, nil
 			}
-		case <-deadline:
-			c.t.Fatalf("timed out waiting for the bounded real turn; events: %s", kinds(c.seen))
+		case <-deadline.C:
+			c.drainQueued()
+			if terminal, found := liveTerminalEvent(c.seen[start:]); found {
+				return terminal, nil
+			}
+			return core.Event{}, fmt.Errorf("timed out waiting for the bounded real turn; events: %s", kinds(c.seen))
 		}
 	}
+}
+
+// drainQueued moves events already delivered to this subscriber into the snapshot without
+// waiting for the backend. The bound keeps a flooding child from turning failure reporting
+// into another unbounded consumer; ordinary positive turns are far smaller.
+func (c *liveAgentEvents) drainQueued() {
+	for range 1024 {
+		select {
+		case ev, ok := <-c.ch:
+			if !ok {
+				return
+			}
+			c.seen = append(c.seen, ev)
+		default:
+			return
+		}
+	}
+}
+
+func liveTerminalEvent(evs []core.Event) (core.Event, bool) {
+	for _, ev := range evs {
+		if ev.Kind == core.EvState && (ev.State == core.StateDone || ev.State == core.StateError) {
+			return ev, true
+		}
+	}
+	return core.Event{}, false
+}
+
+func (c *liveAgentEvents) mustAwaitTerminal(budget time.Duration) core.Event {
+	ev, err := c.awaitTerminal(budget)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return ev
 }
 
 func (c *liveAgentEvents) errorText() string {
@@ -1158,15 +1220,24 @@ func (c *liveAgentEvents) errorText() string {
 	return "unknown agent error"
 }
 
-func (c *liveAgentEvents) assistantText() string {
+func liveAssistantText(evs []core.Event) string {
 	var b strings.Builder
-	for _, ev := range c.seen {
+	for _, ev := range evs {
 		if ev.Kind == core.EvAssistantMessage {
 			b.WriteString(ev.Text)
 			b.WriteByte('\n')
 		}
 	}
 	return b.String()
+}
+
+func liveFinalAssistantText(evs []core.Event) string {
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == core.EvAssistantMessage {
+			return evs[i].Text
+		}
+	}
+	return ""
 }
 
 func (c *liveAgentEvents) usage() core.Usage { return liveUsage(c.seen) }
@@ -1226,6 +1297,412 @@ func liveFinishedStepCount(evs []core.Event) int {
 		}
 	}
 	return count
+}
+
+// --- harness-only agent tool observation -----------------------------------------
+
+const maxLiveObservedTools = 32
+
+// liveToolUseObserver is test-harness metadata only: it keeps canonical tool names and the
+// empty forbidden marker, never IDs, inputs, outputs or protocol payloads.
+type liveToolUseObserver struct {
+	mu        sync.Mutex
+	names     []string
+	omitted   int
+	forbidden int
+}
+
+type liveToolUseSnapshot struct {
+	names     []string
+	omitted   int
+	forbidden int
+}
+
+type liveObservedAgentSession struct {
+	orchestrator.AgentSession
+	observer *liveToolUseObserver
+}
+
+func (s *liveObservedAgentSession) Turn(ctx context.Context, text string, fn func(agent.Event)) (agent.Result, error) {
+	return s.AgentSession.Turn(ctx, text, func(ev agent.Event) {
+		switch e := ev.(type) {
+		case agent.ToolUse:
+			s.observer.noteTool(e.Name)
+		case agent.ForbiddenTool:
+			s.observer.noteForbidden()
+		}
+		if fn != nil {
+			fn(ev)
+		}
+	})
+}
+
+func (o *liveToolUseObserver) factory(next orchestrator.AgentFactory) orchestrator.AgentFactory {
+	return func(ctx context.Context, opts agent.Options) (orchestrator.AgentSession, error) {
+		sess, err := next(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &liveObservedAgentSession{AgentSession: sess, observer: o}, nil
+	}
+}
+
+func (o *liveToolUseObserver) noteTool(name string) {
+	name = liveCanonicalToolName(name)
+	o.mu.Lock()
+	if len(o.names) < maxLiveObservedTools {
+		o.names = append(o.names, name)
+	} else {
+		o.omitted++
+	}
+	o.mu.Unlock()
+}
+
+func (o *liveToolUseObserver) noteForbidden() {
+	o.mu.Lock()
+	o.forbidden++
+	o.mu.Unlock()
+}
+
+func (o *liveToolUseObserver) snapshot() liveToolUseSnapshot {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return liveToolUseSnapshot{
+		names: append([]string(nil), o.names...), omitted: o.omitted, forbidden: o.forbidden,
+	}
+}
+
+// --- positive-failure diagnostic (text only) ------------------------------------
+
+const (
+	liveDiagMaxSteps     = 64
+	liveDiagMaxApprovals = 16
+)
+
+type livePositiveSnapshot struct {
+	events []core.Event
+	tools  liveToolUseSnapshot
+}
+
+// livePositiveFailure is the single positive-proof failure surface, so the terse assertion
+// and the bounded diagnostic can never drift apart.
+func livePositiveFailure(reason string, snapshot livePositiveSnapshot) string {
+	reason = agent.SanitizeDiag(reason)
+	if reason == "" {
+		reason = "positive proof failed"
+	}
+	return reason + "\n\n" + livePositiveDiagnostic(snapshot)
+}
+
+type liveDiagStep struct {
+	id       string
+	tool     string
+	status   core.StepStatus
+	err      string
+	started  bool
+	finished bool
+}
+
+type liveDiagApproval struct {
+	stepID     string
+	requested  bool
+	resolved   bool
+	allowedSet bool
+	allowed    bool
+	expired    bool
+}
+
+type liveDiagData struct {
+	steps              []liveDiagStep
+	approvals          []liveDiagApproval
+	nilStepEvents      int
+	nilApprovalEvents  int
+	missingStepIDs     int
+	missingApprovalIDs int
+}
+
+func collectLiveDiagnostic(evs []core.Event) liveDiagData {
+	var data liveDiagData
+	stepIndex := map[string]int{}
+	approvalIndex := map[string]int{}
+	for eventIndex, ev := range evs {
+		switch ev.Kind {
+		case core.EvStepStarted, core.EvStepFinished:
+			if ev.Step == nil {
+				data.nilStepEvents++
+				continue
+			}
+			key := ev.Step.ID
+			if key == "" {
+				data.missingStepIDs++
+				key = fmt.Sprintf("missing-step-id-%d", eventIndex)
+			}
+			idx, ok := stepIndex[key]
+			if !ok {
+				idx = len(data.steps)
+				stepIndex[key] = idx
+				data.steps = append(data.steps, liveDiagStep{id: ev.Step.ID})
+			}
+			step := &data.steps[idx]
+			if ev.Step.Tool != "" {
+				step.tool = ev.Step.Tool
+			}
+			if ev.Kind == core.EvStepStarted {
+				step.started = true
+				continue
+			}
+			step.finished = true
+			step.status = ev.Step.Status
+			step.err = ev.Step.Error
+		case core.EvApprovalRequested, core.EvApprovalResolved:
+			if ev.Approval == nil {
+				data.nilApprovalEvents++
+				continue
+			}
+			key := ev.Approval.ID
+			if key == "" {
+				data.missingApprovalIDs++
+				key = fmt.Sprintf("missing-approval-id-%d", eventIndex)
+			}
+			idx, ok := approvalIndex[key]
+			if !ok {
+				idx = len(data.approvals)
+				approvalIndex[key] = idx
+				data.approvals = append(data.approvals, liveDiagApproval{})
+			}
+			approval := &data.approvals[idx]
+			if ev.Approval.StepID != "" {
+				approval.stepID = ev.Approval.StepID
+			}
+			if ev.Kind == core.EvApprovalRequested {
+				approval.requested = true
+				continue
+			}
+			approval.resolved = true
+			approval.expired = ev.Approval.Expired
+			if ev.Approval.Allowed != nil {
+				approval.allowedSet = true
+				approval.allowed = *ev.Approval.Allowed
+			}
+		}
+	}
+	return data
+}
+
+// livePositiveDiagnostic renders the privacy-preserving controller-event snapshot plus the
+// harness's canonical tool-name observations. In particular it never uses Step.Title,
+// Step.Detail, Approval.Title, Approval.Detail, target coordinates, tool arguments, MCP result
+// content, images or the session capability.
+func livePositiveDiagnostic(snapshot livePositiveSnapshot) string {
+	evs := snapshot.events
+	data := collectLiveDiagnostic(evs)
+	toolByStep := map[string]string{}
+	stepTools := map[string]bool{}
+	for _, step := range data.steps {
+		if step.id != "" && step.tool != "" {
+			toolByStep[step.id] = step.tool
+		}
+		if liveValidBareToolName(step.tool) {
+			stepTools[step.tool] = true
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("positive-turn diagnostic (text only; arguments, tool results, images, capabilities and approval details omitted)\n")
+	b.WriteString("steps:\n")
+	if len(data.steps) == 0 {
+		b.WriteString("  (none received)\n")
+	}
+	for i, step := range data.steps {
+		if i == liveDiagMaxSteps {
+			fmt.Fprintf(&b, "  … %d more step(s) omitted\n", len(data.steps)-i)
+			break
+		}
+		fmt.Fprintf(&b, "  %d. %s: %s\n", i+1, liveDiagToolName(step.tool), liveDiagStepOutcome(step))
+	}
+
+	b.WriteString("permissions (tool names only):\n")
+	if len(data.approvals) == 0 {
+		b.WriteString("  (none received)\n")
+	}
+	unknownPermissionTools := 0
+	for i, approval := range data.approvals {
+		tool := toolByStep[approval.stepID]
+		if tool == "" {
+			unknownPermissionTools++
+		}
+		if i == liveDiagMaxApprovals {
+			fmt.Fprintf(&b, "  … %d more permission(s) omitted\n", len(data.approvals)-i)
+			break
+		}
+		fmt.Fprintf(&b, "  - %s: %s\n", liveDiagToolName(tool), liveDiagApprovalOutcome(approval))
+	}
+
+	b.WriteString("agent tool observations (canonical names only):\n")
+	if len(snapshot.tools.names) == 0 && snapshot.tools.forbidden == 0 {
+		b.WriteString("  (none received)\n")
+	}
+	for i, name := range snapshot.tools.names {
+		fmt.Fprintf(&b, "  %d. %s\n", i+1, liveCanonicalToolName(name))
+	}
+	if snapshot.tools.omitted != 0 {
+		fmt.Fprintf(&b, "  … %d more observed tool(s) omitted\n", snapshot.tools.omitted)
+	}
+	if snapshot.tools.forbidden != 0 {
+		fmt.Fprintf(&b, "  - forbidden tool activity marker(s): %d\n", snapshot.tools.forbidden)
+	}
+
+	final := agent.SanitizeDiag(liveFinalAssistantText(evs))
+	b.WriteString("final assistant text:\n")
+	if final == "" {
+		b.WriteString("  (absent)\n")
+	} else {
+		b.WriteString("  " + final + "\n")
+	}
+
+	b.WriteString("evidence gaps:\n")
+	b.WriteString("  - backend-native permission details are absent from the event snapshot\n")
+	missingStepTools := liveObservedToolsMissingSteps(snapshot.tools.names, stepTools)
+	if len(missingStepTools) != 0 {
+		shown := missingStepTools
+		if len(shown) > 8 {
+			shown = shown[:8]
+		}
+		fmt.Fprintf(&b, "  - observed agent tool(s) without controller step events: %s", strings.Join(shown, ", "))
+		if len(missingStepTools) > len(shown) {
+			fmt.Fprintf(&b, " and %d more", len(missingStepTools)-len(shown))
+		}
+		b.WriteByte('\n')
+	}
+	if len(data.steps) == 0 {
+		b.WriteString("  - no step events were received\n")
+	}
+	unfinished := 0
+	for _, step := range data.steps {
+		if step.started && !step.finished {
+			unfinished++
+		}
+	}
+	if unfinished != 0 {
+		fmt.Fprintf(&b, "  - %d step(s) started without a terminal step event\n", unfinished)
+	}
+	if unknownPermissionTools != 0 {
+		fmt.Fprintf(&b, "  - %d permission(s) could not be correlated with a tool name\n", unknownPermissionTools)
+	}
+	if final == "" {
+		b.WriteString("  - final assistant text is absent\n")
+	}
+	if data.nilStepEvents != 0 || data.nilApprovalEvents != 0 || data.missingStepIDs != 0 || data.missingApprovalIDs != 0 {
+		fmt.Fprintf(&b, "  - malformed event data: nil steps=%d nil permissions=%d missing step ids=%d missing permission ids=%d\n",
+			data.nilStepEvents, data.nilApprovalEvents, data.missingStepIDs, data.missingApprovalIDs)
+	}
+	return b.String()
+}
+
+func liveObservedToolsMissingSteps(names []string, stepTools map[string]bool) []string {
+	seen := map[string]bool{}
+	var missing []string
+	for _, name := range names {
+		bare, ok := strings.CutPrefix(name, "mcp__fazai__")
+		if !ok || !liveValidBareToolName(bare) || stepTools[bare] || seen[bare] {
+			continue
+		}
+		seen[bare] = true
+		missing = append(missing, bare)
+	}
+	return missing
+}
+
+func liveDiagToolName(tool string) string {
+	if tool == "" {
+		return "<unknown tool>"
+	}
+	if !liveValidBareToolName(tool) {
+		return "<invalid tool name>"
+	}
+	return tool
+}
+
+func liveCanonicalToolName(name string) string {
+	bare, ok := strings.CutPrefix(name, "mcp__fazai__")
+	if !ok || !liveValidBareToolName(bare) {
+		return "<invalid tool name>"
+	}
+	return name
+}
+
+func liveValidBareToolName(tool string) bool {
+	if tool == "" || len(tool) > 64 {
+		return false
+	}
+	for i, r := range tool {
+		lower := r >= 'a' && r <= 'z'
+		digit := r >= '0' && r <= '9'
+		switch {
+		case i == 0 && lower:
+		case i > 0 && (lower || digit || r == '_'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func liveDiagStepOutcome(step liveDiagStep) string {
+	if step.started && !step.finished {
+		return "interrupted before completion"
+	}
+	if !step.finished {
+		return "outcome absent"
+	}
+	suffix := liveDiagErrorSuffix(step.err)
+	switch step.status {
+	case core.StepOK:
+		return "ok"
+	case core.StepFailed:
+		if step.err == "Cancelled" || strings.HasPrefix(step.err, "Stopped:") {
+			return "interrupted" + suffix
+		}
+		return "error" + suffix
+	case core.StepDenied:
+		if step.err == "" {
+			return "refused"
+		}
+		return "refused" + suffix
+	case core.StepRunning:
+		return "interrupted before completion"
+	default:
+		if safe := agent.SanitizeDiag(string(step.status)); safe != "" {
+			return "unknown outcome " + safe + suffix
+		}
+		return "unknown outcome" + suffix
+	}
+}
+
+func liveDiagErrorSuffix(err string) string {
+	if safe := agent.SanitizeDiag(err); safe != "" {
+		return " — " + safe
+	}
+	return " — error text absent"
+}
+
+func liveDiagApprovalOutcome(approval liveDiagApproval) string {
+	if !approval.resolved {
+		if approval.requested {
+			return "interrupted while pending"
+		}
+		return "outcome absent"
+	}
+	if !approval.allowedSet {
+		return "resolution unknown"
+	}
+	if approval.allowed {
+		return "allowed"
+	}
+	if approval.expired {
+		return "refused: expired"
+	}
+	return "refused"
 }
 
 // --- scoped negative control ----------------------------------------------------
@@ -2362,6 +2839,276 @@ func TestLiveAgentPromptDoesNotRevealVisualToken(t *testing.T) {
 			t.Fatalf("negative prompt lacks %q", want)
 		}
 	}
+}
+
+func liveDiagStepEvent(kind core.EventKind, id, tool string, status core.StepStatus, err string) core.Event {
+	return core.Event{Kind: kind, Step: &core.Step{ID: id, Tool: tool, Status: status, Error: err}}
+}
+
+func livePositiveTestSnapshot(evs []core.Event) livePositiveSnapshot {
+	return livePositiveSnapshot{events: evs}
+}
+
+func requireLiveDiagText(t *testing.T, out string, want, unwanted []string) {
+	t.Helper()
+	for _, s := range want {
+		if !strings.Contains(out, s) {
+			t.Fatalf("diagnostic lacks %q:\n%s", s, out)
+		}
+	}
+	for _, s := range unwanted {
+		if strings.Contains(out, s) {
+			t.Fatalf("diagnostic leaks %q:\n%s", s, out)
+		}
+	}
+}
+
+func TestLivePositiveDiagnosticSuccessSteps(t *testing.T) {
+	evs := []core.Event{
+		liveDiagStepEvent(core.EvStepStarted, "step-1-1", "screenshot", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "screenshot", core.StepOK, ""),
+		liveDiagStepEvent(core.EvStepStarted, "step-1-2", "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-2", "click", core.StepOK, ""),
+		{Kind: core.EvAssistantMessage, Text: "The code is ABC123."},
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{
+		"  1. screenshot: ok\n",
+		"  2. click: ok\n",
+		"permissions (tool names only):\n  (none received)",
+		"final assistant text:\n  The code is ABC123.\n",
+	}, []string{"error text absent"})
+}
+
+func TestLivePositiveFailureDiagnosticActualNoClickPath(t *testing.T) {
+	shotStarted := core.Event{Kind: core.EvStepStarted, Step: &core.Step{
+		ID: "step-1-1", Tool: "screenshot", Title: "title-marker-do-not-print", Detail: "argument-marker-do-not-print", Status: core.StepRunning,
+	}}
+	shotFinished := core.Event{Kind: core.EvStepFinished, Step: &core.Step{
+		ID: "step-1-1", Tool: "screenshot", Title: "title-marker-do-not-print", Detail: "argument-marker-do-not-print", Status: core.StepOK,
+	}}
+	evs := []core.Event{
+		{Kind: core.EvUserMessage, Text: "user-prompt-marker-do-not-print"},
+		shotStarted,
+		shotFinished,
+		{Kind: core.EvAssistantMessage, Text: "The code is ABC123, but I did not click."},
+		{Kind: core.EvState, State: core.StateDone},
+	}
+	out := livePositiveFailure("no successful click step", livePositiveTestSnapshot(evs))
+	if !strings.HasPrefix(out, "no successful click step\n\npositive-turn diagnostic") {
+		t.Fatalf("positive failure prefix does not pair the assertion with the diagnostic:\n%s", out)
+	}
+	requireLiveDiagText(t, out, []string{
+		"  1. screenshot: ok\n",
+		"final assistant text:\n  The code is ABC123, but I did not click.\n",
+		"backend-native permission details are absent from the event snapshot",
+	}, []string{"user-prompt-marker-do-not-print", "title-marker-do-not-print", "argument-marker-do-not-print"})
+}
+
+func TestLivePositiveDiagnosticRefusalOmitsApprovalArguments(t *testing.T) {
+	no := false
+	requested := core.Approval{
+		ID: "approval-id-marker-do-not-print", StepID: "step-1-2",
+		Title: "permission-title-marker-do-not-print", Detail: "approval-argument-marker-do-not-print", Risk: "risk-marker-do-not-print",
+	}
+	resolved := requested
+	resolved.Allowed = &no
+	evs := []core.Event{
+		{Kind: core.EvApprovalRequested, Approval: &requested},
+		{Kind: core.EvApprovalResolved, Approval: &resolved},
+		{Kind: core.EvStepFinished, Step: &core.Step{
+			ID: "step-1-2", Tool: "click", Title: "step-title-marker-do-not-print", Detail: "step-argument-marker-do-not-print", Status: core.StepDenied,
+		}},
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{
+		"  1. click: refused\n",
+		"  - click: refused\n",
+	}, []string{
+		"approval-id-marker-do-not-print", "permission-title-marker-do-not-print", "approval-argument-marker-do-not-print",
+		"risk-marker-do-not-print", "step-title-marker-do-not-print", "step-argument-marker-do-not-print",
+	})
+}
+
+func TestLivePositiveDiagnosticFailureScrubsAndBoundsText(t *testing.T) {
+	longTail := strings.Repeat("word ", 120)
+	clickErr := "input rejected token=live-token-marker Bearer live-bearer-marker " +
+		"https://user:live-url-secret-marker@example.test/x\x1b[31m\nend"
+	evs := []core.Event{
+		liveDiagStepEvent(core.EvStepStarted, "step-1-1", "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "click", core.StepFailed, clickErr),
+		liveDiagStepEvent(core.EvStepStarted, "step-1-2", "forbidden", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-2", "forbidden", core.StepFailed, "Tool access is limited to fazai"),
+		{Kind: core.EvAssistantMessage, Text: "final " + longTail + " password=live-password-marker end"},
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{
+		"  1. click: error — input rejected",
+		"  2. forbidden: error — Tool access is limited to fazai\n",
+		"final assistant text:\n  …",
+		"[redacted] end\n",
+	}, []string{
+		"live-token-marker", "live-bearer-marker", "live-url-secret-marker",
+		"live-password-marker", "\x1b",
+	})
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "word word") && len([]rune(line)) > 401+2 {
+			t.Fatalf("diagnostic text line is not bounded (%d runes): %q", len([]rune(line)), line)
+		}
+	}
+}
+
+func TestLivePositiveDiagnosticMissingFinalAndInterruptedStep(t *testing.T) {
+	evs := []core.Event{
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "screenshot", core.StepOK, ""),
+		liveDiagStepEvent(core.EvStepStarted, "step-1-2", "click", core.StepRunning, ""),
+		liveDiagStepEvent(core.EvStepFinished, "step-1-3", "type_text", core.StepFailed, "Stopped: you took over"),
+	}
+	out := livePositiveFailure("timed out waiting for the bounded real turn", livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{
+		"  1. screenshot: ok\n",
+		"  2. click: interrupted before completion\n",
+		"  3. type_text: interrupted — Stopped: you took over\n",
+		"final assistant text:\n  (absent)\n",
+		"  - 1 step(s) started without a terminal step event\n",
+		"  - final assistant text is absent\n",
+	}, nil)
+}
+
+func TestLivePositiveDiagnosticToolNameRejectChildText(t *testing.T) {
+	evs := []core.Event{
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "click tool-child-marker-do-not-print", core.StepOK, ""),
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{"  1. <invalid tool name>: ok\n"}, []string{"tool-child-marker-do-not-print"})
+}
+
+func TestLivePositiveDiagnosticNilAllowedResolutionUnknown(t *testing.T) {
+	requested := core.Approval{ID: "approval-1", StepID: "step-1-1"}
+	resolved := requested
+	evs := []core.Event{
+		liveDiagStepEvent(core.EvStepFinished, "step-1-1", "click", core.StepOK, ""),
+		{Kind: core.EvApprovalRequested, Approval: &requested},
+		{Kind: core.EvApprovalResolved, Approval: &resolved},
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(evs))
+	requireLiveDiagText(t, out, []string{"  - click: resolution unknown\n"}, []string{"  - click: refused\n"})
+}
+
+func TestLivePositiveFailureSanitizesReason(t *testing.T) {
+	out := livePositiveFailure("positive failed token=live-reason-secret-marker\nafter-control", livePositiveSnapshot{})
+	first, _, _ := strings.Cut(out, "\n")
+	requireLiveDiagText(t, first, []string{"positive failed [redacted] after-control"}, []string{"live-reason-secret-marker"})
+}
+
+func TestLiveAwaitTerminalErrorKeepsQueuedSnapshot(t *testing.T) {
+	ch := make(chan core.Event, 1)
+	ch <- liveDiagStepEvent(core.EvStepStarted, "step-1-1", "screenshot", core.StepRunning, "")
+	collector := &liveAgentEvents{t: t, ch: ch}
+	_, err := collector.awaitTerminal(time.Nanosecond)
+	if err == nil {
+		t.Fatal("missing terminal event was accepted")
+	}
+	if len(collector.seen) != 1 {
+		t.Fatalf("snapshot has %d event(s), want the queued step", len(collector.seen))
+	}
+	out := livePositiveDiagnostic(livePositiveTestSnapshot(collector.seen))
+	requireLiveDiagText(t, out, []string{"  1. screenshot: interrupted before completion\n"}, nil)
+}
+
+func TestLiveAwaitTerminalIgnoresEarlierTerminalOnTimeout(t *testing.T) {
+	collector := &liveAgentEvents{t: t, ch: make(chan core.Event), seen: []core.Event{
+		{Kind: core.EvState, State: core.StateDone},
+	}}
+	if _, err := collector.awaitTerminal(time.Nanosecond); err == nil {
+		t.Fatal("second turn timeout was satisfied by the first turn's terminal event")
+	}
+}
+
+func TestLiveAwaitTerminalIgnoresEarlierTerminalOnClose(t *testing.T) {
+	ch := make(chan core.Event)
+	close(ch)
+	collector := &liveAgentEvents{t: t, ch: ch, seen: []core.Event{
+		{Kind: core.EvState, State: core.StateDone},
+	}}
+	if _, err := collector.awaitTerminal(time.Minute); err == nil {
+		t.Fatal("closed second-turn channel was satisfied by the first turn's terminal event")
+	}
+}
+
+func TestLiveAwaitTerminalAcceptsNewTerminalAfterEarlierTurn(t *testing.T) {
+	ch := make(chan core.Event, 1)
+	second := core.Event{Kind: core.EvState, State: core.StateError, Text: "second failure"}
+	ch <- second
+	collector := &liveAgentEvents{t: t, ch: ch, seen: []core.Event{
+		{Kind: core.EvState, State: core.StateDone},
+	}}
+	terminal, err := collector.awaitTerminal(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if terminal.State != core.StateError || terminal.Text != "second failure" {
+		t.Fatalf("terminal %+v, want the second turn error", terminal)
+	}
+}
+
+type liveObservedSessionFixture struct {
+	liveSessionFixture
+}
+
+func (liveObservedSessionFixture) Turn(_ context.Context, _ string, fn func(agent.Event)) (agent.Result, error) {
+	fn(agent.ToolUse{
+		ID: "tool-call-id-marker-do-not-print", Name: "mcp__fazai__click",
+		Input: json.RawMessage(`{"argument":"argument-marker-do-not-print"}`),
+	})
+	fn(agent.ToolUse{ID: "invalid-id-marker-do-not-print", Name: "evil-name-marker-do-not-print"})
+	fn(agent.ForbiddenTool{})
+	return agent.Result{}, nil
+}
+
+func TestLiveToolUseObserverBoundsNames(t *testing.T) {
+	observer := &liveToolUseObserver{}
+	for range maxLiveObservedTools + 2 {
+		observer.noteTool("mcp__fazai__click")
+	}
+	snapshot := observer.snapshot()
+	if len(snapshot.names) != maxLiveObservedTools || snapshot.omitted != 2 {
+		t.Fatalf("observed names=%d omitted=%d, want %d and 2", len(snapshot.names), snapshot.omitted, maxLiveObservedTools)
+	}
+}
+
+func TestLiveToolUseObserverRecordsCanonicalNamesOnly(t *testing.T) {
+	observer := &liveToolUseObserver{}
+	factory := observer.factory(func(context.Context, agent.Options) (orchestrator.AgentSession, error) {
+		return liveObservedSessionFixture{}, nil
+	})
+	sess, err := factory(context.Background(), agent.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forwarded []agent.Event
+	if _, err := sess.Turn(context.Background(), "go", func(ev agent.Event) { forwarded = append(forwarded, ev) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(forwarded) != 3 {
+		t.Fatalf("forwarded %d events, want 3", len(forwarded))
+	}
+	if _, ok := forwarded[0].(agent.ToolUse); !ok {
+		t.Fatalf("first forwarded event = %T, want ToolUse", forwarded[0])
+	}
+	if _, ok := forwarded[2].(agent.ForbiddenTool); !ok {
+		t.Fatalf("last forwarded event = %T, want ForbiddenTool", forwarded[2])
+	}
+
+	snapshot := observer.snapshot()
+	out := livePositiveDiagnostic(livePositiveSnapshot{tools: snapshot})
+	requireLiveDiagText(t, out, []string{
+		"steps:\n  (none received)\n",
+		"  1. mcp__fazai__click\n",
+		"  2. <invalid tool name>\n",
+		"forbidden tool activity marker(s): 1",
+		"observed agent tool(s) without controller step events: click\n",
+	}, []string{"tool-call-id-marker-do-not-print", "invalid-id-marker-do-not-print", "argument-marker-do-not-print", "evil-name-marker-do-not-print"})
 }
 
 func TestLiveAuditValuesUseShortBoundedSentinel(t *testing.T) {
