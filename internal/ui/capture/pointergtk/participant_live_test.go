@@ -317,6 +317,7 @@ func (x *participantInput) openTarget(title string, restoreFor func(*gtk.Window)
 	win.SetChild(root)
 	presses := new(int)
 	press := gtk.NewGestureClick()
+	press.SetButton(0) // count every button: the popup test secondary-clicks the entry
 	press.SetPropagationPhase(gtk.PhaseCapture)
 	press.ConnectPressed(func(int, float64, float64) {
 		*presses++

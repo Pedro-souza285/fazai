@@ -432,6 +432,7 @@ case "$mode" in
 		build_test hudpointer ./internal/ui/hud ./internal/ui/hud,./internal/ui/capture/pointergtk
 		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantCommitBarrier
 		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantInputRegions
+		run_test pointer ./internal/ui/capture/pointergtk TestLivePopupPassThrough
 		run_test hudpointer ./internal/ui/hud TestLiveHUDPointerRestore
 		;;
 	ime)
