@@ -19,7 +19,7 @@ export const METHODS = Object.freeze([
 ]);
 
 const METHOD_SET = new Set(METHODS);
-const UNKNOWN_EFFECT_ERROR = 'Browser action outcome unknown';
+const UNKNOWN_EFFECT_ERROR = 'Browser action outcome unknown; check before retrying';
 const CALL_KEYS = Object.freeze(['type', 'id', 'method', 'args', 'deadline_ms']);
 const CANCEL_KEYS = Object.freeze(['type', 'id']);
 const READY_KEYS = Object.freeze(['type', 'version']);

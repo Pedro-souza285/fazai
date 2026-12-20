@@ -381,8 +381,11 @@ test('cancel terminal error wins over a later dispatch failure', async (t) => {
 test('cancel after a dispatched effect reports unknown outcome instead of late success', async (t) => {
   const operation = deferred();
   const effects = [];
+  const markResults = [];
+  let markEffectDispatched;
   const dispatch = (chromeApi, method, args, context) => {
-    if (typeof context.markEffectDispatched === 'function') context.markEffectDispatched();
+    markEffectDispatched = context.markEffectDispatched;
+    if (typeof markEffectDispatched === 'function') markResults.push(markEffectDispatched());
     effects.push(method);
     return operation.promise;
   };
@@ -391,6 +394,8 @@ test('cancel after a dispatched effect reports unknown outcome instead of late s
   const port = handshake(transport, chrome);
 
   port.onMessage.emit(callMessage(scheduler, 'cancel-effect', 'click', { snapshot_id: 'snap', ref: '@e1' }));
+  assert.equal(typeof markEffectDispatched, 'function');
+  assert.deepEqual(markResults, [true]);
   assert.deepEqual(effects, ['click']);
   port.onMessage.emit({ type: 'cancel', id: 'cancel-effect' });
 
@@ -400,7 +405,7 @@ test('cancel after a dispatched effect reports unknown outcome instead of late s
   operation.resolve({ text: 'clicked' });
   await flush();
   assert.deepEqual(replies(port), [
-    { type: 'reply', id: 'cancel-effect', error: 'Browser action outcome unknown' },
+    { type: 'reply', id: 'cancel-effect', error: 'Browser action outcome unknown; check before retrying' },
   ]);
   assert.equal(transport.pendingCount, 0);
 });
@@ -408,10 +413,11 @@ test('cancel after a dispatched effect reports unknown outcome instead of late s
 test('deadline after a dispatched effect reports unknown outcome instead of the effect failure', async (t) => {
   const operation = deferred();
   const effects = [];
+  const markResults = [];
   let signal;
   const dispatch = (chromeApi, method, args, context) => {
     signal = context.signal;
-    if (typeof context.markEffectDispatched === 'function') context.markEffectDispatched();
+    if (typeof context.markEffectDispatched === 'function') markResults.push(context.markEffectDispatched());
     effects.push(method);
     return operation.promise;
   };
@@ -420,6 +426,7 @@ test('deadline after a dispatched effect reports unknown outcome instead of the 
   const port = handshake(transport, chrome);
 
   port.onMessage.emit(callMessage(scheduler, 'deadline-effect', 'fill', { snapshot_id: 'snap', ref: '@e1', text: 'x' }, 100));
+  assert.deepEqual(markResults, [true]);
   scheduler.advance(100);
   assert.equal(signal.aborted, true);
   assert.deepEqual(effects, ['fill']);
@@ -428,7 +435,7 @@ test('deadline after a dispatched effect reports unknown outcome instead of the 
   operation.reject(new Error('effect acknowledgment failed'));
   await flush();
   assert.deepEqual(replies(port), [
-    { type: 'reply', id: 'deadline-effect', error: 'Browser action outcome unknown' },
+    { type: 'reply', id: 'deadline-effect', error: 'Browser action outcome unknown; check before retrying' },
   ]);
   assert.equal(transport.pendingCount, 0);
   assert.equal(scheduler.timers.size, 0);
@@ -446,13 +453,14 @@ test('effect marked after cancellation still reports unknown outcome', async (t)
   const port = handshake(transport, chrome);
 
   port.onMessage.emit(callMessage(scheduler, 'cancel-before-effect', 'open', { url: 'https://example.test/' }));
+  assert.equal(typeof markEffectDispatched, 'function');
   port.onMessage.emit({ type: 'cancel', id: 'cancel-before-effect' });
-  if (typeof markEffectDispatched === 'function') markEffectDispatched();
+  assert.equal(markEffectDispatched(), true);
 
   operation.resolve({ text: 'opened' });
   await flush();
   assert.deepEqual(replies(port), [
-    { type: 'reply', id: 'cancel-before-effect', error: 'Browser action outcome unknown' },
+    { type: 'reply', id: 'cancel-before-effect', error: 'Browser action outcome unknown; check before retrying' },
   ]);
 });
 
@@ -475,7 +483,8 @@ test('stale effect callbacks cannot mark the current request', async (t) => {
   port.onMessage.emit(callMessage(scheduler, 'stale-second'));
   port.onMessage.emit({ type: 'cancel', id: 'stale-second' });
   const staleMarker = markers.get('stale-first');
-  if (typeof staleMarker === 'function') staleMarker();
+  assert.equal(typeof staleMarker, 'function');
+  assert.equal(staleMarker(), false);
 
   second.resolve({ text: 'second' });
   await flush();
