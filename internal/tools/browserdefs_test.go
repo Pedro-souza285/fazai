@@ -216,6 +216,46 @@ func TestBrowserPressAndWaitContractsInDefinitions(t *testing.T) {
 	}
 }
 
+func TestBrowserRestrictionDescriptions(t *testing.T) {
+	defs := browserDefs(nil)
+	byName := map[string]*toolDef{}
+	for _, d := range defs {
+		byName[d.name] = d
+	}
+	want := map[string][]string{
+		"browser_tabs": {
+			"http(s) tabs in normal windows",
+			"omit query strings, fragments and embedded credentials",
+		},
+		"browser_activate": {"current (source) URL must be http:// or https://"},
+		"browser_open":     {"http:// or https:// URL"},
+		"browser_close":    {"current (source) URL must be http:// or https://"},
+		"browser_navigate": {"current (source) URL must also be http:// or https://"},
+		"browser_snapshot": {"Anchor and area entries include their effective href and mark download links"},
+		"browser_click": {
+			"effective href is not http(s)",
+			"download attribute",
+			"focusable descendant",
+		},
+		"browser_press": {
+			"effective href is not http(s)",
+			"download attribute",
+			"focusable descendant",
+		},
+	}
+	for name, parts := range want {
+		def := byName[name]
+		if def == nil {
+			t.Fatalf("missing %s", name)
+		}
+		for _, part := range parts {
+			if !strings.Contains(def.desc, part) {
+				t.Errorf("%s description %q does not contain %q", name, def.desc, part)
+			}
+		}
+	}
+}
+
 func TestBrowserDefsValidation(t *testing.T) {
 	r := newBrowserTestRegistry(t, nil)
 	ctx := context.Background()
