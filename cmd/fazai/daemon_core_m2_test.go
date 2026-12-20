@@ -313,9 +313,23 @@ func TestM2ToolsListIsCompleteAndSchemasAreSound(t *testing.T) {
 		"click_element": {"ref", "snapshot"}, "set_text": {"ref", "snapshot", "text"},
 		"launch_app": {"app"}, "open_url": {"url"}, "clipboard_set": {"text"},
 		"annotate": {"kind", "x", "y"}, "wait": {"seconds"}, "run_command": {"command"},
+		"browser_tabs": nil, "browser_snapshot": nil, "browser_text": nil, "browser_screenshot": nil,
+		"browser_activate": {"tab_id"}, "browser_open": {"url"}, "browser_close": {"tab_id"},
+		"browser_navigate": {"tab_id", "url"}, "browser_click": {"ref", "snapshot_id"},
+		"browser_fill": {"ref", "snapshot_id", "text"}, "browser_select": {"ref", "snapshot_id", "value"},
+		"browser_press":  {"key", "ref", "snapshot_id"},
+		"browser_scroll": {"direction", "pixels", "ref", "snapshot_id"},
+		"browser_wait":   {"tab_id"},
 	}
-	withMeta := []string{"click", "click_element", "set_text", "launch_app", "open_url", "clipboard_set", "run_command"}
-	withoutMeta := []string{"screenshot", "windows", "elements", "clipboard_get", "wait"}
+	withMeta := []string{
+		"click", "click_element", "set_text", "launch_app", "open_url", "clipboard_set", "run_command",
+		"browser_activate", "browser_open", "browser_close", "browser_navigate", "browser_click",
+		"browser_fill", "browser_select", "browser_press", "browser_scroll",
+	}
+	withoutMeta := []string{
+		"screenshot", "windows", "elements", "clipboard_get", "wait",
+		"browser_tabs", "browser_snapshot", "browser_text", "browser_screenshot", "browser_wait",
+	}
 	for _, tl := range res.Tools {
 		if strings.TrimSpace(tl.Description) == "" {
 			t.Errorf("%s has no description", tl.Name)
