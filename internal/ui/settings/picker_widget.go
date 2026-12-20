@@ -1,6 +1,7 @@
 package settings
 
 import (
+	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
@@ -22,6 +23,7 @@ type modelPickerRow struct {
 	metaText  string
 	hint      string
 	btn       *gtk.ToggleButton
+	mark      *gtk.Label
 	title     *gtk.Label
 	meta      *gtk.Label
 }
@@ -143,6 +145,12 @@ func (pk *modelPicker) newRow(id, title, meta, hint string) *modelPickerRow {
 	r := &modelPickerRow{id: id, btn: gtk.NewToggleButton()}
 	r.btn.AddCSSClass(style.ClassRow)
 	inner := gtk.NewBox(gtk.OrientationHorizontal, style.Space12)
+	// The check slot mirrors a segmented choice's mark: always present for a stable width,
+	// hidden from assistive technology because the button's pressed state carries selection.
+	r.mark = newLabel(copybook.Text(copybook.SettingsSelectedMark))
+	r.mark.UpdateState([]gtk.AccessibleState{gtk.AccessibleStateHidden}, []coreglib.Value{*coreglib.NewValue(true)})
+	r.mark.SetOpacity(0)
+	inner.Append(r.mark)
 	r.title = newLabel("", style.ClassRowTitle)
 	r.title.SetHExpand(true)
 	r.title.SetEllipsize(pango.EllipsizeEnd)
@@ -385,6 +393,13 @@ func setRowSelected(r *modelPickerRow, on bool) {
 		} else {
 			r.btn.RemoveCSSClass(style.ClassSelected)
 		}
+	}
+	if on {
+		if r.mark.Opacity() != 1 {
+			r.mark.SetOpacity(1)
+		}
+	} else if r.mark.Opacity() != 0 {
+		r.mark.SetOpacity(0)
 	}
 }
 
