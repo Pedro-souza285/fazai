@@ -366,37 +366,62 @@ func TestCodexConflictingStatusesFailClosed(t *testing.T) {
 	}
 }
 
-func TestCodexVersionContractRejectsOldAndPrerelease(t *testing.T) {
+func TestCodexVersionContractExactFloor(t *testing.T) {
 	for _, c := range []struct {
+		name    string
 		version string
+		ok      bool
 		want    string
 		calls   int
 	}{
-		{"codex-cli 0.177.3", "too old", 1},
-		{"codex-cli 0.170.0", "too old", 1},
-		{"codex-cli 0.178.0-rc.1", "isn't supported", 1},
-		{"codex-cli 0.178.0+build.1", "isn't supported", 1},
-		{"codex-cli 0.177", "isn't supported", 1},
-		{"codex-cli 0.178.0", "isn't logged in", 2},
+		{"exact floor", "0.167.1", true, "Logged in using ChatGPT", 2},
+		{"stable 0.168.0", "0.168.0", true, "Logged in using ChatGPT", 2},
+		{"stable 0.177.4", "0.177.4", true, "Logged in using ChatGPT", 2},
+		{"stable 0.178.0", "0.178.0", true, "Logged in using ChatGPT", 2},
+		{"one patch below floor", "0.167.0", false, "too old", 1},
+		{"older minor", "0.166.99", false, "too old", 1},
+		{"floor prerelease", "0.167.1-rc.1", false, "isn't supported", 1},
+		{"floor build metadata", "0.167.1+build.1", false, "isn't supported", 1},
+		{"missing patch", "0.167", false, "isn't supported", 1},
+		{"newer prerelease", "0.178.0-rc.1", false, "isn't supported", 1},
 	} {
-		fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, []byte, error) {
-			if slices.Equal(args, []string{"--version"}) {
-				return []byte(c.version + "\n"), nil, nil
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, ".codex")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
 			}
-			return nil, []byte("Not logged in\n"), &ExitStatusError{Code: 1}
-		}}
-		o := CodexOptions{
-			LookPath: func(string) (string, error) { return "/fake/bin/codex", nil },
-			Env:      []string{"PATH=/usr/bin:/bin", "HOME=" + t.TempDir()},
-			Exec:     fake.run,
-		}
-		r := checkCodex(context.Background(), o)
-		if r.Status != Failed || !strings.Contains(r.Summary, c.want) {
-			t.Errorf("version %q: got %+v, want summary containing %q", c.version, r, c.want)
-		}
-		if len(fake.calls) != c.calls {
-			t.Errorf("version %q: %d calls, want %d", c.version, len(fake.calls), c.calls)
-		}
+			if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"tokens":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fake := &fakeCapture{fn: func(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, []byte, error) {
+				if slices.Equal(args, []string{"--version"}) {
+					return []byte("codex-cli " + c.version + "\n"), nil, nil
+				}
+				return nil, []byte("Logged in using ChatGPT\n"), nil
+			}}
+			o := CodexOptions{
+				LookPath: func(string) (string, error) { return "/fake/bin/codex", nil },
+				Env:      []string{"PATH=/usr/bin:/bin", "HOME=" + home},
+				Exec:     fake.run,
+			}
+			r := checkCodex(context.Background(), o)
+			if c.ok {
+				if r.Status != OK || !strings.Contains(r.Summary, c.want) || !strings.Contains(r.Summary, c.version) {
+					t.Fatalf("version %q: got %+v, want an OK summary containing %q and the version", c.version, r, c.want)
+				}
+			} else {
+				if r.Status != Failed || !strings.Contains(r.Summary, c.want) {
+					t.Fatalf("version %q: got %+v, want a failed summary containing %q", c.version, r, c.want)
+				}
+				if !strings.Contains(r.Fix, "0.167.1 or newer") {
+					t.Fatalf("version %q: fix %q does not name the stable floor", c.version, r.Fix)
+				}
+			}
+			if len(fake.calls) != c.calls {
+				t.Fatalf("version %q: %d calls, want %d", c.version, len(fake.calls), c.calls)
+			}
+		})
 	}
 }
 
