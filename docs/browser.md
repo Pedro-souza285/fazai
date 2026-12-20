@@ -37,6 +37,8 @@ The command prints each manifest path it wrote, including paths written before a
 
 It also writes the wrapper `~/.config/fazai/browser-host`. The manifests point to that wrapper, which runs the resolved absolute path of the `fazai` binary with `browser-host` and forwards the browser's arguments. Re-running the command is safe: it replaces the files atomically. If you move or reinstall `fazai`, run `fazai browser install` again so the wrapper points at the new path.
 
+If you start Chrome or Chromium with a custom `--user-data-dir`, it may look for native messaging hosts under that profile directory instead of the per-user config directory above. In that case, copy the installed `com.fazai.browser.json` manifest into `<user-data-dir>/NativeMessagingHosts/` and keep its `path` pointing at the installed absolute wrapper path. fazai never edits a browser profile; copy the manifest yourself.
+
 Each host manifest uses the name `com.fazai.browser`, type `stdio`, the wrapper path, and the extension origin `chrome-extension://ffjknmdagadmjdipnkiijkgplmoianch/`. That ID comes from the public `key` in `manifest.json`, so an unpacked extension keeps the same ID wherever its folder is loaded from. You do not run `fazai browser-host` yourself; the browser starts it through the wrapper.
 
 ### 2. Load the extension

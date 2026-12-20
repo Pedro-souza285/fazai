@@ -10,6 +10,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,6 +44,9 @@ const (
 	liveMaxScreenshotBytes  = 5 << 20
 	liveMaxScreenshotDim    = 16384
 	liveMaxScreenshotPixels = 36_000_000
+	liveChromiumLogFilename = "chromium.log"
+	liveHostStderrFilename  = "native-host-stderr.log"
+	liveDiagnosticTailBytes = 8 << 10
 )
 
 type liveTab struct {
@@ -187,8 +191,13 @@ func TestLiveBrowserExtensionBridge(t *testing.T) {
 		t.Fatalf("browser.Install: %v", err)
 	}
 	t.Logf("installed native host manifest %s", strings.Join(installed, ", "))
+	chromiumLog := filepath.Join(root, liveChromiumLogFilename)
+	hostStderrLog := liveCaptureHostStderr(t, configRoot, root)
+	// Registered before the browser close defer so it runs after the browser exits, flushing
+	// Chromium's log, and still before t.Cleanup removes the test root.
+	defer liveLogDiagnosticTails(t, chromiumLog, hostStderrLog)
 	profileDir := filepath.Join(configRoot, "chromium")
-	chromiumArgs := liveChromiumArgs()
+	chromiumArgs := liveChromiumArgs(chromiumLog)
 	t.Logf("Chromium launch args: %s", chromiumArgs)
 
 	liveRequireNoAgentBrowserSession(t, agentBrowser, root, env)
@@ -559,6 +568,83 @@ func TestLiveBrowserEnvSocketDirIsolation(t *testing.T) {
 	}
 }
 
+func TestLiveBrowserDiagnosticArgs(t *testing.T) {
+	logPath := "/tmp/live-root/chromium.log"
+	args := strings.Split(liveChromiumArgs(logPath), ",")
+	for _, want := range []string{
+		"--ozone-platform=wayland",
+		"--enable-logging",
+		"--log-file=" + logPath,
+		"--v=1",
+	} {
+		found := false
+		for _, arg := range args {
+			if arg == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("liveChromiumArgs(%q) = %q, missing %q", logPath, strings.Join(args, ","), want)
+		}
+	}
+
+	t.Setenv("FAZAI_LIVE_CONTAINER", "1")
+	args = strings.Split(liveChromiumArgs(logPath), ",")
+	for _, want := range []string{"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--log-file=" + logPath} {
+		found := false
+		for _, arg := range args {
+			if arg == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("liveChromiumArgs container = %q, missing %q", strings.Join(args, ","), want)
+		}
+	}
+}
+
+func TestLiveHostWrapperWithStderr(t *testing.T) {
+	script := []byte("#!/bin/sh\nexec '/opt/fazai' browser-host \"$@\"\n")
+	logPath := "/tmp/it's a root/native-host-stderr.log"
+	got, err := liveHostWrapperWithStderr(script, logPath)
+	if err != nil {
+		t.Fatalf("liveHostWrapperWithStderr: %v", err)
+	}
+	want := "#!/bin/sh\nexec '/opt/fazai' browser-host \"$@\" 2>>" + installShellQuote(logPath) + "\n"
+	if string(got) != want {
+		t.Fatalf("instrumented wrapper = %q, want %q", got, want)
+	}
+	if _, err := liveHostWrapperWithStderr([]byte("#!/bin/sh\nexec fazai browser-host\n"), logPath); err == nil {
+		t.Fatal("liveHostWrapperWithStderr accepted an unexpected wrapper format")
+	}
+}
+
+func TestLiveReadTailBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), liveChromiumLogFilename)
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+	got, err := liveReadTail(path, 4)
+	if err != nil {
+		t.Fatalf("liveReadTail bounded: %v", err)
+	}
+	if got != "6789" {
+		t.Fatalf("liveReadTail bounded = %q, want %q", got, "6789")
+	}
+	got, err = liveReadTail(path, 100)
+	if err != nil {
+		t.Fatalf("liveReadTail full: %v", err)
+	}
+	if got != "0123456789" {
+		t.Fatalf("liveReadTail full = %q, want %q", got, "0123456789")
+	}
+	if _, err := liveReadTail(filepath.Join(filepath.Dir(path), "missing.log"), 4); err == nil {
+		t.Fatal("liveReadTail succeeded for a missing file")
+	}
+}
+
 func liveRequireExecutableEnv(t *testing.T, key string) string {
 	t.Helper()
 	path := os.Getenv(key)
@@ -649,12 +735,95 @@ func liveBrowserEnv(base []string, root, socketPath, namespace, agentSocketDir s
 	return env
 }
 
-func liveChromiumArgs() string {
+func liveChromiumArgs(logPath string) string {
 	args := "--ozone-platform=wayland"
 	if os.Getenv("FAZAI_LIVE_CONTAINER") == "1" {
 		args += ",--no-sandbox,--disable-dev-shm-usage,--disable-gpu"
 	}
+	// Keep Chromium's file log at info level so extension console messages and native messaging
+	// launch errors are recorded in the private test root.
+	args += ",--enable-logging,--log-file=" + logPath + ",--v=1"
 	return args
+}
+
+// liveCaptureHostStderr appends a stderr-only redirect for the test's own native host to the
+// freshly installed throwaway wrapper. The wrapper command, arguments and stdout stay unchanged.
+func liveCaptureHostStderr(t *testing.T, configRoot, root string) string {
+	t.Helper()
+	wrapper := filepath.Join(configRoot, "fazai", "browser-host")
+	logPath := filepath.Join(root, liveHostStderrFilename)
+	script, err := os.ReadFile(wrapper)
+	if err != nil {
+		t.Fatalf("read installed browser host wrapper %s: %v", wrapper, err)
+	}
+	updated, err := liveHostWrapperWithStderr(script, logPath)
+	if err != nil {
+		t.Fatalf("instrument browser host wrapper %s: %v", wrapper, err)
+	}
+	if err := os.WriteFile(wrapper, updated, 0o700); err != nil {
+		t.Fatalf("write instrumented browser host wrapper %s: %v", wrapper, err)
+	}
+	return logPath
+}
+
+func liveHostWrapperWithStderr(script []byte, logPath string) ([]byte, error) {
+	const suffix = " \"$@\"\n"
+	text := string(script)
+	if !strings.HasSuffix(text, suffix) || strings.Count(text, suffix) != 1 {
+		return nil, fmt.Errorf("unexpected wrapper format: %q", liveClip(text, 200))
+	}
+	instrumented := strings.TrimSuffix(text, suffix) + " \"$@\" 2>>" + installShellQuote(logPath) + "\n"
+	return []byte(instrumented), nil
+}
+
+func liveLogDiagnosticTails(t *testing.T, paths ...string) {
+	t.Helper()
+	if !t.Failed() {
+		return
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		tail, err := liveReadTail(path, liveDiagnosticTailBytes)
+		if err != nil {
+			t.Logf("diagnostic tail %s unavailable: %v", filepath.Base(path), err)
+			continue
+		}
+		if strings.TrimSpace(tail) == "" {
+			t.Logf("diagnostic tail %s is empty", filepath.Base(path))
+			continue
+		}
+		t.Logf("diagnostic tail %s (last %d bytes):\n%s",
+			filepath.Base(path), len(tail), strings.TrimRight(tail, "\n"))
+	}
+}
+
+func liveReadTail(path string, maxBytes int) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("not a regular file")
+	}
+	start := int64(0)
+	if info.Size() > int64(maxBytes) {
+		start = info.Size() - int64(maxBytes)
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 func liveStartDaemon(t *testing.T, socketPath string) *liveDaemon {
