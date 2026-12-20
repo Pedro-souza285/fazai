@@ -320,17 +320,31 @@ func (pk *modelPicker) syncRows() {
 			title, meta, hint := modelRowDisplay(m)
 			pk.rows[i].set(title, meta, hint)
 		}
-		return
+	} else {
+		for _, r := range pk.rows {
+			pk.list.Remove(r.btn)
+		}
+		pk.rows = pk.rows[:0]
+		for _, m := range desired {
+			title, meta, hint := modelRowDisplay(m)
+			r := pk.newRow(m.ID, title, meta, hint)
+			pk.rows = append(pk.rows, r)
+			pk.list.Append(r.btn)
+		}
 	}
-	for _, r := range pk.rows {
-		pk.list.Remove(r.btn)
+	// The settings page scrolls its content, so a GtkScrolledWindow inside it is allocated
+	// its minimum height rather than its natural height. Raise min-content-height to the
+	// list's measured natural height at event time, capped by the existing pickerListMaxH
+	// token, so the viewport shows rows while scrolling only inside the cap.
+	_, natural, _, _ := pk.list.Measure(gtk.OrientationVertical, -1)
+	if natural > pickerListMaxH {
+		natural = pickerListMaxH
 	}
-	pk.rows = pk.rows[:0]
-	for _, m := range desired {
-		title, meta, hint := modelRowDisplay(m)
-		r := pk.newRow(m.ID, title, meta, hint)
-		pk.rows = append(pk.rows, r)
-		pk.list.Append(r.btn)
+	if natural < 0 {
+		natural = 0
+	}
+	if pk.scroll.MinContentHeight() != natural {
+		pk.scroll.SetMinContentHeight(natural)
 	}
 }
 
