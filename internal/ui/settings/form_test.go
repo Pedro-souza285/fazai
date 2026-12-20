@@ -165,6 +165,76 @@ func TestSavePartialEdit(t *testing.T) {
 	}
 }
 
+// TestApprovalModesHydrateAndRebase pins all four approval modes as distinct values. An
+// untouched draft follows an external change, a deliberate Yolo edit survives it, Reset
+// restores the rebased snapshot, and none of this touches takeover detection.
+func TestApprovalModesHydrateAndRebase(t *testing.T) {
+	modes := []core.ApprovalMode{
+		core.ApproveConsequential,
+		core.ApproveEverything,
+		core.ApproveNothing,
+		core.ApproveYolo,
+	}
+	for _, mode := range modes {
+		set := core.DefaultSettings()
+		set.Approvals = mode
+		f := newForm(set)
+		if f.Approvals != mode || f.Dirty() {
+			t.Errorf("hydrate %q: Approvals %q dirty %v", mode, f.Approvals, f.Dirty())
+		}
+		got, err := f.settings()
+		if err != nil || got.Approvals != mode {
+			t.Errorf("settings() for %q = %+v, %v", mode, got, err)
+		}
+	}
+
+	old := core.DefaultSettings()
+	old.Approvals = core.ApproveConsequential
+	f := newForm(old)
+	fresh := old
+	fresh.Approvals = core.ApproveYolo
+	f.rebase(fresh)
+	if f.Approvals != core.ApproveYolo || !f.NeedTakeover {
+		t.Errorf("untouched rebase: Approvals %q takeover %v, want yolo and true", f.Approvals, f.NeedTakeover)
+	}
+
+	f = newForm(old)
+	f.Approvals = core.ApproveYolo
+	fresh.Approvals = core.ApproveNothing
+	f.rebase(fresh)
+	if f.Approvals != core.ApproveYolo || !f.NeedTakeover {
+		t.Errorf("edited rebase: Approvals %q takeover %v, want yolo and true", f.Approvals, f.NeedTakeover)
+	}
+	f.Reset()
+	if f.Approvals != core.ApproveNothing || !f.NeedTakeover || f.Dirty() {
+		t.Errorf("after Reset: Approvals %q takeover %v dirty %v, want the rebased nothing baseline", f.Approvals, f.NeedTakeover, f.Dirty())
+	}
+}
+
+// TestYoloSaveWrites proves choosing Yolo stays local until Save, then writes exactly that
+// mode once without changing takeover detection.
+func TestYoloSaveWrites(t *testing.T) {
+	f := newForm(core.DefaultSettings())
+	ctl := &spyUpdater{}
+	f.Approvals = core.ApproveYolo
+	if ctl.calls != 0 {
+		t.Fatalf("editing the draft wrote %d times before Save", ctl.calls)
+	}
+	applied := 0
+	if err := f.save(ctl, func(core.Settings) { applied++ }); err != nil {
+		t.Fatalf("yolo save: %v", err)
+	}
+	if ctl.calls != 1 || ctl.got.Approvals != core.ApproveYolo {
+		t.Fatalf("yolo save wrote %d times with approvals %q", ctl.calls, ctl.got.Approvals)
+	}
+	if !ctl.got.NeedTakeover {
+		t.Error("yolo save changed takeover detection off")
+	}
+	if applied != 1 || f.Dirty() {
+		t.Errorf("after yolo save: applied %d dirty %v", applied, f.Dirty())
+	}
+}
+
 // TestSaveAllFieldsPreservesReserved edits everything the form owns and proves the reserved
 // SpeakReplies — and anything else outside the editable set — survives the write.
 func TestSaveAllFieldsPreservesReserved(t *testing.T) {

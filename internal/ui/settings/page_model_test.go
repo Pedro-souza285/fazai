@@ -445,6 +445,7 @@ func TestSettingsCopy(t *testing.T) {
 		copybook.SettingsEffortHigh, copybook.SettingsEffortXHigh, copybook.SettingsEffortMax,
 		copybook.SettingsGroupApprovals, copybook.SettingsApprovals, copybook.SettingsApprovalsHint,
 		copybook.SettingsApproveImportant, copybook.SettingsApproveEvery, copybook.SettingsApproveCommands,
+		copybook.SettingsApproveYolo, copybook.SettingsYoloWarning,
 		copybook.SettingsTakeover, copybook.SettingsTakeoverHint, copybook.SettingsGroupDictation,
 		copybook.SettingsLanguage, copybook.SettingsLanguageHint, copybook.SettingsLanguagePlaceholder,
 		copybook.SettingsFollowUp, copybook.SettingsFollowUpHint, copybook.SettingsGroupScreen,
@@ -458,8 +459,17 @@ func TestSettingsCopy(t *testing.T) {
 			t.Errorf("copy %q breaks the rules (empty, exclamation or three dots)", s)
 		}
 	}
-	if !strings.Contains(copybook.Text(copybook.SettingsApprovalsHint), "Commands always ask") {
-		t.Error("the approvals hint no longer says commands always ask")
+	if got := copybook.Text(copybook.SettingsApproveCommands); got != "Commands only" {
+		t.Errorf("commands-only approval choice %q, want Commands only", got)
+	}
+	if got := copybook.Text(copybook.SettingsApprovalsHint); got != "Fazai asks before running shell commands in every mode except Yolo." {
+		t.Errorf("approvals hint %q, want the shell-command rule", got)
+	}
+	if got := copybook.Text(copybook.SettingsApproveYolo); got != "Yolo" {
+		t.Errorf("Yolo approval choice %q, want Yolo", got)
+	}
+	if got := copybook.Text(copybook.SettingsYoloWarning); got != "Yolo runs every action, even shell commands, without asking." {
+		t.Errorf("Yolo warning %q", got)
 	}
 	// A successful save is only in memory until the store writes it, so the header must not
 	// promise more than that.
@@ -547,6 +557,76 @@ func TestExternalSettingsRebasesUntouchedKeepsEdits(t *testing.T) {
 	s.apply(core.Event{Kind: core.EvSettings})
 	if s.failed != "" || s.dirty() {
 		t.Errorf("after matching EvSettings: failed %q dirty %v", s.failed, s.dirty())
+	}
+}
+
+// TestApprovalRebaseStaleFailureAndDiscard pins approval-specific rebase behavior: an
+// untouched draft follows an external Yolo change, a deliberate Nothing draft survives an
+// external change, a refusal goes away when the draft becomes stale, and Discard drops a
+// local Yolo draft without writing. Takeover detection is never an approval side effect.
+func TestApprovalRebaseStaleFailureAndDiscard(t *testing.T) {
+	base := core.DefaultSettings()
+	ctl := newStub(t, base)
+	s := &state{ctl: ctl}
+	s.open()
+
+	external := base
+	external.Approvals = core.ApproveYolo
+	if err := ctl.Controller.UpdateSettings(external); err != nil {
+		t.Fatal(err)
+	}
+	if !s.apply(core.Event{Kind: core.EvSettings}) {
+		t.Fatal("external Yolo EvSettings reported no change")
+	}
+	if s.form.Approvals != core.ApproveYolo || s.dirty() {
+		t.Errorf("untouched approval after rebase %q dirty %v, want clean yolo", s.form.Approvals, s.dirty())
+	}
+	if !s.form.NeedTakeover || !ctl.Controller.Settings().NeedTakeover {
+		t.Error("external Yolo changed takeover detection")
+	}
+
+	s.form.Approvals = core.ApproveNothing
+	s.edited()
+	external.Approvals = core.ApproveConsequential
+	if err := ctl.Controller.UpdateSettings(external); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if s.form.Approvals != core.ApproveNothing || !s.dirty() {
+		t.Errorf("deliberate Nothing draft %q dirty %v, want preserved dirty draft", s.form.Approvals, s.dirty())
+	}
+
+	ctl.fail = errors.New("settings are locked")
+	s.save()
+	if s.failed != "settings are locked" || !s.dirty() || s.form.Approvals != core.ApproveNothing {
+		t.Errorf("refused Nothing save: failed %q dirty %v approvals %q", s.failed, s.dirty(), s.form.Approvals)
+	}
+	ctl.fail = nil
+	matching := ctl.Controller.Settings()
+	matching.Approvals = core.ApproveNothing
+	if err := ctl.Controller.UpdateSettings(matching); err != nil {
+		t.Fatal(err)
+	}
+	s.apply(core.Event{Kind: core.EvSettings})
+	if s.failed != "" || s.dirty() {
+		t.Errorf("stale Nothing draft after matching EvSettings: failed %q dirty %v", s.failed, s.dirty())
+	}
+
+	updates := ctl.updates
+	s.form.Approvals = core.ApproveYolo
+	s.edited()
+	if got := ctl.Controller.Settings().Approvals; got != core.ApproveNothing {
+		t.Fatalf("Yolo draft changed live approvals to %q before Save", got)
+	}
+	s.discard()
+	if s.form.Approvals != core.ApproveNothing || s.dirty() || s.failed != "" {
+		t.Errorf("after Discard: approvals %q dirty %v failed %q", s.form.Approvals, s.dirty(), s.failed)
+	}
+	if ctl.updates != updates || ctl.Controller.Settings().Approvals != core.ApproveNothing {
+		t.Errorf("Discard wrote or changed approvals: updates %d live %q", ctl.updates, ctl.Controller.Settings().Approvals)
+	}
+	if !s.form.NeedTakeover || !ctl.Controller.Settings().NeedTakeover {
+		t.Error("approval drafts changed takeover detection")
 	}
 }
 

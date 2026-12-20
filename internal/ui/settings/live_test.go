@@ -97,6 +97,20 @@ func TestLiveSettings(t *testing.T) {
 	requireModelPressed(t, p, "")
 	requirePressed(t, "effort", p.effort, "high")
 	requirePressed(t, "approvals", p.approvals, string(core.ApproveConsequential))
+	requireChoiceValues(t, p.approvals,
+		string(core.ApproveConsequential), string(core.ApproveEverything), string(core.ApproveNothing), string(core.ApproveYolo))
+	if p.approvalWarning.Visible() {
+		t.Error("the Yolo warning is visible before Yolo is chosen")
+	}
+	for i, b := range p.approvals.buttons {
+		if !gtk.TestAccessibleHasProperty(b, gtk.AccessiblePropertyLabel) ||
+			!gtk.TestAccessibleHasProperty(b, gtk.AccessiblePropertyDescription) {
+			t.Errorf("approval segment %q is missing an accessible label or description", p.approvals.values[i])
+		}
+		if !gtk.TestAccessibleHasState(b, gtk.AccessibleStatePressed) {
+			t.Errorf("approval segment %q does not expose its pressed state", p.approvals.values[i])
+		}
+	}
 	requirePressed(t, "edge", p.edge, "top")
 	if !p.takeover.Active() || !p.overlay.Active() {
 		t.Error("switches do not mirror the settings")
@@ -158,6 +172,8 @@ func TestLiveSettings(t *testing.T) {
 
 	// ---- segments by keyboard: a repeat keeps the one pressed, a switch moves it ----
 	every := string(core.ApproveEverything)
+	commandsOnly := string(core.ApproveNothing)
+	yolo := string(core.ApproveYolo)
 	press(t, w, "approvals every change", p.approvals, every)
 	requirePressed(t, "approvals", p.approvals, every)
 	press(t, w, "approvals every change again", p.approvals, every)
@@ -165,12 +181,43 @@ func TestLiveSettings(t *testing.T) {
 	if p.st.form.Approvals != core.ApproveEverything || !p.save.Sensitive() {
 		t.Errorf("approvals draft %q, Save on %v", p.st.form.Approvals, p.save.Sensitive())
 	}
+	press(t, w, "approvals commands only", p.approvals, commandsOnly)
+	requirePressed(t, "approvals commands only", p.approvals, commandsOnly)
+	if p.approvalWarning.Visible() {
+		t.Error("Commands only shows the Yolo warning even though shell commands still ask")
+	}
+
+	yoloButton := tabToSegment(t, p, p.approvals, yolo)
+	activate(t, w, "activate the tabbed Yolo segment", &yoloButton.Button)
+	requirePressed(t, "approvals yolo", p.approvals, yolo)
+	if got := copybook.Text(copybook.SettingsYoloWarning); !p.approvalWarning.Visible() || p.approvalWarning.Text() != got {
+		t.Errorf("Yolo warning visible %v text %q, want %q", p.approvalWarning.Visible(), p.approvalWarning.Text(), got)
+	}
+	if got := ctl.Controller.Settings().Approvals; got != core.ApproveConsequential {
+		t.Errorf("the Yolo draft changed live approvals to %q before Save", got)
+	}
+	if len(log.got) != 0 {
+		t.Errorf("the Yolo draft applied %d times before Save", len(log.got))
+	}
+	if !p.takeover.Active() || !p.st.form.NeedTakeover || !ctl.Controller.Settings().NeedTakeover {
+		t.Error("choosing Yolo changed takeover detection")
+	}
+	activate(t, w, "activate the pressed Yolo segment again", &yoloButton.Button)
+	requirePressed(t, "approvals yolo after a repeat", p.approvals, yolo)
+	scrollIntoView(t, w, p, &yoloButton.Button, p.approvalWarning)
+	c = w.Capture("settings-yolo-dark")
+	requireSegment(t, c, p, p.approvals, yolo, style.Dark)
+	requireText(t, c, p, "dark Yolo warning", p.approvalWarning, style.Dark.Base)
+
 	for _, v := range []string{"low", "medium", "", "max", "max", "high"} {
 		press(t, w, "effort "+v, p.effort, v)
 		requirePressed(t, "effort", p.effort, v)
 	}
 	press(t, w, "approvals back", p.approvals, string(core.ApproveConsequential))
 	requirePressed(t, "approvals back", p.approvals, string(core.ApproveConsequential))
+	if p.approvalWarning.Visible() {
+		t.Error("returning to consequential kept the Yolo warning")
+	}
 	if p.save.Sensitive() || p.discard.Sensitive() || ctl.updates != 0 {
 		t.Errorf("choices pressed back to the snapshot: Save %v Discard %v updates %d",
 			p.save.Sensitive(), p.discard.Sensitive(), ctl.updates)
@@ -322,6 +369,41 @@ func TestLiveSettings(t *testing.T) {
 		t.Error("Dismiss kept the notice")
 	}
 
+	// ---- Yolo changes live approvals only through a successful Save ----
+	press(t, w, "approvals yolo for save", p.approvals, yolo)
+	requirePressed(t, "approvals yolo for save", p.approvals, yolo)
+	if got := ctl.Controller.Settings().Approvals; got != core.ApproveConsequential {
+		t.Fatalf("the second Yolo draft changed live approvals to %q before Save", got)
+	}
+	updates := ctl.updates
+	applied := len(log.got)
+	activate(t, w, "save Yolo", p.save)
+	if ctl.updates != updates+1 {
+		t.Fatalf("saving Yolo made %d updates, want %d", ctl.updates, updates+1)
+	}
+	stored := ctl.Controller.Settings()
+	if stored.Approvals != core.ApproveYolo {
+		t.Errorf("saved approvals %q, want yolo", stored.Approvals)
+	}
+	if !stored.NeedTakeover || !p.takeover.Active() || !p.st.form.NeedTakeover {
+		t.Error("saving Yolo changed takeover detection")
+	}
+	if len(log.got) != applied+1 || log.got[len(log.got)-1].Approvals != core.ApproveYolo {
+		t.Errorf("Yolo applied %d entries total, want one new yolo entry", len(log.got))
+	}
+	if !p.status.Visible() || p.failure.Visible() || p.save.Sensitive() || p.st.dirty() {
+		t.Errorf("after saving Yolo: Applied %v failure %v Save %v dirty %v",
+			p.status.Visible(), p.failure.Visible(), p.save.Sensitive(), p.st.dirty())
+	}
+	if !p.approvalWarning.Visible() {
+		t.Error("a saved Yolo approval hid its warning")
+	}
+	yoloButton = segment(t, p.approvals, yolo)
+	scrollIntoView(t, w, p, &yoloButton.Button, p.approvalWarning)
+	c = w.Capture("settings-yolo-light")
+	requireSegment(t, c, p, p.approvals, yolo, style.Light)
+	requireText(t, c, p, "light Yolo warning", p.approvalWarning, style.Light.Base)
+
 	// ---- 540 wide under a very long notice ----
 	p.root.SetMarginEnd(p.root.Width() - maxPageMinW)
 	long := strings.Repeat("The settings store reported a long problem. ", 60) + strings.Repeat("x", 400)
@@ -338,6 +420,7 @@ func TestLiveSettings(t *testing.T) {
 			}
 		}
 	}
+	requireApprovalWidths(t, p, maxPageMinW)
 	if h := p.strips.Height(); h > stripsMaxH {
 		t.Errorf("feedback strips %d tall, want at most %d", h, stripsMaxH)
 	}
@@ -408,7 +491,7 @@ func TestLiveSettings(t *testing.T) {
 	p.setup.Activate()
 	p.save.Activate()
 	w.Settle()
-	if ctl.reads != reads || p.notice.Visible() || setups != 1 || ctl.updates != 3 || len(log.got) != 2 {
+	if ctl.reads != reads || p.notice.Visible() || setups != 1 || ctl.updates != 4 || len(log.got) != 3 {
 		t.Errorf("closed page still works: reads %d→%d notice %v setups %d updates %d applied %d",
 			reads, ctl.reads, p.notice.Visible(), setups, ctl.updates, len(log.got))
 	}
@@ -1298,6 +1381,71 @@ func pickerRowIDs(p *Page) []string {
 		ids[i] = r.id
 	}
 	return ids
+}
+
+// requireChoiceValues pins a choice's values in order, so a keyboard or pixel proof cannot
+// pass against a reordered or incomplete enum.
+func requireChoiceValues(t *testing.T, c *choice, want ...string) {
+	t.Helper()
+	if len(c.values) != len(want) {
+		t.Fatalf("choice values %v, want %v", c.values, want)
+	}
+	for i := range want {
+		if c.values[i] != want[i] {
+			t.Fatalf("choice values %v, want %v", c.values, want)
+		}
+	}
+}
+
+// tabToSegment starts at the choice's first segment and uses GTK's own Tab focus navigation
+// until v's segment owns focus. Activation after this proves a keyboard-focusable control,
+// not just a clickable one.
+func tabToSegment(t *testing.T, p *Page, c *choice, v string) *gtk.ToggleButton {
+	t.Helper()
+	target := segment(t, c, v)
+	if len(c.buttons) == 0 || !c.buttons[0].GrabFocus() {
+		t.Fatalf("the first choice segment did not take focus before Tab")
+	}
+	for step := 0; step <= len(c.buttons); step++ {
+		if target.IsFocus() {
+			return target
+		}
+		if !p.root.ChildFocus(gtk.DirTabForward) {
+			break
+		}
+	}
+	t.Fatalf("Tab focus did not reach segment %q of %v", v, c.values)
+	return nil
+}
+
+// requireApprovalWidths proves the four approval segments keep their natural widths inside
+// the narrowest page: positive, ordered, non-overlapping and not mirrored into equal sizes.
+func requireApprovalWidths(t *testing.T, p *Page, width int) {
+	t.Helper()
+	root := boundsIn(t, p, p.root)
+	widths := make(map[string]float64, len(p.approvals.buttons))
+	prevRight := 0.0
+	for i, b := range p.approvals.buttons {
+		r := boundsIn(t, p, b)
+		v := p.approvals.values[i]
+		widths[v] = r.W
+		if r.W <= 0 {
+			t.Errorf("approval segment %q is %v wide at %d", v, r.W, width)
+		}
+		if r.X < root.X-0.5 || r.X+r.W > root.X+root.W+0.5 {
+			t.Errorf("approval segment %q x range %v..%v overflows the %d-wide page %+v", v, r.X, r.X+r.W, width, root)
+		}
+		if i > 0 && r.X < prevRight-0.5 {
+			t.Errorf("approval segment %q at x %v overlaps the previous segment ending %v", v, r.X, prevRight)
+		}
+		prevRight = max(prevRight, r.X+r.W)
+	}
+	yoloW := widths[string(core.ApproveYolo)]
+	for _, v := range []string{string(core.ApproveConsequential), string(core.ApproveEverything), string(core.ApproveNothing)} {
+		if yoloW >= widths[v] {
+			t.Errorf("approval widths at %d look mirrored: yolo %v, %q %v, all %v", width, yoloW, v, widths[v], widths)
+		}
+	}
 }
 
 // segment is the button of c holding v.
