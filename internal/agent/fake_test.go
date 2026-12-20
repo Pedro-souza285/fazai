@@ -16,8 +16,10 @@ import (
 // reads real credentials.
 
 const (
-	fakeScenarioEnv = "FAZAI_FAKE_CLAUDE"
-	fakeRecordEnv   = "FAZAI_FAKE_REC"
+	fakeScenarioEnv    = "FAZAI_FAKE_CLAUDE"
+	fakeRecordEnv      = "FAZAI_FAKE_REC"
+	fakeInputRecordEnv = "FAZAI_FAKE_INPUT_REC"
+	fakeImagePayload   = "claude-image-payload-should-never-leak"
 )
 
 func TestMain(m *testing.M) {
@@ -85,6 +87,29 @@ func fakeTool(id, name string) map[string]any {
 }
 
 var fakeTools = []string{"mcp__fazai__screenshot", "mcp__fazai__click"}
+
+func fakeRecordUserInput(m map[string]any) {
+	path := os.Getenv(fakeInputRecordEnv)
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Close()
+}
+
+func fakeBasicAnswer(id string) {
+	fakeStreamText(id, "Hello ", "world")
+	fakeAssistant(id, fakeText("Hello world!"))
+	fakeResult(false, "")
+}
 
 func runFakeClaude(scenario string) {
 	if rec := os.Getenv(fakeRecordEnv); rec != "" {
@@ -189,6 +214,7 @@ func runFakeClaude(scenario string) {
 			}
 		case "user":
 			turn++
+			fakeRecordUserInput(m)
 			text := userText(m)
 			if !inited {
 				fakeInit(tools, servers, status, apiSource)
@@ -207,6 +233,27 @@ func runFakeClaude(scenario string) {
 				fakeAssistant(id, fakeText("Looking"), fakeTool("toolu_1", "mcp__fazai__screenshot"))
 				fakeAssistant(id, fakeTool("toolu_1", "mcp__fazai__screenshot"))
 				fakeResult(false, "")
+			case "toolimage":
+				fakeStreamText(id, "Looking")
+				fakeAssistant(id, fakeText("Looking"), fakeTool("toolu_1", "mcp__fazai__screenshot"))
+				fakeEmit(map[string]any{"type": "user", "parent_tool_use_id": nil, "message": map[string]any{
+					"role": "user",
+					"content": []map[string]any{{
+						"type": "tool_result", "tool_use_id": "toolu_1",
+						"content": []map[string]any{{
+							"type":   "image",
+							"source": map[string]any{"type": "base64", "media_type": "image/png", "data": fakeImagePayload},
+						}},
+					}},
+				}})
+				fakeAssistant(id, fakeTool("toolu_1", "mcp__fazai__screenshot"))
+				fakeResult(false, "")
+			case "basiclose":
+				if turn == 1 {
+					fakeBasicAnswer(id)
+				} else {
+					os.Exit(3)
+				}
 			case "resultexit":
 				// More deltas than any inbound queue holds, the terminal result last, then
 				// an immediate exit: only an orderly drain delivers the result.
@@ -309,9 +356,7 @@ func runFakeClaude(scenario string) {
 				fakeAssistant(id, fakeText(strings.Join(got, "|")))
 				fakeResult(false, "")
 			default: // basic, flood, builtin, notools, othermcp
-				fakeStreamText(id, "Hello ", "world")
-				fakeAssistant(id, fakeText("Hello world!"))
-				fakeResult(false, "")
+				fakeBasicAnswer(id)
 			}
 		}
 	}

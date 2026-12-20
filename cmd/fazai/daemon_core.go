@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
+	"github.com/nathabonfim59/fazai/internal/browser"
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -68,6 +69,11 @@ type coreDeps struct {
 	// fails.
 	A11y desktop.A11y
 
+	// Browser is the extension host bridge the core owns; nil constructs the production bridge.
+	// Tests pass the exact bridge so ownership, construction-failure cleanup and Close are
+	// observable without replacing any package-global wiring.
+	Browser *browser.Bridge
+
 	// Exec configures spawned processes (run_command, launch_app, open_url, clipboard). The zero
 	// value runs real processes; tests inject a recording Runner so nothing is ever started.
 	Exec tools.Exec
@@ -116,6 +122,11 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 	// The AT-SPI backend dials the accessibility bus on its first call, so a daemon without one
 	// still starts and elements fails in plain words. buildCore owns it and closes it.
 	a11y := atspi.New(atspi.Config{Windows: nc})
+	// A cleaner that cannot prove a safe memory-only runtime leaves everything in place. Startup
+	// continues either way; the diagnostic carries no auth data or session contents.
+	if err := agent.CleanupStaleOpenCodeDirs(nil); err != nil {
+		slog.Warn("stale OpenCode session cleanup incomplete", "err", agent.SanitizeDiag(err.Error()))
+	}
 	return buildCore(ctx, coreDeps{
 		Settings:    settings,
 		Screen:      screen,
@@ -138,10 +149,11 @@ func daemonHealthCheck(ctx context.Context, kind core.AgentKind) health.Report {
 	return daemonChecker(kind).Run(ctx)
 }
 
-// daemonChecker is doctor's probe set without takeover: the daemon's own watcher reports that
-// live, and a probe would open the input devices a second time. The selected agent is chosen
-// again for every run so a settings switch never answers with the previous CLI. The accessibility
-// probe dials a connection of its own, separate from the backend the tools use.
+// daemonChecker is doctor's probe set without takeover or browser: the daemon's own watcher and
+// bridge report those live, and a takeover probe would open the input devices a second time. The
+// selected agent is chosen again for every run so a settings switch never answers with the
+// previous CLI. The accessibility probe dials a connection of its own, separate from the backend
+// the tools use.
 func daemonChecker(kind core.AgentKind) *health.Checker {
 	return &health.Checker{Probes: []health.Probe{
 		health.AgentProbe(kind),
@@ -154,10 +166,21 @@ func daemonChecker(kind core.AgentKind) *health.Checker {
 // buildCore is the one constructor of the daemon core. ctx is the daemon's lifetime; the core
 // derives its own from it and Close ends it even when the UI returned first.
 func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
-	// The core owns a closable A11y from here on: a failed construction must not leak its bus.
+	// The core owns the browser bridge and a closable A11y from here on: a failed construction
+	// must not leak either one.
+	bridge := d.Browser
+	if bridge == nil {
+		bridge = browser.New()
+	}
 	closer, _ := d.A11y.(io.Closer)
 	defer func() {
-		if err != nil && closer != nil {
+		if err == nil {
+			return
+		}
+		if cerr := bridge.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("core: closing browser bridge after construction failure: %w", cerr))
+		}
+		if closer != nil {
 			// A cleanup failure is reported next to the cause, not instead of it.
 			if cerr := closer.Close(); cerr != nil {
 				err = errors.Join(err, fmt.Errorf("core: closing accessibility after construction failure: %w", cerr))
@@ -178,6 +201,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 		Windows: d.Windows,
 		A11y:    d.A11y,
 		Overlay: overlay,
+		Browser: bridge,
 		Exec:    d.Exec,
 		// Read live so a settings change applies to the next click marker.
 		ShowOverlay: func() bool {
@@ -192,16 +216,17 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 	}
 	life, cancel := context.WithCancel(ctx)
 	ctl, err := orchestrator.New(life, orchestrator.Dependencies{
-		NewAgent:    d.NewAgent,
-		Agent:       d.Agent,
-		StartVoice:  d.Voice,
-		Tools:       reg,
-		Input:       d.Input,
-		Overlay:     overlay,
-		Store:       d.Store,
-		CheckHealth: d.CheckHealth,
-		ListModels:  d.ListModels,
-		Timing:      d.Timing,
+		NewAgent:      d.NewAgent,
+		Agent:         d.Agent,
+		StartVoice:    d.Voice,
+		Tools:         reg,
+		Input:         d.Input,
+		Overlay:       overlay,
+		Store:         d.Store,
+		CheckHealth:   d.CheckHealth,
+		BrowserStatus: bridge.Status,
+		ListModels:    d.ListModels,
+		Timing:        d.Timing,
 	}, d.Settings)
 	if err != nil {
 		cancel()
@@ -213,7 +238,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 	}
 	ctlRef.Store(ctl)
 	c := &daemonCore{
-		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel, a11y: closer,
+		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel, a11y: closer, browser: bridge,
 		retry: d.WatcherRetry, faultEvery: d.FaultEvery, closeTimeout: d.CloseTimeout,
 	}
 	if c.retry <= 0 {
@@ -232,6 +257,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 type daemonCore struct {
 	ctl     *orchestrator.Controller
 	watcher watcher
+	browser *browser.Bridge
 
 	life   context.Context // ends at Close or when the daemon's context ends
 	cancel context.CancelFunc
@@ -377,8 +403,12 @@ func (c *daemonCore) Close() error {
 	case <-t.C:
 		errs = append(errs, errors.New("core: background work did not stop in time"))
 	}
-	// Last: the controller has ended its calls, so nothing is mid-way through the bus. Closing it
-	// also interrupts an accessibility call that is stuck.
+	// The controller and background work have stopped, so tool cleanup no longer needs the
+	// bridge. Close it before the accessibility bus, which stays last because closing it can
+	// interrupt a stuck bus call owned by tool cleanup.
+	if err := c.browser.Close(); err != nil {
+		errs = append(errs, fmt.Errorf("core: closing browser bridge: %w", err))
+	}
 	if c.a11y != nil {
 		if err := c.a11y.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("core: closing accessibility: %w", err))
@@ -387,10 +417,11 @@ func (c *daemonCore) Close() error {
 	return errors.Join(errs...)
 }
 
-// Register adds the private methods `fazai mcp` calls. The controller checks the session
-// capability and request id of every call: the socket is same-user only, and nothing here grants
-// a client more than that capability.
+// Register adds the core's private socket methods: the browser host bridge and the tool methods
+// `fazai mcp` calls. The controller checks the session capability and request id of every tool
+// call: the socket is same-user only, and nothing here grants a client more than that capability.
 func (c *daemonCore) Register(srv *ipc.Server) {
+	c.browser.Register(srv)
 	srv.Handle("tools.list", func(context.Context, json.RawMessage) (any, error) {
 		ts := c.ctl.ListTools()
 		if ts == nil {

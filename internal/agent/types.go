@@ -38,6 +38,10 @@ type Options struct {
 	// Continuity is the conversation so far as text only, replayed into the first user message of
 	// a replacement process after the previous one was lost or killed.
 	Continuity []Entry
+	// KnownTools is the daemon registry's exact bare fazai tool inventory. OpenCode requires it
+	// because ACP reports no MCP tool catalog; other backends ignore it. Names are canonicalized
+	// to mcp__fazai__<name> only after validation.
+	KnownTools []string
 	// OnInit runs synchronously on the stream reader once init verified the tool allowlist and
 	// before any later message (so before any tool call) is admitted. An error kills the session.
 	OnInit func(Init) error
@@ -86,9 +90,10 @@ type Event interface {
 type Init struct {
 	SessionID string
 	Model     string
-	// Tools is the full tool list Claude reported: verified non-empty and mcp__fazai__* only.
+	// Tools is the backend's verified admitted tool list: non-empty and mcp__fazai__* only.
+	// Claude and Codex report it over init; OpenCode derives it from the daemon's exact KnownTools.
 	Tools []string
-	// Capabilities are the MCP server names reported by Claude; verified to be exactly fazai.
+	// Capabilities are the MCP server names verified to be exactly fazai for the session.
 	Capabilities   []string
 	PermissionMode string
 }
@@ -179,6 +184,23 @@ func (e *ModelUnavailableError) Error() string {
 func (e *ModelUnavailableError) Unwrap() error { return e.Err }
 
 func (e *ModelUnavailableError) Is(target error) bool { return target == ErrModelUnavailable }
+
+// joinModelRetryCleanupError joins a startup failure with the proof that its process/group and
+// private root are gone. If that proof is absent, a stale model is no longer safe to retry in a
+// fresh process: keep only its sanitized text as an ordinary error while preserving the actual
+// cleanup error identity for the caller. Non-model startup failures keep their existing identity.
+func joinModelRetryCleanupError(err, cleanupErr error) error {
+	if cleanupErr == nil {
+		return err
+	}
+	if err == nil {
+		return cleanupErr
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		err = errors.New(err.Error())
+	}
+	return errors.Join(err, cleanupErr)
+}
 
 // TurnError is a terminal Claude result that reports failure (not cancellation). The Session
 // stays usable unless it is also spent.

@@ -1235,39 +1235,78 @@ func TestRPCNoSignalAfterReap(t *testing.T) {
 }
 
 func TestRPCGroupKillFailurePropagates(t *testing.T) {
-	var cleanups atomic.Int32
-	var kills atomic.Int32
-	launch := rpcTestLaunch(t, "echo", &cleanups)
-	p, err := startRPCProcessWithKill(context.Background(), launch, func(pid int) error {
-		kills.Add(1)
-		return syscall.EPERM
-	})
-	if err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	t.Cleanup(func() { _ = p.Close() })
-	p.kill() // fake group signal fails; closing stdin lets the echo child exit on its own
-	waitRPCDone(t, p, 5*time.Second)
-	if got := cleanups.Load(); got != 1 {
-		t.Fatalf("cleanup ran %d times", got)
-	}
-	if got := kills.Load(); got < 2 {
-		t.Fatalf("fake group kill called %d times, want both kill() and waitLoop straggler paths", got)
-	}
-	_, err = recvRPCTimeout(t, p, time.Second)
-	if !errors.Is(err, ErrClosed) || !errors.Is(err, errRPCClosed) {
-		t.Fatalf("recv error = %v, want ErrClosed+errRPCClosed", err)
-	}
-	var ke *tools.GroupKillError
-	if !errors.As(err, &ke) || !errors.Is(err, syscall.EPERM) {
-		t.Fatalf("recv error = %v, want *tools.GroupKillError wrapping EPERM", err)
-	}
-	if !strings.Contains(err.Error(), "signal agent process group") {
-		t.Fatalf("recv error is not a bounded structured cause: %v", err)
-	}
-	closeErr := p.Close()
-	if closeErr == nil || !errors.As(closeErr, &ke) || !errors.Is(closeErr, syscall.EPERM) {
-		t.Fatalf("Close error = %v, want *tools.GroupKillError wrapping EPERM", closeErr)
+	for _, tc := range []struct {
+		name       string
+		afterFirst error
+	}{
+		{"persistent EPERM", syscall.EPERM},
+		{"first EPERM then ESRCH", syscall.ESRCH},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cleanups atomic.Int32
+			var kills atomic.Int32
+			launch := rpcTestLaunch(t, "sleeper", &cleanups)
+			p, err := startRPCProcessWithKill(context.Background(), launch, func(pid int) error {
+				if kills.Add(1) == 1 {
+					return syscall.EPERM
+				}
+				return tc.afterFirst
+			})
+			if err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			pidfd := -1
+			t.Cleanup(func() {
+				// Even when a broken fallback leaves the sleeper alive, cleanup uses only the owned
+				// pidfd handle, never the numeric pid.
+				if pidfd >= 0 {
+					_ = unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0)
+					unix.Close(pidfd)
+				} else {
+					_ = p.cmd.Process.Kill()
+				}
+				_ = p.Close()
+			})
+			pidfd, err = unix.PidfdOpen(p.cmd.Process.Pid, 0)
+			if err != nil {
+				t.Fatalf("open leader pidfd: %v", err)
+			}
+
+			// The sleeper ignores stdin EOF, so only the direct leader fallback can reap it promptly.
+			p.kill()
+			waitRPCDone(t, p, 2*time.Second)
+			if rpcPidfdAlive(pidfd, 100*time.Millisecond) {
+				t.Fatal("leader is still running after Done reported it reaped")
+			}
+			if got := cleanups.Load(); got != 1 {
+				t.Fatalf("cleanup ran %d times", got)
+			}
+			if got := kills.Load(); got < 2 {
+				t.Fatalf("fake group kill called %d times, want both kill() and waitLoop straggler paths", got)
+			}
+			_, err = recvRPCTimeout(t, p, time.Second)
+			if !errors.Is(err, ErrClosed) || !errors.Is(err, errRPCClosed) {
+				t.Fatalf("recv error = %v, want ErrClosed+errRPCClosed", err)
+			}
+			var ke *tools.GroupKillError
+			if !errors.As(err, &ke) || !errors.Is(err, syscall.EPERM) {
+				t.Fatalf("recv error = %v, want *tools.GroupKillError wrapping EPERM", err)
+			}
+			if !strings.Contains(err.Error(), "signal agent process group") || !strings.Contains(err.Error(), "operation not permitted") {
+				t.Fatalf("recv error does not preserve the original group-signal cause: %v", err)
+			}
+			closeErr := p.Close()
+			if closeErr == nil || !errors.As(closeErr, &ke) || !errors.Is(closeErr, syscall.EPERM) ||
+				!strings.Contains(closeErr.Error(), "operation not permitted") {
+				t.Fatalf("Close error = %v, want *tools.GroupKillError preserving EPERM", closeErr)
+			}
+
+			afterReap := kills.Load()
+			p.kill()
+			if got := kills.Load(); got != afterReap {
+				t.Fatalf("post-reap kill signalled the numeric group id: calls %d, want %d", got, afterReap)
+			}
+		})
 	}
 }
 

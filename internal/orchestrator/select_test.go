@@ -2,25 +2,182 @@ package orchestrator
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
-func TestStartAgentDispatchFailsClosedUntilAdaptersLand(t *testing.T) {
-	for _, kind := range []core.AgentKind{core.AgentCodex, core.AgentOpenCode} {
-		_, err := StartAgent(context.Background(), agent.Options{Kind: kind})
-		want := string(kind) + " isn't available yet"
-		if err == nil || err.Error() != want {
-			t.Errorf("%s err = %v, want %q", kind, err, want)
+func dispatchFailureOptions(kind core.AgentKind, executable string) agent.Options {
+	return agent.Options{
+		Kind:              kind,
+		Executable:        executable,
+		Socket:            "/run/fazai-dispatch.sock",
+		SessionCapability: "dispatch-capability",
+		Model:             "provider/vision-model",
+		Effort:            "high",
+		KnownTools:        []string{"screenshot", "click"},
+	}
+}
+
+func dispatchMemoryRoot(t *testing.T) string {
+	t.Helper()
+	for _, candidate := range []string{os.Getenv("XDG_RUNTIME_DIR"), "/dev/shm"} {
+		if candidate == "" || !filepath.IsAbs(candidate) {
+			continue
+		}
+		var fs unix.Statfs_t
+		if err := unix.Statfs(candidate, &fs); err != nil {
+			continue
+		}
+		if fs.Type != unix.TMPFS_MAGIC && fs.Type != unix.RAMFS_MAGIC {
+			continue
+		}
+		root, err := os.MkdirTemp(candidate, "fazai-dispatch-test-")
+		if err != nil {
+			continue
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			_ = os.RemoveAll(root)
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		return root
+	}
+	t.Skip("no tmpfs/ramfs directory is available for constructor dispatch tests")
+	return ""
+}
+
+func dispatchMissingExecutableOptions(t *testing.T, kind core.AgentKind, name string) (agent.Options, string) {
+	t.Helper()
+	root := t.TempDir()
+	executable := filepath.Join(root, "missing-"+name)
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	codexHome := filepath.Join(root, "codex-home")
+	dataHome := filepath.Join(root, "xdg-data")
+	for _, dir := range []string{home, bin, codexHome, filepath.Join(dataHome, "opencode")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
 		}
 	}
-	_, err := StartAgent(context.Background(), agent.Options{Kind: "bogus"})
+	if err := os.WriteFile(filepath.Join(codexHome, "auth.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sourceDB := filepath.Join(dataHome, "opencode", "opencode.db")
+	if err := os.WriteFile(sourceDB, []byte("dispatch fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := dispatchFailureOptions(kind, executable)
+	opts.Env = []string{
+		"PATH=" + bin,
+		"HOME=" + home,
+		"USER=fake",
+		"LANG=C.UTF-8",
+		"XDG_RUNTIME_DIR=" + dispatchMemoryRoot(t),
+		"XDG_DATA_HOME=" + dataHome,
+		"CODEX_HOME=" + codexHome,
+		"OPENCODE_DB=" + sourceDB,
+	}
+	return opts, executable
+}
+
+func TestStartAgentDispatchUsesSelectedConstructor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind core.AgentKind
+		cli  string
+	}{
+		{"empty alias normalizes to claude", "", "claude"},
+		{"claude", core.AgentClaude, "claude"},
+		{"codex", core.AgentCodex, "codex"},
+		{"opencode", core.AgentOpenCode, "opencode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, executable := dispatchMissingExecutableOptions(t, tc.kind, tc.cli)
+			sess, err := StartAgent(context.Background(), opts)
+			if sess != nil {
+				t.Fatalf("session interface is non-nil (%T); constructor failure returned a typed nil or process", sess)
+			}
+			if tc.kind == core.AgentOpenCode {
+				want := "agent: OpenCode version check did not complete"
+				if err == nil || err.Error() != want {
+					t.Fatalf("err = %v, want OpenCode's redacted missing-executable failure %q", err, want)
+				}
+				return
+			}
+			prefix := "start Claude: fork/exec "
+			if tc.kind == core.AgentCodex {
+				prefix = "start agent process: fork/exec "
+			}
+			want := prefix + executable + ":"
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "no such file or directory") {
+				t.Fatalf("err = %v, want the selected constructor's missing executable failure containing %q", err, want)
+			}
+		})
+	}
+}
+
+func TestStartAgentDispatchPassesSelectionOptionsToConstructor(t *testing.T) {
+	for _, kind := range []core.AgentKind{core.AgentClaude, core.AgentCodex, core.AgentOpenCode} {
+		t.Run(string(kind)+"/model", func(t *testing.T) {
+			executable := filepath.Join(t.TempDir(), "missing-model-"+string(kind))
+			opts := dispatchFailureOptions(kind, executable)
+			opts.Model = "bad model"
+			sess, err := StartAgent(context.Background(), opts)
+			if sess != nil {
+				t.Fatalf("session = %T; constructor failure returned a typed nil or process", sess)
+			}
+			want := `agent: invalid model "bad model"`
+			if kind == core.AgentOpenCode {
+				want = "agent: invalid OpenCode model reference"
+			}
+			if err == nil || err.Error() != want || strings.Contains(err.Error(), executable) {
+				t.Fatalf("err = %v, want constructor validation of the passed model before executable lookup %q", err, want)
+			}
+		})
+		t.Run(string(kind)+"/effort", func(t *testing.T) {
+			executable := filepath.Join(t.TempDir(), "missing-effort-"+string(kind))
+			opts := dispatchFailureOptions(kind, executable)
+			opts.Effort = "turbo"
+			sess, err := StartAgent(context.Background(), opts)
+			if sess != nil {
+				t.Fatalf("session = %T; constructor failure returned a typed nil or process", sess)
+			}
+			if err == nil || !strings.Contains(err.Error(), `invalid effort "turbo"`) || strings.Contains(err.Error(), executable) {
+				t.Fatalf("err = %v, want constructor validation of the passed effort before executable lookup", err)
+			}
+		})
+	}
+}
+
+func TestStartAgentDispatchPassesKnownToolsToOpenCode(t *testing.T) {
+	executable := filepath.Join(t.TempDir(), "missing-opencode-inventory")
+	opts := dispatchFailureOptions(core.AgentOpenCode, executable)
+	opts.KnownTools = []string{"bad name"}
+	sess, err := StartAgent(context.Background(), opts)
+	if sess != nil {
+		t.Fatalf("session = %T; constructor failure returned a typed nil or process", sess)
+	}
+	want := "agent: OpenCode local fazai tool inventory has an unsafe name"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want OpenCode KnownTools validation %q", err, want)
+	}
+}
+
+func TestStartAgentRejectsUnknownKind(t *testing.T) {
+	sess, err := StartAgent(context.Background(), agent.Options{Kind: "bogus"})
+	if sess != nil {
+		t.Fatalf("session = %T; unknown kind returned a typed nil or process", sess)
+	}
 	if err == nil || !strings.Contains(err.Error(), `agent "bogus" is not supported`) {
 		t.Fatalf("unknown agent err = %v", err)
 	}

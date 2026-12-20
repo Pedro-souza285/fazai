@@ -48,13 +48,20 @@ func defaultRPCKillGroup(pid int) error {
 }
 
 // rpcKillProcessGroup kills the whole group led by pid. A group that is already gone (ESRCH) is
-// expected; any other failure is a structured cause because the process may still be running.
-func rpcKillProcessGroup(killGroup func(int) error, pid int) error {
+// expected; any other failure is a structured cause because group members may still be running.
+// The caller holds killMu before reapStarted, so the leader is still owned and unreaped and can
+// be killed through its Process handle without naming a reusable numeric pid.
+func rpcKillProcessGroup(killGroup func(int) error, process *os.Process) error {
+	pid := process.Pid
 	err := killGroup(pid)
 	if err == nil || errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
-	return &tools.GroupKillError{Err: fmt.Errorf("signal agent process group %d: %w", pid, err)}
+	cause := fmt.Errorf("signal agent process group %d: %w", pid, err)
+	if kerr := process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) {
+		cause = errors.Join(cause, fmt.Errorf("kill agent process leader %d: %w", pid, kerr))
+	}
+	return &tools.GroupKillError{Err: cause}
 }
 
 type rpcError struct {
@@ -245,13 +252,13 @@ func (p *rpcProcess) Spent() bool {
 	}
 }
 
-func (p *rpcProcess) signalGroup() error {
+func (p *rpcProcess) signalGroup() {
 	p.killMu.Lock()
 	defer p.killMu.Unlock()
 	if p.reapStarted {
-		return nil
+		return
 	}
-	return rpcKillProcessGroup(p.killGroup, p.cmd.Process.Pid)
+	p.recordKillErr(rpcKillProcessGroup(p.killGroup, p.cmd.Process))
 }
 
 func (p *rpcProcess) recordKillErr(err error) {
@@ -272,8 +279,7 @@ func (p *rpcProcess) kill() {
 	p.forced = true
 	p.mu.Unlock()
 	p.closeStop()
-	err := p.signalGroup()
-	p.recordKillErr(err)
+	p.signalGroup()
 	p.stdin.Close()
 }
 
@@ -356,12 +362,12 @@ func (p *rpcProcess) waitLoop(outR *os.File) {
 	var groupErr error
 	if werr == nil {
 		// The leader is a zombie or gone but not yet reaped: its pid is still ours.
-		groupErr = rpcKillProcessGroup(p.killGroup, pid)
+		groupErr = rpcKillProcessGroup(p.killGroup, p.cmd.Process)
 	}
+	p.recordKillErr(groupErr)
 	// From here on the pid may be reused: never signal the group again.
 	p.reapStarted = true
 	p.killMu.Unlock()
-	p.recordKillErr(groupErr)
 	if werr != nil {
 		// Ownership of the group is unproven (ECHILD or worse), so only the process we still
 		// hold a handle on is killed, never the group id.

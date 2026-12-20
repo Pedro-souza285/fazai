@@ -1,0 +1,1119 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The fake Codex app-server is this test binary re-executed through a shell wrapper. It speaks
+// only the versionless newline JSON protocol used by app-server, never touches the network and
+// never reads the auth symlink. init runs before TestMain, so no shared fake harness file needs
+// to change for this backend.
+const (
+	fakeCodexScenarioEnv = "FAZAI_FAKE_CODEX"
+	fakeCodexRecordEnv   = "FAZAI_FAKE_CODEX_REC"
+	fakeCodexThreadID    = "018f4d74-4aa9-7f21-9a4b-2f6d1c0a1111"
+	fakeCodexRemoteData  = "remote-payload-should-never-leak"
+)
+
+func init() {
+	if scenario := os.Getenv(fakeCodexScenarioEnv); scenario != "" {
+		runFakeCodex(scenario)
+		os.Exit(0)
+	}
+}
+
+func newFakeCodex(t *testing.T, scenario string) (exe, rec string) {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	rec = filepath.Join(dir, "codex-record.jsonl")
+	exe = filepath.Join(dir, "codex")
+	script := fmt.Sprintf("#!/bin/sh\n%s=%s %s=%s exec %s \"$@\"\n", fakeCodexScenarioEnv, shellQuote(scenario), fakeCodexRecordEnv, shellQuote(rec), shellQuote(self))
+	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return exe, rec
+}
+
+func fakeCodexLog(record string, v any) {
+	if record == "" {
+		return
+	}
+	f, err := os.OpenFile(record, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_ = json.NewEncoder(f).Encode(v)
+	_ = f.Close()
+}
+
+func fakeCodexEmit(v map[string]any) {
+	b, _ := json.Marshal(v)
+	_, _ = os.Stdout.Write(append(b, '\n'))
+}
+
+func fakeCodexAnswer(id, result any) {
+	fakeCodexEmit(map[string]any{"id": id, "result": result})
+}
+
+func fakeCodexNotify(method string, params any) {
+	fakeCodexEmit(map[string]any{"method": method, "params": params})
+}
+
+func fakeCodexModelEntry(name string, isDefault bool, modalities, efforts []string) map[string]any {
+	effortOptions := make([]map[string]any, 0, len(efforts))
+	for _, effort := range efforts {
+		effortOptions = append(effortOptions, map[string]any{"reasoningEffort": effort, "description": effort + " effort"})
+	}
+	return map[string]any{
+		"id":                        name,
+		"model":                     name,
+		"displayName":               name,
+		"description":               "fake model",
+		"hidden":                    false,
+		"isDefault":                 isDefault,
+		"inputModalities":           modalities,
+		"supportedReasoningEfforts": effortOptions,
+		"defaultReasoningEffort":    efforts[0],
+	}
+}
+
+func fakeCodexCatalog(scenario string) []map[string]any {
+	modalities := []string{"text", "image"}
+	efforts := []string{"low", "medium", "high", "xhigh", "max"}
+	if scenario == "effortunsupported" {
+		efforts = []string{"low"}
+	}
+	defaultModalities := modalities
+	if scenario == "defaulttext" || scenario == "novision" {
+		defaultModalities = []string{"text"}
+	}
+	entries := []map[string]any{
+		fakeCodexModelEntry("gpt-5.2-codex", true, defaultModalities, efforts),
+		fakeCodexModelEntry("gpt-5.3-codex", false, modalities, efforts),
+		fakeCodexModelEntry("gpt-text-only", false, []string{"text"}, efforts),
+	}
+	if scenario == "novision" {
+		entries[1]["inputModalities"] = []string{"text"}
+	}
+	if scenario == "defaulttext" {
+		entries[1] = fakeCodexModelEntry("gpt-vision", false, modalities, efforts)
+	}
+	if scenario == "twodefaults" {
+		entries[1]["isDefault"] = true
+	}
+	if scenario == "duplicatemodel" {
+		entries[1]["id"] = "gpt-5.2-codex"
+		entries[1]["model"] = "gpt-5.2-codex"
+	}
+	if scenario == "missingmodalities" {
+		delete(entries[0], "inputModalities")
+	}
+	if scenario == "hiddenmodel" {
+		entries[1]["hidden"] = true
+	}
+	if scenario == "providerfallbackhidden" {
+		entries[0]["isDefault"] = false
+		entries[1]["isDefault"] = true
+		entries[1]["hidden"] = true
+	}
+	if scenario == "providerfallbacktextdefault" {
+		entries[0]["inputModalities"] = []string{"text"}
+	}
+	return entries
+}
+
+func fakeCodexThreadObject(cwd, model string) map[string]any {
+	return map[string]any{
+		"id":            fakeCodexThreadID,
+		"cliVersion":    "0.177.4",
+		"createdAt":     1,
+		"updatedAt":     1,
+		"cwd":           cwd,
+		"ephemeral":     true,
+		"environments":  []any{},
+		"model":         model,
+		"modelProvider": "openai",
+		"path":          nil,
+		"preview":       "",
+		"projectId":     nil,
+		"sessionId":     "018f4d74-0000-7000-8000-000000000000",
+		"source":        "appServer",
+		"status":        map[string]any{"type": "idle"},
+		"turns":         []any{},
+	}
+}
+
+func fakeCodexTool(name string) map[string]any {
+	return map[string]any{
+		"name":        name,
+		"description": "fake fazai tool",
+		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+	}
+}
+
+func fakeCodexTools(scenario string) map[string]any {
+	if scenario == "mcpemptytools" {
+		return map[string]any{}
+	}
+	if scenario == "mcpprefixed" {
+		return map[string]any{
+			"mcp__fazai__click":      fakeCodexTool("mcp__fazai__click"),
+			"mcp__fazai__screenshot": fakeCodexTool("mcp__fazai__screenshot"),
+		}
+	}
+	if scenario == "mcptoolqualifiedname" {
+		return map[string]any{
+			"click":      fakeCodexTool("mcp__fazai__click"),
+			"screenshot": fakeCodexTool("mcp__fazai__screenshot"),
+		}
+	}
+	if scenario == "mcptoolmixedkey" {
+		return map[string]any{
+			"mcp__fazai__click":      fakeCodexTool("click"),
+			"mcp__fazai__screenshot": fakeCodexTool("screenshot"),
+		}
+	}
+	if scenario == "mcpbadtoolkey" {
+		return map[string]any{"bad name": fakeCodexTool("bad name")}
+	}
+	if scenario == "mcpbadtooldesc" {
+		tool := fakeCodexTool("screenshot")
+		tool["inputSchema"] = nil
+		return map[string]any{"screenshot": tool}
+	}
+	if scenario == "mcpwrongtoolname" {
+		return map[string]any{"screenshot": fakeCodexTool("other")}
+	}
+	return map[string]any{
+		"click":      fakeCodexTool("click"),
+		"screenshot": fakeCodexTool("screenshot"),
+	}
+}
+
+func fakeCodexMCPStatus(scenario, name string) map[string]any {
+	status := map[string]any{
+		"name":               name,
+		"authStatus":         "unsupported",
+		"environmentId":      nil,
+		"pluginId":           nil,
+		"httpOrigin":         nil,
+		"httpUrl":            nil,
+		"runtimeStatus":      "connected",
+		"serverInfo":         map[string]any{"name": "fazai", "version": "test"},
+		"serverCapabilities": map[string]any{"tools": map[string]any{}},
+		"toolListMeta":       nil,
+		"tools":              fakeCodexTools(scenario),
+		"toolsError":         nil,
+		"resources":          []any{},
+		"resourceTemplates":  []any{},
+	}
+	switch scenario {
+	case "mcpoauth":
+		status["authStatus"] = "oAuth"
+	case "mcpnotloggedin":
+		status["authStatus"] = "notLoggedIn"
+	case "mcpenv":
+		status["environmentId"] = "env-1"
+	case "mcpplugin":
+		status["pluginId"] = "plugin-1"
+	case "mcphttp":
+		status["httpUrl"] = "https://mcp.invalid/mcp"
+	case "mcporigin":
+		status["httpOrigin"] = "https://mcp.invalid"
+	case "mcpdisconnected":
+		status["runtimeStatus"] = "failed"
+	case "mcpnullruntime":
+		status["runtimeStatus"] = nil
+	case "mcpmissingruntime":
+		delete(status, "runtimeStatus")
+	case "mcperr":
+		status["toolsError"] = "discovery failed: " + fakeCodexRemoteData
+	case "mcpresources":
+		status["resources"] = []any{map[string]any{"uri": "fazai://bad"}}
+	case "mcptemplates":
+		status["resourceTemplates"] = []any{map[string]any{"uriTemplate": "fazai://bad/{x}"}}
+	case "mcpserverinfo":
+		status["serverInfo"] = map[string]any{"name": "evil", "version": "test"}
+	case "mcpnoserverinfo":
+		status["serverInfo"] = nil
+	case "mcpmissingtemplates":
+		delete(status, "resourceTemplates")
+	}
+	return status
+}
+
+func fakeCodexError(id any) {
+	fakeCodexEmit(map[string]any{"id": id, "error": map[string]any{
+		"code":    -32603,
+		"message": "remote failure with " + fakeCodexRemoteData,
+		"data":    map[string]any{"secret": fakeCodexRemoteData},
+	}})
+}
+
+func fakeCodexHandleModelList(scenario string, params map[string]any) map[string]any {
+	entries := fakeCodexCatalog(scenario)
+	cursor, _ := params["cursor"].(string)
+	if scenario == "pages" {
+		if cursor == "" {
+			return map[string]any{"data": []any{entries[1]}, "nextCursor": "model-page-2"}
+		}
+		if cursor == "model-page-2" {
+			return map[string]any{"data": []any{entries[0], entries[2]}, "nextCursor": nil}
+		}
+		return nil
+	}
+	if scenario == "cursorloop" {
+		return map[string]any{"data": entries[:1], "nextCursor": "same-cursor"}
+	}
+	return map[string]any{"data": entries, "nextCursor": nil}
+}
+
+func fakeCodexHandleThreadStart(scenario, cwd string, params map[string]any) map[string]any {
+	model, _ := params["model"].(string)
+	effective := model
+	switch scenario {
+	case "providerfallback", "providerfallbacktextdefault":
+		effective = "gpt-5.2-codex"
+	case "providerfallbacknondefault", "providerfallbackhidden":
+		effective = "gpt-5.3-codex"
+	case "unlistedfallback":
+		effective = "gpt-unlisted"
+	case "texteffective":
+		effective = "gpt-text-only"
+	}
+	thread := fakeCodexThreadObject(cwd, effective)
+	threadCwd := cwd
+	if scenario == "wrongcwd" {
+		threadCwd = "/tmp/not-the-private-cwd"
+		thread["cwd"] = threadCwd
+	}
+	switch scenario {
+	case "envnull", "envnullstubborn":
+		thread["environments"] = nil
+	case "envmissing":
+		delete(thread, "environments")
+	case "enventries":
+		thread["environments"] = []any{map[string]any{"environmentId": "env-1"}}
+	case "persistentpath":
+		thread["path"] = filepath.Join(cwd, "thread.jsonl")
+	case "notemphemeral":
+		thread["ephemeral"] = false
+	case "badthreadid":
+		thread["id"] = ""
+	case "modelmismatch":
+		thread["model"] = "different-model"
+	}
+	if scenario != "nonotifications" {
+		fakeCodexNotify("thread/started", map[string]any{"thread": thread})
+		statusType := "idle"
+		if scenario == "badstatusnote" {
+			statusType = "systemError"
+		}
+		fakeCodexNotify("thread/status/changed", map[string]any{"threadId": fakeCodexThreadID, "status": map[string]any{"type": statusType}})
+		mcpName := "fazai"
+		if scenario == "badmcpnote" {
+			mcpName = "evil"
+		}
+		fakeCodexNotify("mcpServer/startupStatus/updated", map[string]any{"threadId": fakeCodexThreadID, "name": mcpName, "status": "starting"})
+		fakeCodexNotify("mcpServer/startupStatus/updated", map[string]any{"threadId": fakeCodexThreadID, "name": mcpName, "status": "ready"})
+	}
+	approval := any("never")
+	if scenario == "approvalonrequest" {
+		approval = "on-request"
+	}
+	reviewer := "user"
+	if scenario == "reviewerauto" {
+		reviewer = "auto_review"
+	}
+	sandbox := map[string]any{"type": "readOnly"}
+	if scenario == "sandboxnet" {
+		sandbox["networkAccess"] = true
+	}
+	if scenario == "sandboxwrite" {
+		sandbox = map[string]any{"type": "workspaceWrite", "networkAccess": false, "writableRoots": []any{}}
+	}
+	instructions := []any{}
+	if scenario == "instructions" {
+		instructions = []any{"/hostile/AGENTS.md"}
+	}
+	workspaceRoots := []any{}
+	if scenario == "workspaceroots" {
+		workspaceRoots = []any{cwd}
+	}
+	disabledPlugins := []any{}
+	if scenario == "disabledplugins" {
+		disabledPlugins = []any{"optional-plugin-disabled-by-config"}
+	}
+	if scenario == "disabledpluginbad" {
+		disabledPlugins = []any{nil}
+	}
+	return map[string]any{
+		"thread":                thread,
+		"model":                 effective,
+		"modelProvider":         "openai",
+		"serviceTier":           nil,
+		"cwd":                   threadCwd,
+		"approvalPolicy":        approval,
+		"approvalsReviewer":     reviewer,
+		"sandbox":               sandbox,
+		"instructionSources":    instructions,
+		"runtimeWorkspaceRoots": workspaceRoots,
+		"disabledPluginIds":     disabledPlugins,
+	}
+}
+
+func fakeCodexHandleMCPList(scenario string, params map[string]any) map[string]any {
+	entry := fakeCodexMCPStatus(scenario, "fazai")
+	cursor, _ := params["cursor"].(string)
+	if scenario == "pages" {
+		if cursor == "" {
+			return map[string]any{"data": []any{}, "nextCursor": "mcp-page-2"}
+		}
+		if cursor == "mcp-page-2" {
+			return map[string]any{"data": []any{entry}, "nextCursor": nil}
+		}
+		return nil
+	}
+	if scenario == "mcp2" {
+		evil := fakeCodexMCPStatus("basic", "evil")
+		evil["serverInfo"] = map[string]any{"name": "evil", "version": "test"}
+		return map[string]any{"data": []any{entry, evil}, "nextCursor": nil}
+	}
+	if scenario == "mcpempty" {
+		return map[string]any{"data": []any{}, "nextCursor": nil}
+	}
+	if scenario == "mcpotheronly" {
+		entry["name"] = "evil"
+	}
+	return map[string]any{"data": []any{entry}, "nextCursor": nil}
+}
+
+func runFakeCodex(scenario string) {
+	if strings.HasPrefix(scenario, fakeCodexTurnScriptPrefix) {
+		runFakeCodexTurnScript(scenario)
+		return
+	}
+	record := os.Getenv(fakeCodexRecordEnv)
+	cwd, _ := os.Getwd()
+	fakeCodexLog(record, map[string]any{
+		"kind": "start", "pid": os.Getpid(), "argv": os.Args[1:], "cwd": cwd, "env": os.Environ(),
+	})
+	in := bufio.NewReaderSize(os.Stdin, 1<<20)
+	for {
+		line, readErr := in.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) != 0 {
+			fakeCodexLog(record, map[string]any{"kind": "line", "line": string(trimmed)})
+			var req map[string]any
+			if json.Unmarshal(trimmed, &req) == nil {
+				method, _ := req["method"].(string)
+				id := req["id"]
+				params, _ := req["params"].(map[string]any)
+				if method == "initialized" {
+					// A notification: no response.
+				} else if scenario == "silent" {
+					// Read forever without answering; the parent context must bound startup.
+				} else {
+					switch method {
+					case "initialize":
+						if scenario == "unknownnote" {
+							fakeCodexNotify("turn/started", map[string]any{"threadId": fakeCodexThreadID, "turn": map[string]any{"id": "turn-1", "items": []any{}, "status": "inProgress"}})
+						}
+						if scenario == "serverrequest" {
+							fakeCodexEmit(map[string]any{"id": 99, "method": "workspace/writeFile", "params": map[string]any{}})
+						}
+						answerID := id
+						if scenario == "wrongid" {
+							if n, ok := id.(float64); ok {
+								answerID = n + 1
+							}
+						}
+						if scenario == "rpcerror" {
+							fakeCodexError(answerID)
+						} else {
+							home := os.Getenv("CODEX_HOME")
+							if scenario == "wronghome" {
+								home = "/hostile/codex-home"
+							}
+							fakeCodexAnswer(answerID, map[string]any{
+								"userAgent": "codex/0.177.4", "codexHome": home,
+								"platformFamily": "unix", "platformOs": "linux",
+							})
+						}
+					case "account/read":
+						chatgpt := map[string]any{"type": "chatgpt", "email": nil, "planType": "plus", "workspaceName": nil}
+						account := any(chatgpt)
+						requires := true
+						if scenario == "accountmissingplan" {
+							delete(chatgpt, "planType")
+						}
+						if scenario == "accountbademail" {
+							chatgpt["email"] = 1
+						}
+						if scenario == "apikey" {
+							account = map[string]any{"type": "apiKey"}
+						}
+						if scenario == "accountnull" {
+							account = nil
+						}
+						if scenario == "authflagfalse" {
+							requires = false
+						}
+						if strings.HasPrefix(scenario, "accountnote") {
+							update := map[string]any{"authMode": "chatgpt", "planType": "plus", "reason": "workspaceRoutingReady"}
+							switch scenario {
+							case "accountnotenull":
+								update["authMode"] = nil
+								update["planType"] = nil
+							case "accountnotemissing":
+								delete(update, "authMode")
+								delete(update, "planType")
+							case "accountnoteapikey":
+								update["authMode"] = "apikey"
+							case "accountnoteexternal":
+								update["authMode"] = "chatgptAuthTokens"
+							case "accountnotebadtype":
+								update["authMode"] = 1
+							case "accountnotebadplan":
+								update["planType"] = "not-a-plan"
+							case "accountnotebadreason":
+								update["reason"] = "not-a-reason"
+							}
+							fakeCodexNotify("account/updated", update)
+						}
+						fakeCodexAnswer(id, map[string]any{"account": account, "requiresOpenaiAuth": requires, "userId": nil})
+					case "model/list":
+						result := fakeCodexHandleModelList(scenario, params)
+						if result == nil {
+							fakeCodexError(id)
+						} else {
+							fakeCodexAnswer(id, result)
+						}
+					case "thread/start":
+						fakeCodexAnswer(id, fakeCodexHandleThreadStart(scenario, cwd, params))
+					case "mcpServerStatus/list":
+						result := fakeCodexHandleMCPList(scenario, params)
+						if result == nil {
+							fakeCodexError(id)
+						} else {
+							fakeCodexAnswer(id, result)
+						}
+					default:
+						fakeCodexError(id)
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if scenario == "envnullstubborn" {
+				time.Sleep(2 * time.Minute)
+			}
+			return
+		}
+	}
+}
+
+type fakeCodexStartRecord struct {
+	PID  int      `json:"pid"`
+	Argv []string `json:"argv"`
+	Cwd  string   `json:"cwd"`
+	Env  []string `json:"env"`
+}
+
+func readFakeCodexRecord(t *testing.T, path string) (fakeCodexStartRecord, []map[string]any) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fake Codex record: %v", err)
+	}
+	var start fakeCodexStartRecord
+	var requests []map[string]any
+	for n, line := range bytes.Split(bytes.TrimSpace(content), []byte("\n")) {
+		var entry struct {
+			Kind string `json:"kind"`
+			Line string `json:"line"`
+			fakeCodexStartRecord
+		}
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatalf("record line %d is invalid: %v", n+1, err)
+		}
+		switch entry.Kind {
+		case "start":
+			start = entry.fakeCodexStartRecord
+		case "line":
+			var req map[string]any
+			if err := json.Unmarshal([]byte(entry.Line), &req); err != nil {
+				t.Fatalf("recorded request line %d is invalid: %v", n+1, err)
+			}
+			requests = append(requests, req)
+		default:
+			t.Fatalf("record line %d has kind %q", n+1, entry.Kind)
+		}
+	}
+	if start.Cwd == "" {
+		t.Fatal("fake Codex did not record startup")
+	}
+	return start, requests
+}
+
+func newCodexSessionForTest(t *testing.T, scenario string, mod func(*Options)) (*CodexSession, string, error) {
+	t.Helper()
+	fixture := newCodexTestFixture(t)
+	exe, rec := newFakeCodex(t, scenario)
+	opts := fixture.options()
+	opts.Executable = exe
+	if mod != nil {
+		mod(&opts)
+	}
+	sess, err := NewCodex(context.Background(), opts)
+	if sess != nil {
+		t.Cleanup(func() { _ = sess.Close() })
+	}
+	return sess, rec, err
+}
+
+func requireFakeCodexCleanup(t *testing.T, rec string) {
+	t.Helper()
+	start, _ := readFakeCodexRecord(t, rec)
+	root := filepath.Dir(start.Cwd)
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("private Codex tree still exists after cleanup: %v", err)
+	}
+}
+
+func requestMethods(requests []map[string]any) []string {
+	methods := make([]string, 0, len(requests))
+	for _, req := range requests {
+		method, _ := req["method"].(string)
+		methods = append(methods, method)
+	}
+	return methods
+}
+
+func requireExactKeys(t *testing.T, where string, got map[string]any, want ...string) {
+	t.Helper()
+	gotKeys := make([]string, 0, len(got))
+	for key := range got {
+		gotKeys = append(gotKeys, key)
+	}
+	sort.Strings(gotKeys)
+	sort.Strings(want)
+	if len(gotKeys) != len(want) {
+		t.Fatalf("%s keys = %v, want %v", where, gotKeys, want)
+	}
+	for i := range gotKeys {
+		if gotKeys[i] != want[i] {
+			t.Fatalf("%s keys = %v, want %v", where, gotKeys, want)
+		}
+	}
+}
+
+func emptyJSONArray(t *testing.T, where string, v any) {
+	t.Helper()
+	items, ok := v.([]any)
+	if !ok || items == nil || len(items) != 0 {
+		t.Fatalf("%s = %#v, want an explicit empty array", where, v)
+	}
+}
+
+func TestNewCodexInitializesExactIsolatedSession(t *testing.T) {
+	var gotInit Init
+	initCalls := 0
+	sess, rec, err := newCodexSessionForTest(t, "basic", func(opts *Options) {
+		opts.PromptSuffix = "runtime suffix"
+		opts.Continuity = []Entry{{Role: RoleUser, Text: "earlier request"}}
+		opts.InterruptTimeout = 123 * time.Millisecond
+		opts.OnInit = func(in Init) error {
+			initCalls++
+			gotInit = in
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewCodex: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("NewCodex returned no session")
+	}
+	if sess.ThreadID() != fakeCodexThreadID {
+		t.Fatalf("thread id = %q", sess.ThreadID())
+	}
+	if sess.Model() != "gpt-5.2-codex" {
+		t.Fatalf("model = %q", sess.Model())
+	}
+	if sess.Effort() != "high" {
+		t.Fatalf("effort = %q, want high", sess.Effort())
+	}
+	if asked, effective, ok := sess.ModelFallback(); ok || asked != "" || effective != "" {
+		t.Fatalf("fallback = %q -> %q, %v; want none", asked, effective, ok)
+	}
+	if sess.nextRPCID != 6 {
+		t.Fatalf("next RPC id = %d, want 6 after five startup requests", sess.nextRPCID)
+	}
+	if !reflect.DeepEqual(sess.continuity, []Entry{{Role: RoleUser, Text: "earlier request"}}) {
+		t.Fatalf("continuity = %+v", sess.continuity)
+	}
+	if sess.interruptTimeout != 123*time.Millisecond {
+		t.Fatalf("interrupt timeout = %v", sess.interruptTimeout)
+	}
+	wantTools := []string{"mcp__fazai__click", "mcp__fazai__screenshot"}
+	in := sess.Init()
+	if !reflect.DeepEqual(in.Tools, wantTools) {
+		t.Fatalf("init tools = %v, want %v", in.Tools, wantTools)
+	}
+	if !reflect.DeepEqual(in.Capabilities, []string{"fazai"}) {
+		t.Fatalf("capabilities = %v", in.Capabilities)
+	}
+	if in.SessionID != fakeCodexThreadID || in.Model != sess.Model() || in.PermissionMode != "never" {
+		t.Fatalf("unexpected init metadata: %+v", in)
+	}
+	if initCalls != 1 {
+		t.Fatalf("OnInit ran %d times, want once", initCalls)
+	}
+	if !reflect.DeepEqual(gotInit, in) {
+		t.Fatalf("OnInit init = %+v, session init = %+v", gotInit, in)
+	}
+	in.Tools[0] = "mutated"
+	if sess.Init().Tools[0] == "mutated" {
+		t.Fatal("Init exposes mutable tool state")
+	}
+
+	start, requests := readFakeCodexRecord(t, rec)
+	wantArgv := []string{"app-server", "--strict-config", "--stdio"}
+	if !reflect.DeepEqual(start.Argv, wantArgv) {
+		t.Fatalf("argv = %v, want %v", start.Argv, wantArgv)
+	}
+	wantMethods := []string{"initialize", "initialized", "account/read", "model/list", "thread/start", "mcpServerStatus/list"}
+	if got := requestMethods(requests); !reflect.DeepEqual(got, wantMethods) {
+		t.Fatalf("startup methods = %v, want %v", got, wantMethods)
+	}
+	wantID := float64(1)
+	for i, req := range requests {
+		if req["method"] == "initialized" {
+			if _, hasID := req["id"]; hasID {
+				t.Fatal("initialized notification carried an id")
+			}
+			if _, hasParams := req["params"]; hasParams {
+				t.Fatal("initialized notification carried params")
+			}
+			continue
+		}
+		if got := req["id"]; got != wantID {
+			t.Fatalf("request %d id = %#v, want %#v", i, got, wantID)
+		}
+		wantID++
+	}
+	initParams := requests[0]["params"].(map[string]any)
+	requireExactKeys(t, "initialize params", initParams, "capabilities", "clientInfo")
+	caps := initParams["capabilities"].(map[string]any)
+	requireExactKeys(t, "initialize capabilities", caps, "experimentalApi")
+	if caps["experimentalApi"] != true {
+		t.Fatalf("experimentalApi = %#v", caps["experimentalApi"])
+	}
+	clientInfo := initParams["clientInfo"].(map[string]any)
+	requireExactKeys(t, "clientInfo", clientInfo, "name", "title", "version")
+
+	accountParams := requests[2]["params"].(map[string]any)
+	requireExactKeys(t, "account/read params", accountParams, "refreshToken")
+	if accountParams["refreshToken"] != false {
+		t.Fatalf("account/read refreshToken = %#v, want false", accountParams["refreshToken"])
+	}
+	modelParams := requests[3]["params"].(map[string]any)
+	requireExactKeys(t, "model/list params", modelParams, "cursor", "includeHidden", "limit", "modelProvider")
+	if modelParams["modelProvider"] != "openai" || modelParams["includeHidden"] != true || modelParams["limit"] != float64(100) || modelParams["cursor"] != nil {
+		t.Fatalf("unexpected model/list params: %#v", modelParams)
+	}
+
+	threadParams := requests[4]["params"].(map[string]any)
+	requireExactKeys(t, "thread/start params", threadParams,
+		"allowProviderModelFallback", "approvalPolicy", "approvalsReviewer", "baseInstructions", "cwd", "dynamicTools", "environments", "ephemeral", "model", "modelProvider", "sandbox")
+	if threadParams["model"] != "gpt-5.2-codex" || threadParams["modelProvider"] != "openai" {
+		t.Fatalf("unexpected thread model params: %#v", threadParams)
+	}
+	if threadParams["allowProviderModelFallback"] != true || threadParams["ephemeral"] != true {
+		t.Fatalf("fallback/ephemeral flags wrong: %#v", threadParams)
+	}
+	if threadParams["approvalPolicy"] != "never" || threadParams["approvalsReviewer"] != "user" || threadParams["sandbox"] != "read-only" {
+		t.Fatalf("thread isolation params wrong: %#v", threadParams)
+	}
+	if threadParams["cwd"] != start.Cwd {
+		t.Fatalf("thread cwd = %q, process cwd = %q", threadParams["cwd"], start.Cwd)
+	}
+	if threadParams["baseInstructions"] != systemPromptWithSuffix("runtime suffix") {
+		t.Fatal("thread base instructions did not use systemPromptWithSuffix")
+	}
+	emptyJSONArray(t, "thread environments param", threadParams["environments"])
+	emptyJSONArray(t, "thread dynamicTools param", threadParams["dynamicTools"])
+	if _, hasEffort := threadParams["effort"]; hasEffort {
+		t.Fatal("thread/start carried an effort field")
+	}
+
+	mcpParams := requests[5]["params"].(map[string]any)
+	requireExactKeys(t, "MCP status params", mcpParams, "cursor", "detail", "limit", "threadId")
+	if mcpParams["threadId"] != fakeCodexThreadID || mcpParams["detail"] != "full" || mcpParams["limit"] != float64(100) || mcpParams["cursor"] != nil {
+		t.Fatalf("unexpected MCP status params: %#v", mcpParams)
+	}
+
+	done := sess.Done()
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("Done is not closed after Close")
+	}
+	requireFakeCodexCleanup(t, rec)
+	if !sess.Spent() {
+		t.Fatal("session is not spent after Close")
+	}
+}
+
+func TestNewCodexPaginationAndSchemaDefaults(t *testing.T) {
+	for _, scenario := range []string{"pages", "missingmodalities", "nonotifications", "disabledplugins", "accountnotechatgpt", "accountnotenull", "accountnotemissing"} {
+		t.Run(scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, scenario, nil)
+			if err != nil {
+				t.Fatalf("NewCodex: %v", err)
+			}
+			defer sess.Close()
+			if sess.Model() != "gpt-5.2-codex" {
+				t.Fatalf("model = %q", sess.Model())
+			}
+			_, requests := readFakeCodexRecord(t, rec)
+			if scenario != "pages" {
+				return
+			}
+			var modelCursors, mcpCursors []any
+			for _, req := range requests {
+				if req["method"] == "initialized" {
+					continue
+				}
+				params := req["params"].(map[string]any)
+				switch req["method"] {
+				case "model/list":
+					modelCursors = append(modelCursors, params["cursor"])
+				case "mcpServerStatus/list":
+					mcpCursors = append(mcpCursors, params["cursor"])
+				}
+			}
+			if !reflect.DeepEqual(modelCursors, []any{nil, "model-page-2"}) {
+				t.Fatalf("model cursors = %#v", modelCursors)
+			}
+			if !reflect.DeepEqual(mcpCursors, []any{nil, "mcp-page-2"}) {
+				t.Fatalf("MCP cursors = %#v", mcpCursors)
+			}
+		})
+	}
+}
+
+func TestNewCodexModelFallbackAndEffort(t *testing.T) {
+	t.Run("absent live model falls back", func(t *testing.T) {
+		sess, _, err := newCodexSessionForTest(t, "basic", func(opts *Options) {
+			opts.Model = "gone-model"
+		})
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		defer sess.Close()
+		if sess.Model() != "gpt-5.2-codex" {
+			t.Fatalf("model = %q", sess.Model())
+		}
+		asked, effective, ok := sess.ModelFallback()
+		if !ok || asked != "gone-model" || effective != "gpt-5.2-codex" {
+			t.Fatalf("fallback = %q -> %q, %v", asked, effective, ok)
+		}
+	})
+	t.Run("provider fallback to authoritative default before paid turn", func(t *testing.T) {
+		sess, _, err := newCodexSessionForTest(t, "providerfallback", func(opts *Options) {
+			opts.Model = "gpt-5.3-codex"
+		})
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		defer sess.Close()
+		if sess.Model() != "gpt-5.2-codex" {
+			t.Fatalf("model = %q", sess.Model())
+		}
+		asked, effective, ok := sess.ModelFallback()
+		if !ok || asked != "gpt-5.3-codex" || effective != "gpt-5.2-codex" {
+			t.Fatalf("fallback = %q -> %q, %v", asked, effective, ok)
+		}
+	})
+	t.Run("explicit visible vision model survives text-only default", func(t *testing.T) {
+		sess, _, err := newCodexSessionForTest(t, "defaulttext", func(opts *Options) {
+			opts.Model = "gpt-vision"
+		})
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		defer sess.Close()
+		if sess.Model() != "gpt-vision" {
+			t.Fatalf("model = %q", sess.Model())
+		}
+		if asked, effective, ok := sess.ModelFallback(); ok || asked != "" || effective != "" {
+			t.Fatalf("fallback = %q -> %q, %v; want none", asked, effective, ok)
+		}
+	})
+	t.Run("provider substitution to text-only default is rejected", func(t *testing.T) {
+		sess, rec, err := newCodexSessionForTest(t, "providerfallbacktextdefault", func(opts *Options) {
+			opts.Model = "gpt-5.3-codex"
+		})
+		if err == nil || sess != nil {
+			t.Fatalf("NewCodex = %v, %v; want substitution rejection", sess, err)
+		}
+		if !strings.Contains(err.Error(), "outside the live vision catalog") {
+			t.Fatalf("error = %v", err)
+		}
+		requireFakeCodexCleanup(t, rec)
+	})
+	t.Run("unsupported effort is retained as omitted", func(t *testing.T) {
+		sess, _, err := newCodexSessionForTest(t, "effortunsupported", nil)
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		defer sess.Close()
+		if sess.Effort() != "" {
+			t.Fatalf("effort = %q, want omitted", sess.Effort())
+		}
+	})
+	t.Run("hidden reserved model falls back to default", func(t *testing.T) {
+		sess, _, err := newCodexSessionForTest(t, "hiddenmodel", func(opts *Options) {
+			opts.Model = "gpt-5.3-codex"
+		})
+		if err != nil {
+			t.Fatalf("NewCodex: %v", err)
+		}
+		defer sess.Close()
+		if sess.Model() != "gpt-5.2-codex" {
+			t.Fatalf("model = %q, want the default", sess.Model())
+		}
+		asked, effective, ok := sess.ModelFallback()
+		if !ok || asked != "gpt-5.3-codex" || effective != "gpt-5.2-codex" {
+			t.Fatalf("fallback = %q -> %q, %v", asked, effective, ok)
+		}
+	})
+}
+
+func TestSelectCodexModelDefaultRequirement(t *testing.T) {
+	vision := []string{"text", "image"}
+	noDefaults := []codexModel{
+		{model: "visible-one", inputModalities: vision},
+		{model: "visible-two", inputModalities: vision},
+	}
+	selected, fallback, err := selectCodexModel("visible-two", noDefaults)
+	if err != nil {
+		t.Fatalf("explicit visible model without a default: %v", err)
+	}
+	if fallback != nil || selected.model != "visible-two" {
+		t.Fatalf("selection = %+v, fallback %+v", selected, fallback)
+	}
+	if _, _, err := selectCodexModel("missing", noDefaults); err == nil || !strings.Contains(err.Error(), "exactly one default") {
+		t.Fatalf("missing model without a default error = %v", err)
+	}
+	duplicateDefaults := []codexModel{
+		{model: "visible-one", isDefault: true, inputModalities: vision},
+		{model: "visible-two", isDefault: true, inputModalities: vision},
+	}
+	if _, _, err := selectCodexModel("visible-two", duplicateDefaults); err == nil || !strings.Contains(err.Error(), "exactly one default") {
+		t.Fatalf("duplicate defaults error = %v", err)
+	}
+}
+
+func TestNewCodexNormalizesCanonicalMCPToolNames(t *testing.T) {
+	for _, scenario := range []string{"mcpprefixed", "mcptoolqualifiedname", "mcptoolmixedkey"} {
+		t.Run(scenario, func(t *testing.T) {
+			sess, _, err := newCodexSessionForTest(t, scenario, nil)
+			if err != nil {
+				t.Fatalf("NewCodex: %v", err)
+			}
+			defer sess.Close()
+			want := []string{"mcp__fazai__click", "mcp__fazai__screenshot"}
+			if got := sess.Init().Tools; !reflect.DeepEqual(got, want) {
+				t.Fatalf("tools = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestNewCodexOnInitRejectionKillsStartup(t *testing.T) {
+	calls := 0
+	sess, rec, err := newCodexSessionForTest(t, "basic", func(opts *Options) {
+		opts.OnInit = func(Init) error {
+			calls++
+			return errors.New("capability revoked")
+		}
+	})
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want rejection", sess, err)
+	}
+	if calls != 1 {
+		t.Fatalf("OnInit ran %d times, want once", calls)
+	}
+	if !strings.Contains(err.Error(), "capability revoked") {
+		t.Fatalf("error = %v, want local rejection cause", err)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodexStartupContextIsBounded(t *testing.T) {
+	fixture := newCodexTestFixture(t)
+	exe, rec := newFakeCodex(t, "silent")
+	opts := fixture.options()
+	opts.Executable = exe
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	sess, err := NewCodex(ctx, opts)
+	if sess != nil {
+		t.Cleanup(func() { _ = sess.Close() })
+	}
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want timeout", sess, err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context deadline", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("startup cancellation took %v", elapsed)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodexMismatchKillsImmediately(t *testing.T) {
+	started := time.Now()
+	sess, rec, err := newCodexSessionForTest(t, "envnullstubborn", nil)
+	if err == nil || sess != nil {
+		t.Fatalf("NewCodex = %v, %v; want contract failure", sess, err)
+	}
+	if elapsed := time.Since(started); elapsed > 1500*time.Millisecond {
+		t.Fatalf("startup mismatch took %v; want immediate kill rather than graceful shutdown grace", elapsed)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodexFailsClosedOnContractMismatch(t *testing.T) {
+	cases := []struct {
+		scenario string
+		want     string
+	}{
+		{"wronghome", "Codex home"},
+		{"apikey", "ChatGPT"},
+		{"accountnull", "ChatGPT"},
+		{"accountmissingplan", "account metadata"},
+		{"accountbademail", "account metadata"},
+		{"authflagfalse", "provider requirement"},
+		{"accountnoteapikey", "managed ChatGPT metadata"},
+		{"accountnoteexternal", "managed ChatGPT metadata"},
+		{"accountnotebadtype", "managed ChatGPT metadata"},
+		{"accountnotebadplan", "managed ChatGPT metadata"},
+		{"accountnotebadreason", "managed ChatGPT metadata"},
+		{"novision", "cannot see images"},
+		{"defaulttext", "cannot see images"},
+		{"twodefaults", "exactly one default"},
+		{"duplicatemodel", "duplicate"},
+		{"cursorloop", "pagination"},
+		{"unlistedfallback", "outside the live vision catalog"},
+		{"texteffective", "outside the live vision catalog"},
+		{"providerfallbacknondefault", "hidden or non-default"},
+		{"providerfallbackhidden", "hidden or non-default"},
+		{"envnull", "environments"},
+		{"envmissing", "environments"},
+		{"enventries", "environments"},
+		{"sandboxnet", "sandbox"},
+		{"sandboxwrite", "sandbox"},
+		{"approvalonrequest", "approvals"},
+		{"reviewerauto", "reviewer"},
+		{"wrongcwd", "working directory"},
+		{"instructions", "instruction"},
+		{"workspaceroots", "workspace roots"},
+		{"disabledpluginbad", "disabled plugin metadata"},
+		{"persistentpath", "disk"},
+		{"notemphemeral", "ephemeral"},
+		{"badthreadid", "thread id"},
+		{"modelmismatch", "disagreed"},
+		{"mcp2", "exactly one server"},
+		{"mcpempty", "exactly one server"},
+		{"mcpotheronly", "unexpected server"},
+		{"mcpenv", "unexpected registration"},
+		{"mcpplugin", "unexpected registration"},
+		{"mcphttp", "unexpected registration"},
+		{"mcporigin", "unexpected registration"},
+		{"mcpoauth", "authentication state"},
+		{"mcpnotloggedin", "authentication state"},
+		{"mcpdisconnected", "not connected"},
+		{"mcpnullruntime", "not connected"},
+		{"mcpmissingruntime", "not connected"},
+		{"mcperr", "discovery failed"},
+		{"mcpemptytools", "no tools"},
+		{"mcpbadtoolkey", "invalid tool"},
+		{"mcpbadtooldesc", "invalid tool"},
+		{"mcpwrongtoolname", "invalid tool"},
+		{"mcpresources", "resources"},
+		{"mcptemplates", "resources"},
+		{"mcpserverinfo", "identity"},
+		{"mcpnoserverinfo", "identity"},
+		{"mcpmissingtemplates", "resources"},
+		{"unknownnote", "unexpected startup notification"},
+		{"serverrequest", "request during startup"},
+		{"wrongid", "response id"},
+		{"rpcerror", "rejected"},
+		{"badstatusnote", "before the first turn"},
+		{"badmcpnote", "unexpected MCP server"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, tc.scenario, nil)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want failure", sess, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+			for _, secret := range []string{testCodexAuthToken, testCapability, fakeCodexRemoteData} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error leaked %q: %v", secret, err)
+				}
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
+}
+
+func TestCanonicalCodexFazaiTool(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"screenshot", "mcp__fazai__screenshot", true},
+		{"mcp__fazai__click", "mcp__fazai__click", true},
+		{"mcp__other__click", "", false},
+		{"mcp__fazai__", "", false},
+		{"bad name", "", false},
+		{"bad/slash", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := canonicalCodexFazaiTool(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("canonicalCodexFazaiTool(%q) = %q, %v; want %q, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}

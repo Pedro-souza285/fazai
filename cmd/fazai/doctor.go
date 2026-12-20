@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,12 +15,14 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
 	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
 	"github.com/nathabonfim59/fazai/internal/health"
+	"github.com/nathabonfim59/fazai/internal/ipc"
 	"github.com/nathabonfim59/fazai/internal/takeover"
 )
 
@@ -50,9 +53,18 @@ func runDoctor(args []string) error {
 	return doctor(ctx, os.Stdout, doctorChecker(settings, takeover.New()))
 }
 
-// doctorChecker is the production probe set. The daemon builds the same probes minus takeover,
-// whose health its own watcher reports live. Takeover is required unless the user turned it off in
-// Settings, in which case a failure only warns. The accessibility bus is optional.
+// doctorBrowserTimeout keeps the optional daemon query from dominating doctor's budget. The
+// checker's per-probe deadline still applies when it is shorter.
+const doctorBrowserTimeout = 1500 * time.Millisecond
+
+// errBrowserStatusMalformed means the daemon answered, but not with the protocol's mandatory
+// non-null status string. An empty string is a valid connected status and is never this error.
+var errBrowserStatusMalformed = errors.New("browser.status response did not include a non-null status string")
+
+// doctorChecker is the production probe set. The daemon builds the same checks minus takeover,
+// whose health its own watcher reports live, and minus browser, whose session it reports live.
+// Takeover is required unless the user turned it off in Settings, in which case a failure only
+// warns. The accessibility bus and browser extension are optional.
 func doctorChecker(s core.Settings, w health.Watcher) *health.Checker {
 	return &health.Checker{Probes: []health.Probe{
 		health.AgentProbe(s.Agent),
@@ -60,7 +72,69 @@ func doctorChecker(s core.Settings, w health.Watcher) *health.Checker {
 		health.TakeoverProbe(w, s.NeedTakeover),
 		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
 		health.A11yProbe(dialA11y),
+		browserStatusProbe(""),
 	}}
+}
+
+// browserStatusProbe asks the running daemon whether its extension session is live. The browser
+// integration is optional, so every failure — including no daemon at all — is a warning only.
+func browserStatusProbe(socket string) health.Probe {
+	return health.Probe{Checks: []health.Check{health.Browser}, Run: func(ctx context.Context) []health.Result {
+		r := health.Result{Check: health.Browser}
+		status, err := queryBrowserStatus(ctx, socket)
+		switch {
+		case err == nil && status == "":
+			r.Status, r.Summary = health.OK, "Browser extension connected"
+		case err == nil:
+			r.Status, r.Summary = health.Failed, status
+			r.Fix = "Optional: install or enable the fazai browser extension; fazai can still use desktop tools in web pages."
+		case errors.Is(err, errBrowserStatusMalformed):
+			r.Status, r.Summary = health.Failed, "fazai returned a malformed browser extension status"
+			r.Fix = "Optional: restart fazai, then check again; browser tasks can still use the desktop tools."
+			r.Detail = err.Error()
+		case errors.Is(err, ipc.ErrNotRunning):
+			r.Status, r.Summary = health.Failed, "fazai isn't running, so the browser extension status is unknown"
+			r.Fix = "Optional: start fazai, then check again; browser tasks can still use the desktop tools."
+		case errors.Is(err, context.DeadlineExceeded):
+			r.Status, r.Summary = health.Failed, "fazai didn't answer the browser status check in time"
+			r.Fix = "Optional: restart fazai, then check again; browser tasks can still use the desktop tools."
+			r.Detail = err.Error()
+		default:
+			r.Status, r.Summary = health.Failed, "Couldn't ask fazai about the browser extension"
+			r.Fix = "Optional: start fazai, then check again; browser tasks can still use the desktop tools."
+			r.Detail = err.Error()
+		}
+		return []health.Result{r}
+	}}
+}
+
+func queryBrowserStatus(ctx context.Context, socket string) (string, error) {
+	qctx, cancel := context.WithTimeout(ctx, doctorBrowserTimeout)
+	defer cancel()
+	client, err := ipc.Dial(qctx, socket)
+	if err != nil {
+		return "", err
+	}
+	defer client.Close()
+	var raw json.RawMessage
+	if err := client.Call(qctx, "browser.status", nil, &raw); err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", errBrowserStatusMalformed
+	}
+	// Status is a pointer so a missing or null field cannot impersonate the valid connected
+	// empty string. JSON's type check also rejects a non-string status here.
+	var res struct {
+		Status *string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", fmt.Errorf("%w: %v", errBrowserStatusMalformed, err)
+	}
+	if res.Status == nil {
+		return "", errBrowserStatusMalformed
+	}
+	return *res.Status, nil
 }
 
 // dialA11y connects to the accessibility bus and closes the connection at once.

@@ -1,7 +1,7 @@
 // Package health runs fazai's setup checks: Claude Code, Hex, takeover, compositor input and
-// capture protocols, and the accessibility bus. The checks are shared by `fazai doctor` and by the
-// daemon's Recheck. They never change anything: no model calls, no recording, no virtual input, no
-// screenshots, and no credentials in their output.
+// capture protocols, the accessibility bus and the optional browser extension. The checks are
+// shared by `fazai doctor` and by the daemon's Recheck. They never change anything: no model
+// calls, no recording, no virtual input, no screenshots, and no credentials in their output.
 package health
 
 import (
@@ -25,10 +25,11 @@ const (
 	Input    Check = "input"
 	Capture  Check = "capture"
 	A11y     Check = "a11y"
+	Browser  Check = "browser"
 )
 
 // order is how reports list checks.
-var order = []Check{Claude, Hex, Takeover, Input, Capture, A11y}
+var order = []Check{Claude, Hex, Takeover, Input, Capture, A11y, Browser}
 
 // Title is the check's name in plain words.
 func (c Check) Title() string {
@@ -45,6 +46,8 @@ func (c Check) Title() string {
 		return "Screen capture"
 	case A11y:
 		return "Accessibility bus"
+	case Browser:
+		return "Browser extension"
 	}
 	return string(c)
 }
@@ -156,6 +159,8 @@ func (r Report) Merge(prev core.Health) core.Health {
 			h.Capture = text
 		case A11y:
 			h.A11y = text
+		case Browser:
+			h.Browser = text
 		}
 	}
 	return h
@@ -262,10 +267,12 @@ func complete(p Probe, rs []Result) []Result {
 func failAll(p Probe, summary, fix string) []Result {
 	rs := make([]Result, 0, len(p.Checks))
 	for _, c := range p.Checks {
-		rs = append(rs, Result{Check: c, Required: c != A11y, Status: Failed, Summary: c.Title() + ": " + summary, Fix: fix})
+		rs = append(rs, Result{Check: c, Required: requiredByDefault(c), Status: Failed, Summary: c.Title() + ": " + summary, Fix: fix})
 	}
 	return rs
 }
+
+func requiredByDefault(c Check) bool { return c != A11y && c != Browser }
 
 // finish sanitizes, de-duplicates (the first result per check wins) and orders results.
 func finish(in []Result) []Result {
@@ -282,7 +289,7 @@ func finish(in []Result) []Result {
 				Summary: r.Title() + ": a required check was skipped"}
 		}
 		if r.Status != OK && r.Status != Failed && r.Status != Skipped {
-			r = Result{Check: r.Check, Label: r.Label, Required: r.Check != A11y, Status: Failed,
+			r = Result{Check: r.Check, Label: r.Label, Required: requiredByDefault(r.Check), Status: Failed,
 				Summary: r.Title() + ": the check returned an invalid result"}
 		}
 		r.Label = clean(r.Label)

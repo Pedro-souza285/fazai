@@ -3,13 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nathabonfim59/fazai/internal/browser"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/health"
+	"github.com/nathabonfim59/fazai/internal/ipc"
 	"github.com/nathabonfim59/fazai/internal/takeover"
 )
 
@@ -291,9 +296,160 @@ func TestDoctorProductionProbesCoverEveryCheck(t *testing.T) {
 			covered[c] = true
 		}
 	}
-	for _, c := range []health.Check{health.Claude, health.Hex, health.Takeover, health.Input, health.Capture, health.A11y} {
+	for _, c := range []health.Check{health.Claude, health.Hex, health.Takeover, health.Input, health.Capture, health.A11y, health.Browser} {
 		if !covered[c] {
 			t.Errorf("doctor doesn't run the %s check", c)
+		}
+	}
+}
+
+func fakeBrowserStatusIPC(t *testing.T, handler ipc.Handler) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "fzdoc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "s.sock")
+	srv := &ipc.Server{}
+	srv.Handle("browser.status", handler)
+	if err := srv.Listen(sock); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = srv.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(waitFor):
+			t.Errorf("fake browser status IPC server did not stop")
+		}
+	})
+	return sock
+}
+
+func staticBrowserStatus(status string) ipc.Handler {
+	return func(context.Context, json.RawMessage) (any, error) {
+		return browser.StatusResult{Status: status}, nil
+	}
+}
+
+func doctorOnlyBrowser(ctx context.Context, socket string) (string, error) {
+	var out bytes.Buffer
+	ck := &health.Checker{Probes: []health.Probe{browserStatusProbe(socket)}}
+	err := doctor(ctx, &out, ck)
+	return out.String(), err
+}
+
+func TestDoctorBrowserStatusThroughIPCIsOptional(t *testing.T) {
+	t.Run("connected", func(t *testing.T) {
+		sock := fakeBrowserStatusIPC(t, staticBrowserStatus(""))
+		got, err := doctorOnlyBrowser(context.Background(), sock)
+		if err != nil {
+			t.Fatalf("connected browser made doctor fail: %v\n%s", err, got)
+		}
+		if !strings.Contains(got, "  ok    Browser extension") || !strings.Contains(got, "Browser extension connected") {
+			t.Fatalf("connected output:\n%s", got)
+		}
+	})
+
+	t.Run("disconnected", func(t *testing.T) {
+		sock := fakeBrowserStatusIPC(t, staticBrowserStatus("Browser extension is not connected"))
+		got, err := doctorOnlyBrowser(context.Background(), sock)
+		if err != nil {
+			t.Fatalf("disconnected browser made doctor fail: %v\n%s", err, got)
+		}
+		for _, want := range []string{"  warn  Browser extension", "Browser extension is not connected", "Everything fazai needs is working."} {
+			if !strings.Contains(got, want) {
+				t.Errorf("disconnected output lacks %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("daemon offline", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "fzdoc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		got, err := doctorOnlyBrowser(context.Background(), filepath.Join(dir, "missing.sock"))
+		if err != nil {
+			t.Fatalf("offline daemon made doctor fail: %v\n%s", err, got)
+		}
+		if !strings.Contains(got, "  warn  Browser extension") || !strings.Contains(got, "status is unknown") {
+			t.Fatalf("offline output:\n%s", got)
+		}
+		if strings.Contains(got, "Browser extension is not connected") {
+			t.Fatalf("offline daemon was reported as a disconnected extension:\n%s", got)
+		}
+	})
+
+	t.Run("daemon error", func(t *testing.T) {
+		sock := fakeBrowserStatusIPC(t, func(context.Context, json.RawMessage) (any, error) {
+			return nil, errors.New("daemon exploded")
+		})
+		got, err := doctorOnlyBrowser(context.Background(), sock)
+		if err != nil {
+			t.Fatalf("browser IPC error made doctor fail: %v\n%s", err, got)
+		}
+		if !strings.Contains(got, "  warn  Browser extension") || !strings.Contains(got, "Couldn't ask fazai") {
+			t.Fatalf("daemon error output:\n%s", got)
+		}
+	})
+}
+
+func TestDoctorBrowserStatusMalformedResultIsOptionalWarning(t *testing.T) {
+	cases := []struct {
+		name   string
+		result any
+	}{
+		{"missing result", nil},
+		{"missing status field", map[string]any{}},
+		{"null result", json.RawMessage("null")},
+		{"null status", map[string]any{"status": nil}},
+		{"non-string status", map[string]any{"status": 7}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			sock := fakeBrowserStatusIPC(t, func(context.Context, json.RawMessage) (any, error) {
+				return c.result, nil
+			})
+			got, err := doctorOnlyBrowser(context.Background(), sock)
+			if err != nil {
+				t.Fatalf("malformed browser status made doctor fail: %v\n%s", err, got)
+			}
+			for _, want := range []string{"  warn  Browser extension", "malformed browser extension status", "Everything fazai needs is working."} {
+				if !strings.Contains(got, want) {
+					t.Errorf("malformed output lacks %q:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, "Browser extension connected") {
+				t.Fatalf("malformed browser status became a false healthy result:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestDoctorBrowserStatusQueryIsBounded(t *testing.T) {
+	sock := fakeBrowserStatusIPC(t, func(ctx context.Context, _ json.RawMessage) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	ck := &health.Checker{Probes: []health.Probe{browserStatusProbe(sock)}, PerProbe: 40 * time.Millisecond, Total: time.Second}
+	start := time.Now()
+	var out bytes.Buffer
+	err := doctor(context.Background(), &out, ck)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("browser status query took %v with a 40 ms probe budget", elapsed)
+	}
+	if err != nil {
+		t.Fatalf("optional browser timeout made doctor fail: %v\n%s", err, out.String())
+	}
+	for _, want := range []string{"  warn  Browser extension", "in time", "Everything fazai needs is working."} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("timeout output lacks %q:\n%s", want, out.String())
 		}
 	}
 }

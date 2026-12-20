@@ -12,6 +12,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
 const staleModelNotice = `The model "openai/gpt-vision" isn't available; using Claude's default model`
@@ -214,6 +215,38 @@ func TestInvalidModelFallbackRejectsUnrelatedOrDefaultFailures(t *testing.T) {
 			t.Fatalf("unexpected notice in %s", seq(q))
 		}
 	})
+}
+
+func TestInvalidModelFallbackRefusedWithCancellationOrCleanupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"context canceled", context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded},
+		{"group kill failure", &tools.GroupKillError{Err: errors.New("signal process group failed")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, withSettings(func(s *core.Settings) { s.Model = "stale-sonnet" }))
+			h.c.Submit("one")
+			h.nextAgentOptions()
+			a := h.nextAgent()
+			ft := h.nextTurn(a)
+			h.finish(ft, agent.Result{}, errors.Join(invalidModelErr(), tc.cause))
+			evs := h.untilState(core.StateError)
+			if countEvent(evs, core.EvNotice) != 0 {
+				t.Fatalf("unsafe error produced a fallback notice: %s", seq(evs))
+			}
+			h.noAgent() // no replacement means the request was never replayed
+			if got := messageRoles(h.c); got != "user" {
+				t.Fatalf("history roles %s", got)
+			}
+			if r := h.result(h.call(a, "after", "click")); r.err != ErrUnauthorized {
+				t.Fatalf("old capability after terminal error: %+v", r)
+			}
+			h.wantEffects()
+		})
+	}
 }
 
 func TestInvalidModelFallbackRefusedAfterAgentOutput(t *testing.T) {

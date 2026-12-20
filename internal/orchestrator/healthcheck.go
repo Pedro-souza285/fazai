@@ -6,6 +6,33 @@ import (
 	"github.com/nathabonfim59/fazai/internal/health"
 )
 
+// browserDisconnectedStatus is the bridge's fixed disconnected diagnostic. A nil hook means the
+// controller has no bridge at all, which is the same state for the user and the model prompt.
+const browserDisconnectedStatus = "Browser extension is not connected"
+
+// browserStatus reads the cheap live bridge snapshot. It is safe under the controller lock only
+// because the hook is required never to block or do I/O.
+func (c *Controller) browserStatus() string {
+	if c.deps.BrowserStatus == nil {
+		return browserDisconnectedStatus
+	}
+	return c.deps.BrowserStatus()
+}
+
+// updateBrowserLocked publishes a browser health change. The boolean connection state is what
+// session prompts compare, but the exact reason is what Health reports, so reason A→reason B is
+// still a real change.
+func (c *Controller) updateBrowserLocked() bool {
+	status := c.browserStatus()
+	if status == c.health.Browser {
+		return false
+	}
+	c.health.Browser = status
+	h := c.health
+	c.emitLocked(core.Event{Kind: core.EvHealth, Health: &h})
+	return true
+}
+
 // probeRequest is the selected-agent snapshot one checker run answers for. The generation
 // distinguishes identical kinds across an A→B→A settings round trip.
 type probeRequest struct {
@@ -93,6 +120,7 @@ func (c *Controller) applyReportLocked(rep health.Report) {
 	c.updateTakeoverLocked() // may stop acting, so it runs before Takeover is copied
 	h := rep.Merge(c.health)
 	h.Takeover = c.health.Takeover
+	h.Browser = c.health.Browser // the live bridge owns Browser just as the watcher owns Takeover
 	h.Input = c.hp.input
 	if c.rel.failed != "" {
 		h.Input = c.rel.failed

@@ -17,13 +17,13 @@ func okProbe(c Check) Probe {
 }
 
 func TestCheckerOrdersResultsCanonically(t *testing.T) {
-	ck := Checker{Probes: []Probe{okProbe(A11y), okProbe(Capture), okProbe(Claude), okProbe(Takeover), okProbe(Hex), okProbe(Input)}}
+	ck := Checker{Probes: []Probe{okProbe(Browser), okProbe(A11y), okProbe(Capture), okProbe(Claude), okProbe(Takeover), okProbe(Hex), okProbe(Input)}}
 	rep := ck.Run(context.Background())
 	var got []Check
 	for _, r := range rep.Results {
 		got = append(got, r.Check)
 	}
-	want := []Check{Claude, Hex, Takeover, Input, Capture, A11y}
+	want := []Check{Claude, Hex, Takeover, Input, Capture, A11y, Browser}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -205,7 +205,7 @@ func TestReportProblemsIgnoreOptionalAndSkipped(t *testing.T) {
 // The daemon runs no takeover probe: its live takeover text must survive a recheck, and a check
 // that recovered must clear its old text.
 func TestMergeKeepsFieldsOfChecksNotRun(t *testing.T) {
-	prev := core.Health{Claude: "old claude", Hex: "old hex", Takeover: "live takeover text", Input: "old input", A11y: "old a11y"}
+	prev := core.Health{Claude: "old claude", Hex: "old hex", Takeover: "live takeover text", Input: "old input", A11y: "old a11y", Browser: "live browser text"}
 	rep := Report{Results: []Result{
 		{Check: Claude, Required: true, Status: OK},
 		{Check: Hex, Required: true, Status: Failed, Summary: "Hex isn't running", Fix: "Start Hex."},
@@ -213,12 +213,25 @@ func TestMergeKeepsFieldsOfChecksNotRun(t *testing.T) {
 		{Check: Capture, Required: true, Status: Failed, Summary: "no screencopy"},
 	}}
 	got := rep.Merge(prev)
-	want := core.Health{Claude: "", Hex: "Hex isn't running. Start Hex.", Takeover: "live takeover text", Input: "old input", Capture: "no screencopy", A11y: ""}
+	want := core.Health{Claude: "", Hex: "Hex isn't running. Start Hex.", Takeover: "live takeover text", Input: "old input", Capture: "no screencopy", A11y: "", Browser: "live browser text"}
 	if got != want {
 		t.Fatalf("got  %+v\nwant %+v", got, want)
 	}
 	if got := rep.CoreHealth(); got.Takeover != "" || got.Hex != want.Hex {
 		t.Fatalf("CoreHealth %+v", got)
+	}
+}
+
+func TestMergeUpdatesBrowserWhenProbed(t *testing.T) {
+	prev := core.Health{Browser: "Browser extension is not connected", Takeover: "live takeover text"}
+	rep := Report{Results: []Result{{Check: Browser, Status: OK, Summary: "Browser extension connected"}}}
+	got := rep.Merge(prev)
+	if got.Browser != "" || got.Takeover != "live takeover text" {
+		t.Fatalf("Merge %+v", got)
+	}
+	rep.Results[0] = Result{Check: Browser, Status: Failed, Summary: "Browser extension is not connected", Fix: "Install the extension."}
+	if got := rep.Merge(prev); got.Browser != "Browser extension is not connected. Install the extension." {
+		t.Fatalf("Merge browser failure %q", got.Browser)
 	}
 }
 
@@ -268,13 +281,25 @@ func TestCheckerNilRunFailsEveryCoveredCheck(t *testing.T) {
 	}
 }
 
+func TestCheckerMissingBrowserResultStaysOptional(t *testing.T) {
+	rep := (&Checker{Probes: []Probe{{Checks: []Check{Browser}}}}).Run(context.Background())
+	r, ok := rep.Result(Browser)
+	if !ok || r.Status != Failed || r.Required {
+		t.Fatalf("browser: %+v (ok %v)", r, ok)
+	}
+	if !rep.Healthy() {
+		t.Fatalf("optional browser failure became a required problem: %+v", rep.Problems())
+	}
+}
+
 // A Result nobody filled in, or with a made-up status, is never a success.
 func TestCheckerInvalidStatusIsAFailure(t *testing.T) {
-	p := Probe{Checks: []Check{Claude, Hex, A11y}, Run: func(context.Context) []Result {
+	p := Probe{Checks: []Check{Claude, Hex, A11y, Browser}, Run: func(context.Context) []Result {
 		return []Result{
 			{Check: Claude, Summary: "looks fine"},                             // zero Status
 			{Check: Hex, Required: false, Status: Status(99), Summary: "fine"}, // unknown Status
 			{Check: A11y, Summary: "fine"},
+			{Check: Browser, Summary: "fine"},
 		}
 	}}
 	rep := (&Checker{Probes: []Probe{p}}).Run(context.Background())
@@ -284,8 +309,13 @@ func TestCheckerInvalidStatusIsAFailure(t *testing.T) {
 			t.Fatalf("%s: %+v", c, r)
 		}
 	}
-	if r, _ := rep.Result(A11y); r.Status != Failed || r.Required {
-		t.Fatalf("an invalid optional result fails but stays optional: %+v", r)
+	for _, c := range []Check{A11y, Browser} {
+		if r, _ := rep.Result(c); r.Status != Failed || r.Required {
+			t.Fatalf("an invalid optional %s result fails but stays optional: %+v", c, r)
+		}
+	}
+	if len(rep.Problems()) != 2 {
+		t.Fatalf("optional browser/accessibility failures became required problems: %+v", rep.Problems())
 	}
 	if Status(0) == OK {
 		t.Fatal("the zero Status must not be OK")
