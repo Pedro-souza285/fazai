@@ -394,8 +394,11 @@ func testLiveUpdates(t *testing.T) {
 	p := New(ctl, w.Post)
 	t.Cleanup(p.Close)
 	for id := CheckID(0); id < numChecks; id++ {
-		if d := p.rows[id].detail; d.Visible() || d.Selectable() {
-			t.Errorf("built row %d detail visible=%v selectable=%v; want hidden and unselectable", id, d.Visible(), d.Selectable())
+		d := p.rows[id].detail
+		_, _, selected := d.SelectionBounds()
+		if d.Visible() || d.Mapped() || selected || d.IsFocus() {
+			t.Errorf("built row %d detail visible=%v mapped=%v selected=%v focused=%v; want hidden, unmapped, unselected and unfocused",
+				id, d.Visible(), d.Mapped(), selected, d.IsFocus())
 		}
 	}
 	p.Open()
@@ -439,12 +442,21 @@ func testLiveUpdates(t *testing.T) {
 			if r.detail.Visible() != (w.detail != "") {
 				t.Errorf("%s: row %d detail visible=%v, want %v", step, id, r.detail.Visible(), w.detail != "")
 			}
+			if r.detail.Mapped() != (w.detail != "") {
+				t.Errorf("%s: row %d detail mapped=%v, want %v", step, id, r.detail.Mapped(), w.detail != "")
+			}
 			if w.detail != "" {
 				if !r.detail.Selectable() || r.detail.Text() != w.detail {
 					t.Errorf("%s: row %d detail selectable=%v text=%q, want %q", step, id, r.detail.Selectable(), r.detail.Text(), w.detail)
 				}
-			} else if r.detail.Selectable() {
-				t.Errorf("%s: hidden row %d detail is selectable", step, id)
+			} else {
+				_, _, selected := r.detail.SelectionBounds()
+				if selected {
+					t.Errorf("%s: hidden row %d detail kept a selection", step, id)
+				}
+				if r.detail.IsFocus() {
+					t.Errorf("%s: hidden row %d detail kept keyboard focus", step, id)
+				}
 			}
 			if r.mark.kind != w.mark {
 				t.Errorf("%s: row %d mark %d, want %d", step, id, r.mark.kind, w.mark)
@@ -459,8 +471,16 @@ func testLiveUpdates(t *testing.T) {
 	}
 	failView, healthyView := view(failing), view(core.Health{})
 	checkPage("initial", failView)
+	claudeDetail := p.rows[CheckClaude].detail
+	if !claudeDetail.Selectable() || !claudeDetail.GrabFocus() || !claudeDetail.IsFocus() {
+		t.Fatal("failing detail is not selectable or does not take keyboard focus")
+	}
+	claudeDetail.SelectRegion(0, 4)
+	if start, end, ok := claudeDetail.SelectionBounds(); !ok || start != 0 || end != 4 {
+		t.Fatalf("failing detail selection bounds = %d,%d ok=%v, want 0,4", start, end, ok)
+	}
 
-	// Count every label text change through public GTK notify signals.
+	// Count every label text and selectable property change through public GTK signals.
 	type labelNotifier interface {
 		NotifyProperty(string, func()) coreglib.SignalHandle
 	}
@@ -474,6 +494,9 @@ func testLiveUpdates(t *testing.T) {
 	for id := CheckID(0); id < numChecks; id++ {
 		watch(name("title", id), p.rows[id].title)
 		watch(name("detail", id), p.rows[id].detail)
+		n := 0
+		counts[name("selectable", id)] = &n
+		p.rows[id].detail.NotifyProperty("selectable", func() { n++ })
 	}
 	watch("summary", p.summary)
 	watch("doctor", p.doctor)
@@ -491,7 +514,7 @@ func testLiveUpdates(t *testing.T) {
 		}
 		for k, n := range counts {
 			if *n != 0 && !ok[k] {
-				t.Errorf("%s: %s label changed %d times, want unchanged", step, k, *n)
+				t.Errorf("%s: %s changed %d times, want unchanged", step, k, *n)
 			}
 		}
 	}
@@ -509,16 +532,27 @@ func testLiveUpdates(t *testing.T) {
 	expectOnly("healthy", "summary")
 	expectCount("healthy", "summary", 1)
 	if p.doctor.Text() != failView.doctor || p.compositor.Text() != failView.compositor ||
-		p.rows[CheckClaude].detail.Text() != failView.rows[CheckClaude].detail {
+		claudeDetail.Text() != failView.rows[CheckClaude].detail {
 		t.Error("healthy cleared hidden detail or note text instead of caching it")
 	}
+	if claudeDetail.GrabFocus() {
+		t.Error("hidden cached detail took keyboard focus")
+	}
 
-	// The same failing report reappears from the cache without label text work.
+	// The same failing report reappears from the cache without label text work, and the
+	// detail takes keyboard focus and selection again.
 	reset()
 	p.Apply(core.Event{Kind: core.EvHealth, Health: &failing})
 	checkPage("failing", failView)
 	expectOnly("failing", "summary")
 	expectCount("failing", "summary", 1)
+	if !claudeDetail.Selectable() || !claudeDetail.GrabFocus() || !claudeDetail.IsFocus() {
+		t.Error("re-shown detail is not selectable or does not take keyboard focus")
+	}
+	claudeDetail.SelectRegion(0, 4)
+	if start, end, ok := claudeDetail.SelectionBounds(); !ok || start != 0 || end != 4 {
+		t.Errorf("re-shown detail selection bounds = %d,%d ok=%v, want 0,4", start, end, ok)
+	}
 
 	// A changed fix updates only that detail label.
 	reset()
