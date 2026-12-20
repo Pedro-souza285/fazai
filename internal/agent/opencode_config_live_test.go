@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -60,6 +61,23 @@ const (
 	liveOpenCodeMCPExtraText      = "strict image probe rejected an extra screenshot call"
 	liveOpenCodeMCPRecordText     = "strict image probe could not record the MCP call"
 	liveOpenCodeMCPRunText        = "strict image probe screenshot failed"
+	liveOpenCodeConfigEnv         = "FAZAI_LIVE_OPENCODE_CONFIG"
+	liveOpenCodeConfigDefault     = "default-agent"
+	liveOpenCodeConfigMinimal     = "minimal"
+	liveOpenCodeTraceEnv          = "FAZAI_LIVE_OPENCODE_TRACE"
+	liveOpenCodeTracePluginDir    = "trace-plugin"
+	liveOpenCodeTraceHTTPFile     = "trace-http.ndjson"
+	liveOpenCodeTraceWSFile       = "trace-ws.ndjson"
+	liveOpenCodeTraceMaxRecords   = 16
+	liveOpenCodeTraceMaxFileBytes = 8192
+	liveOpenCodeTraceMaxLineBytes = 512
+)
+
+const (
+	liveOpenCodeTraceReplacementNone          = "none"
+	liveOpenCodeTraceReplacementUnsupported   = "unsupported-image-input"
+	liveOpenCodeTraceReplacementInvalidBase64 = "invalid-image-base64"
+	liveOpenCodeTraceIntegrationUnbound       = "<unbound>"
 )
 
 // liveOpenCodeCatalogURL is the exact v2.5 public catalog request (models-dev.ts catalogPath on
@@ -774,6 +792,764 @@ func liveOpenCodeTransportMode() (string, error) {
 		return liveOpenCodeTransportRun, nil
 	default:
 		return "", errors.New("unknown OpenCode image probe transport")
+	}
+}
+
+func liveOpenCodeConfigMode() (string, error) {
+	mode := os.Getenv(liveOpenCodeConfigEnv)
+	switch mode {
+	case "", liveOpenCodeConfigDefault, liveOpenCodeConfigMinimal:
+		return mode, nil
+	default:
+		return "", errors.New("unknown OpenCode image probe config diagnostic")
+	}
+}
+
+func liveOpenCodeTraceMode() (bool, error) {
+	switch value := os.Getenv(liveOpenCodeTraceEnv); value {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New("unknown OpenCode image probe trace setting")
+	}
+}
+
+func liveOpenCodeSessionConfigPath(spec *openCodeLaunchSpec) (string, error) {
+	if spec == nil || filepath.Base(spec.cwd) != "cwd" {
+		return "", errors.New("OpenCode image probe launch cwd is not the private cwd")
+	}
+	path := filepath.Join(filepath.Dir(spec.cwd), "config", "opencode.json")
+	if envValue(spec.env, "OPENCODE_CONFIG") != path {
+		return "", errors.New("OpenCode image probe session config path is not the generated private config")
+	}
+	return path, nil
+}
+
+func liveOpenCodeProbePolicyPresent(policies []any, action, resource, effect string) bool {
+	for _, item := range policies {
+		rule, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if rule["action"] == action && rule["resource"] == resource && rule["effect"] == effect {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeLiveOpenCodeProbeConfig(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 || len(raw) > 1<<20 {
+		return nil, errors.New("OpenCode image probe session config has an invalid size")
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil || cfg == nil {
+		return nil, errors.New("OpenCode image probe session config is not a JSON object")
+	}
+	if cfg["share"] != "disabled" {
+		return nil, errors.New("OpenCode image probe session config does not disable sharing")
+	}
+	permissions, ok := cfg["permissions"].([]any)
+	if !ok || len(permissions) != 2 {
+		return nil, errors.New("OpenCode image probe session config permissions are malformed")
+	}
+	for i, want := range [][3]string{{"*", "*", "deny"}, {"fazai_*", "*", "allow"}} {
+		rule, ok := permissions[i].(map[string]any)
+		if !ok || rule["action"] != want[0] || rule["resource"] != want[1] || rule["effect"] != want[2] {
+			return nil, errors.New("OpenCode image probe session config permissions differ from the generated isolation")
+		}
+	}
+	policies, ok := cfg["policies"].([]any)
+	if !ok {
+		return nil, errors.New("OpenCode image probe session config policies are malformed")
+	}
+	for _, want := range [][3]string{
+		{"tool.use", "*", "deny"},
+		{"tool.use", "fazai_*:*", "allow"},
+		{"plugin.use", "*", "deny"},
+		{"skill.use", "*", "deny"},
+		{"mcp.use", "*", "deny"},
+		{"mcp.use", "fazai", "allow"},
+		{"websearch.use", "*", "deny"},
+		{"integration.connect", "*", "deny"},
+	} {
+		if !liveOpenCodeProbePolicyPresent(policies, want[0], want[1], want[2]) {
+			return nil, errors.New("OpenCode image probe session config policies differ from the generated isolation")
+		}
+	}
+	mcpConfig, ok := cfg["mcp"].(map[string]any)
+	if !ok {
+		return nil, errors.New("OpenCode image probe session config MCP isolation is malformed")
+	}
+	servers, ok := mcpConfig["servers"].(map[string]any)
+	if !ok || len(servers) != 1 {
+		return nil, errors.New("OpenCode image probe session config does not contain exactly one MCP server")
+	}
+	if _, ok := servers["fazai"].(map[string]any); !ok {
+		return nil, errors.New("OpenCode image probe session config MCP server is not fazai")
+	}
+	return cfg, nil
+}
+
+func transformLiveOpenCodeProbeConfig(raw []byte, mode string) ([]byte, error) {
+	cfg, err := decodeLiveOpenCodeProbeConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	switch mode {
+	case liveOpenCodeConfigDefault:
+		agents, ok := cfg["agents"].(map[string]any)
+		if !ok {
+			return nil, errors.New("OpenCode image probe generated agents are malformed")
+		}
+		if _, ok := agents["fazai"]; !ok {
+			return nil, errors.New("OpenCode image probe generated config has no custom fazai agent")
+		}
+		delete(agents, "fazai")
+		// v2.5 config agent overrides patch built-ins in place. Removing the build entry leaves
+		// the normal visible built-in primary instead of a partial hidden=false overlay.
+		delete(agents, "build")
+		cfg["default_agent"] = "build"
+		if len(agents) == 0 {
+			delete(cfg, "agents")
+		}
+	case liveOpenCodeConfigMinimal:
+		// Keep the generated feature-disable and policy isolation unchanged. The minimal bisect
+		// removes only the custom/default agent layer and the experimental flag block, including
+		// media_blob, so upstream defaults decide those request-lowering behaviors.
+		delete(cfg, "agents")
+		delete(cfg, "default_agent")
+		delete(cfg, "experimental")
+	default:
+		return nil, errors.New("unknown OpenCode image probe config diagnostic")
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, errors.New("encode OpenCode image probe diagnostic config failed")
+	}
+	return out, nil
+}
+
+func replaceLiveOpenCodeProbeConfig(path string, content []byte) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("lstat OpenCode image probe session config: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		return errors.New("OpenCode image probe session config is not a regular 0600 file")
+	}
+	tmp := path + ".new"
+	if err := writeOpenCodeConfig(tmp, content); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace OpenCode image probe session config: %w", err)
+	}
+	return nil
+}
+
+func applyLiveOpenCodeConfigMode(spec *openCodeLaunchSpec, mode string) error {
+	if mode == "" {
+		return nil
+	}
+	path, err := liveOpenCodeSessionConfigPath(spec)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read OpenCode image probe session config: %w", err)
+	}
+	out, err := transformLiveOpenCodeProbeConfig(raw, mode)
+	if err != nil {
+		return err
+	}
+	return replaceLiveOpenCodeProbeConfig(path, out)
+}
+
+func validLiveOpenCodeTracePolicyPath(path string) bool {
+	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+		switch r {
+		case '*', '?', '[', ']', '{', '}', '\\':
+			return false
+		}
+	}
+	return true
+}
+
+const liveOpenCodeTracePackageJSON = `{
+  "name": "fazai-opencode-image-trace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.js",
+    "./server": "./server.js"
+  }
+}
+`
+
+// liveOpenCodeTracePluginJS is intentionally dependency-free: v2.5.0 core/src/plugin/module.ts
+// accepts a default {id,setup} object, so the probe does not import @opencode/plugin or any npm code.
+const liveOpenCodeTracePluginJS = `import { appendFile, lstat } from "node:fs/promises"
+import { Buffer } from "node:buffer"
+import path from "node:path"
+
+const maxBodyBytes = 32 * 1024 * 1024
+const maxRecords = 16
+const maxFileBytes = 8192
+const maxLineBytes = 512
+const safeID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const safeModelID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$/
+const pngBinary = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const pngBase64 = Buffer.from("iVBORw0KGgo", "ascii")
+const pngMIME = Buffer.from("image/png", "ascii")
+const replacements = [
+  ["unsupported-image-input", Buffer.from("ERROR: Cannot read image (this model does not support image input). Inform the user.", "ascii")],
+  ["invalid-image-base64", Buffer.from("ERROR: Cannot read image (the image data is empty or not valid base64). Inform the user.", "ascii")],
+]
+
+function fail(message) {
+  throw new Error("fazai image trace: " + message)
+}
+
+function countBytes(haystack, needle) {
+  let count = 0
+  let offset = 0
+  for (;;) {
+    const at = haystack.indexOf(needle, offset)
+    if (at === -1) return count
+    count++
+    offset = at + needle.length
+  }
+}
+
+function traceOptions(options) {
+  if (typeof options !== "object" || options === null || Array.isArray(options)) fail("plugin options are malformed")
+  const keys = Object.keys(options).sort()
+  if (keys.length !== 2 || keys[0] !== "http" || keys[1] !== "ws") fail("plugin options are malformed")
+  const out = { http: options.http, ws: options.ws }
+  for (const [kind, file] of Object.entries(out)) {
+    const want = kind === "http" ? "trace-http.ndjson" : "trace-ws.ndjson"
+    if (typeof file !== "string" || !path.isAbsolute(file) || path.basename(file) !== want || file.includes("\0")) {
+      fail("trace output path is malformed")
+    }
+  }
+  if (out.http === out.ws || path.dirname(out.http) !== path.dirname(out.ws)) fail("trace output paths are malformed")
+  return out
+}
+
+async function verifyEmptyTraceFile(file) {
+  let st
+  try {
+    st = await lstat(file)
+  } catch {
+    fail("trace output is missing")
+  }
+  if (!st.isFile() || (st.mode & 0o777) !== 0o600 || st.size !== 0) fail("trace output is not an empty private 0600 file")
+}
+
+async function readBoundedBody(request) {
+  if (!request || typeof request.clone !== "function") fail("HTTP request hook event is malformed")
+  const clone = request.clone()
+  if (!clone.body || typeof clone.body.getReader !== "function") fail("HTTP request body cannot be cloned")
+  const reader = clone.body.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const part = await reader.read()
+    if (part.done) break
+    if (!(part.value instanceof Uint8Array)) fail("HTTP request body chunk is malformed")
+    total += part.value.byteLength
+    if (total > maxBodyBytes) {
+      // Cancelling one branch of a body tee can wait on its sibling. Cancel without awaiting so
+      // the hook cannot hang inside the provider's cloned request pipeline.
+      void reader.cancel().catch(() => {})
+      fail("HTTP request body exceeds the fixed trace bound")
+    }
+    chunks.push(part.value)
+  }
+  if (total === 0) fail("HTTP request body is empty")
+  return Buffer.concat(chunks, total)
+}
+
+function inspectPayload(bytes) {
+  const binaryPNG = bytes.indexOf(pngBinary) !== -1
+  const mimePNG = bytes.indexOf(pngMIME) !== -1
+  const base64PNG = bytes.indexOf(pngBase64) !== -1
+  let replacement = "none"
+  let replacementCount = 0
+  for (const [name, exact] of replacements) {
+    const count = countBytes(bytes, exact)
+    if (count > 1) fail("fixed image replacement is ambiguous")
+    if (count === 1) {
+      replacementCount++
+      replacement = name
+    }
+  }
+  if (replacementCount > 1) fail("fixed image replacement is ambiguous")
+  return { png: binaryPNG || (mimePNG && base64PNG), replacement }
+}
+
+function validEventIDs(event) {
+  if (!event || event.kind !== "primary") return undefined
+  if (!event.model) fail("trace model reference is unsupported")
+  if (event.model.variant !== undefined && (typeof event.model.variant !== "string" || !safeID.test(event.model.variant))) {
+    fail("trace model variant is unsafe or malformed")
+  }
+  const ids = {
+    providerID: event.model.providerID,
+    modelID: event.model.id,
+    agentID: event.agent,
+  }
+  if (typeof ids.providerID !== "string" || typeof ids.modelID !== "string" || typeof ids.agentID !== "string") {
+    fail("trace event IDs are unsafe or malformed")
+  }
+  if (!safeID.test(ids.providerID) || !safeModelID.test(ids.modelID) || !safeID.test(ids.agentID)) {
+    fail("trace event IDs are unsafe or malformed")
+  }
+  return ids
+}
+
+async function registryIDs(ctx, ids) {
+  const models = await ctx.model.list()
+  if (!models || !Array.isArray(models.data)) fail("model registry response is malformed")
+  const matches = models.data.filter((model) => model && model.providerID === ids.providerID && model.id === ids.modelID)
+  if (matches.length !== 1) fail("effective trace model is absent or ambiguous")
+  const input = matches[0].capabilities && matches[0].capabilities.input
+  if (!Array.isArray(input) || input.some((item) => typeof item !== "string")) fail("effective model capabilities are malformed")
+  const providerAnswer = await ctx.provider.get({ providerID: ids.providerID })
+  const provider = providerAnswer && providerAnswer.data
+  if (!provider || provider.id !== ids.providerID) fail("effective trace provider is absent or malformed")
+  const integrationID = provider.integrationID === undefined ? "<unbound>" : provider.integrationID
+  if (typeof integrationID !== "string") fail("effective integration ID is unsafe or malformed")
+  if (integrationID !== "<unbound>" && !safeID.test(integrationID)) fail("effective integration ID is unsafe or malformed")
+  return {
+    integrationID,
+    vision: input.some((item) => item.startsWith("image")),
+  }
+}
+
+async function appendTrace(ctx, state, file, event, bytes) {
+  const ids = validEventIDs(event)
+  if (ids === undefined) return
+  const registry = await registryIDs(ctx, ids)
+  const inspected = inspectPayload(bytes)
+  const record = {
+    providerID: ids.providerID,
+    modelID: ids.modelID,
+    agentID: ids.agentID,
+    integrationID: registry.integrationID,
+    vision: registry.vision,
+    png: inspected.png,
+    replacement: inspected.replacement,
+  }
+  const text = JSON.stringify(record)
+  if (text.length > maxLineBytes) fail("trace record exceeds the fixed line bound")
+  const line = text + "\n"
+  const previous = state.queues.get(file) ?? Promise.resolve()
+  const next = previous.then(async () => {
+    // The per-file queue serializes hooks that overlap across model requests. Reserve the fixed
+    // record slot inside that critical section; a later write failure may burn the slot, never
+    // exceed the bound.
+    const count = state.counts.get(file) ?? 0
+    if (count >= maxRecords) fail("trace record count exceeds the fixed bound")
+    state.counts.set(file, count + 1)
+    const st = await lstat(file)
+    if (!st.isFile() || (st.mode & 0o777) !== 0o600) fail("trace output is not a private 0600 file")
+    if (st.size + line.length > maxFileBytes) fail("trace output exceeds the fixed size bound")
+    await appendFile(file, line, { mode: 0o600 })
+  })
+  state.queues.set(file, next.catch(() => {}))
+  await next
+}
+
+async function disposeAll(registrations) {
+  for (const registration of registrations.splice(0)) await registration.dispose()
+}
+
+export default {
+  id: "fazai-opencode-image-trace",
+  async setup(ctx) {
+    if (!ctx || !ctx.session || typeof ctx.session.hook !== "function" || !ctx.model || typeof ctx.model.list !== "function" || !ctx.provider || typeof ctx.provider.get !== "function") {
+      fail("plugin context is malformed")
+    }
+    const files = traceOptions(ctx.options)
+    await verifyEmptyTraceFile(files.http)
+    await verifyEmptyTraceFile(files.ws)
+    const state = { counts: new Map(), queues: new Map() }
+    const registrations = []
+    try {
+      registrations.push(await ctx.session.hook("http.request", async (event) => {
+        if (!event || event.kind !== "primary") return
+        const bytes = await readBoundedBody(event.request)
+        await appendTrace(ctx, state, files.http, event, bytes)
+      }))
+      registrations.push(await ctx.session.hook("experimental.ws.send", async (event) => {
+        if (!event || event.kind !== "primary") return
+        if (typeof event.frame !== "string" || event.frame.length === 0 || event.frame.length > maxBodyBytes) fail("WebSocket frame is missing or exceeds the fixed trace bound")
+        const bytes = Buffer.from(event.frame, "utf8")
+        if (bytes.byteLength > maxBodyBytes) fail("WebSocket frame exceeds the fixed trace bound")
+        await appendTrace(ctx, state, files.ws, event, bytes)
+      }))
+    } catch (error) {
+      await disposeAll(registrations)
+      throw error
+    }
+    return async () => {
+      await disposeAll(registrations)
+    }
+  },
+}
+`
+
+func liveOpenCodeTraceConfig(raw []byte, pluginDir, httpTrace, wsTrace string) ([]byte, error) {
+	for _, candidate := range []string{pluginDir, httpTrace, wsTrace} {
+		if !validLiveOpenCodeTracePolicyPath(candidate) {
+			return nil, errors.New("OpenCode image probe trace path cannot be represented as an exact safe policy path")
+		}
+	}
+	if httpTrace == wsTrace || filepath.Dir(httpTrace) != filepath.Dir(wsTrace) || filepath.Dir(pluginDir) != filepath.Dir(httpTrace) {
+		return nil, errors.New("OpenCode image probe trace paths are not sibling fixed private paths")
+	}
+	cfg, err := decodeLiveOpenCodeProbeConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	plugins, ok := cfg["plugins"].([]any)
+	if !ok || len(plugins) != 0 {
+		return nil, errors.New("OpenCode image probe generated plugins are not empty")
+	}
+	policies, ok := cfg["policies"].([]any)
+	if !ok {
+		return nil, errors.New("OpenCode image probe session config policies are malformed")
+	}
+	cfg["plugins"] = []any{map[string]any{
+		"package": pluginDir,
+		"options": map[string]any{"http": httpTrace, "ws": wsTrace},
+	}}
+	// v2.5.0 core/src/plugin/module.ts uses findLast over policy order. This exact local path
+	// allow must therefore follow the generated blanket plugin.use deny.
+	cfg["policies"] = append(policies, map[string]any{"action": "plugin.use", "resource": pluginDir, "effect": "allow"})
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, errors.New("encode OpenCode image probe trace config failed")
+	}
+	return out, nil
+}
+
+func installLiveOpenCodeTrace(spec *openCodeLaunchSpec) error {
+	path, err := liveOpenCodeSessionConfigPath(spec)
+	if err != nil {
+		return err
+	}
+	root := filepath.Dir(spec.cwd)
+	if err := verifyPrivateRoot(root); err != nil {
+		return fmt.Errorf("verify OpenCode image probe private root for trace plugin: %w", err)
+	}
+	pluginDir := filepath.Join(root, liveOpenCodeTracePluginDir)
+	httpTrace := filepath.Join(root, liveOpenCodeTraceHTTPFile)
+	wsTrace := filepath.Join(root, liveOpenCodeTraceWSFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read OpenCode image probe session config for trace plugin: %w", err)
+	}
+	out, err := liveOpenCodeTraceConfig(raw, pluginDir, httpTrace, wsTrace)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(pluginDir, 0o700); err != nil {
+		return fmt.Errorf("create OpenCode image trace plugin directory: %w", err)
+	}
+	if err := os.Chmod(pluginDir, 0o700); err != nil {
+		return fmt.Errorf("secure OpenCode image trace plugin directory: %w", err)
+	}
+	if err := verifyPrivateRoot(pluginDir); err != nil {
+		return fmt.Errorf("verify OpenCode image trace plugin directory: %w", err)
+	}
+	for file, content := range map[string]string{
+		filepath.Join(pluginDir, "package.json"): liveOpenCodeTracePackageJSON,
+		filepath.Join(pluginDir, "server.js"):    liveOpenCodeTracePluginJS,
+		httpTrace:                                "",
+		wsTrace:                                  "",
+	} {
+		if err := writeOpenCodeConfig(file, []byte(content)); err != nil {
+			return fmt.Errorf("write OpenCode image trace private file: %w", err)
+		}
+	}
+
+	return replaceLiveOpenCodeProbeConfig(path, out)
+}
+
+type liveOpenCodeTraceRecord struct {
+	ProviderID    string `json:"providerID"`
+	ModelID       string `json:"modelID"`
+	AgentID       string `json:"agentID"`
+	IntegrationID string `json:"integrationID"`
+	Vision        bool   `json:"vision"`
+	PNG           bool   `json:"png"`
+	Replacement   string `json:"replacement"`
+}
+
+type liveOpenCodeTraceEvidence struct {
+	http []liveOpenCodeTraceRecord
+	ws   []liveOpenCodeTraceRecord
+}
+
+var (
+	liveOpenCodeTraceSafeIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	liveOpenCodeTraceSafeModelIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,191}$`)
+)
+
+func validLiveOpenCodeTraceReplacement(value string) bool {
+	switch value {
+	case liveOpenCodeTraceReplacementNone, liveOpenCodeTraceReplacementUnsupported, liveOpenCodeTraceReplacementInvalidBase64:
+		return true
+	default:
+		return false
+	}
+}
+
+func liveOpenCodeTraceObjectFields(line string) (map[string]json.RawMessage, error) {
+	decoder := json.NewDecoder(strings.NewReader(line))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, errors.New("OpenCode image trace record is malformed")
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, errors.New("OpenCode image trace record is malformed")
+		}
+		key, ok := keyToken.(string)
+		if !ok || key == "" || fields[key] != nil {
+			return nil, errors.New("OpenCode image trace record is malformed")
+		}
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, errors.New("OpenCode image trace record is malformed")
+		}
+		fields[key] = raw
+	}
+	token, err = decoder.Token()
+	if err != nil || token != json.Delim('}') {
+		return nil, errors.New("OpenCode image trace record is malformed")
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, errors.New("OpenCode image trace record is malformed")
+	}
+	return fields, nil
+}
+
+func liveOpenCodeTraceStringField(fields map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func liveOpenCodeTraceBoolField(fields map[string]json.RawMessage, key string) (bool, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return false, false
+	}
+	switch string(raw) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func parseLiveOpenCodeTraceRecord(line string) (liveOpenCodeTraceRecord, error) {
+	var record liveOpenCodeTraceRecord
+	if line == "" || len(line) > liveOpenCodeTraceMaxLineBytes {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	fields, err := liveOpenCodeTraceObjectFields(line)
+	if err != nil {
+		return record, err
+	}
+	want := []string{"providerID", "modelID", "agentID", "integrationID", "vision", "png", "replacement"}
+	if len(fields) != len(want) {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	for _, key := range want {
+		if fields[key] == nil {
+			return record, errors.New("OpenCode image trace record is malformed")
+		}
+	}
+	var ok bool
+	if record.ProviderID, ok = liveOpenCodeTraceStringField(fields, "providerID"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.ModelID, ok = liveOpenCodeTraceStringField(fields, "modelID"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.AgentID, ok = liveOpenCodeTraceStringField(fields, "agentID"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.IntegrationID, ok = liveOpenCodeTraceStringField(fields, "integrationID"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.Replacement, ok = liveOpenCodeTraceStringField(fields, "replacement"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.Vision, ok = liveOpenCodeTraceBoolField(fields, "vision"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	if record.PNG, ok = liveOpenCodeTraceBoolField(fields, "png"); !ok {
+		return record, errors.New("OpenCode image trace record is malformed")
+	}
+	validIntegration := record.IntegrationID == liveOpenCodeTraceIntegrationUnbound || liveOpenCodeTraceSafeIDPattern.MatchString(record.IntegrationID)
+	if !liveOpenCodeTraceSafeIDPattern.MatchString(record.ProviderID) ||
+		!liveOpenCodeTraceSafeModelIDPattern.MatchString(record.ModelID) ||
+		!liveOpenCodeTraceSafeIDPattern.MatchString(record.AgentID) ||
+		!validIntegration ||
+		!validLiveOpenCodeTraceReplacement(record.Replacement) {
+		return liveOpenCodeTraceRecord{}, errors.New("OpenCode image trace record failed fixed safety validation")
+	}
+	return record, nil
+}
+
+func parseLiveOpenCodeTraceFile(path string) ([]liveOpenCodeTraceRecord, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, errors.New("OpenCode image trace marker is absent")
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 || st.Size() > liveOpenCodeTraceMaxFileBytes {
+		return nil, errors.New("OpenCode image trace file is malformed")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || int64(len(raw)) != st.Size() {
+		return nil, errors.New("OpenCode image trace file is malformed")
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if raw[len(raw)-1] != '\n' {
+		return nil, errors.New("OpenCode image trace file is malformed")
+	}
+	lines := bytes.Split(raw[:len(raw)-1], []byte{'\n'})
+	if len(lines) > liveOpenCodeTraceMaxRecords {
+		return nil, errors.New("OpenCode image trace file exceeds the fixed record bound")
+	}
+	out := make([]liveOpenCodeTraceRecord, 0, len(lines))
+	for _, line := range lines {
+		record, err := parseLiveOpenCodeTraceRecord(string(line))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, record)
+	}
+	return out, nil
+}
+
+func readLiveOpenCodeTrace(root string) (liveOpenCodeTraceEvidence, error) {
+	var evidence liveOpenCodeTraceEvidence
+	var errs []error
+	for _, item := range []struct {
+		name string
+		dst  *[]liveOpenCodeTraceRecord
+	}{
+		{liveOpenCodeTraceHTTPFile, &evidence.http},
+		{liveOpenCodeTraceWSFile, &evidence.ws},
+	} {
+		records, err := parseLiveOpenCodeTraceFile(filepath.Join(root, item.name))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		*item.dst = records
+	}
+	if err := errors.Join(errs...); err != nil {
+		return liveOpenCodeTraceEvidence{}, err
+	}
+	if len(evidence.http)+len(evidence.ws) == 0 {
+		return evidence, errors.New("OpenCode image trace marker is absent")
+	}
+	return evidence, nil
+}
+
+func printLiveOpenCodeTraceEvidence(evidence liveOpenCodeTraceEvidence) {
+	for _, item := range []struct {
+		kind    string
+		records []liveOpenCodeTraceRecord
+	}{
+		{"http", evidence.http},
+		{"ws", evidence.ws},
+	} {
+		for _, record := range item.records {
+			raw, err := json.Marshal(record)
+			if err != nil {
+				continue
+			}
+			fmt.Printf("opencode image trace %s: %s\n", item.kind, raw)
+		}
+	}
+}
+
+type liveOpenCodeTraceReport struct {
+	once     sync.Once
+	captured bool
+	err      error
+}
+
+func captureLiveOpenCodeTrace(root string) error {
+	evidence, err := readLiveOpenCodeTrace(root)
+	if err != nil {
+		return err
+	}
+	printLiveOpenCodeTraceEvidence(evidence)
+	return nil
+}
+
+func wrapLiveOpenCodeTraceCleanup(spec *openCodeLaunchSpec) *liveOpenCodeTraceReport {
+	report := &liveOpenCodeTraceReport{}
+	root := filepath.Dir(spec.cwd)
+	base := spec.cleanup
+	spec.cleanup = func() error {
+		report.once.Do(func() {
+			report.captured = true
+			report.err = captureLiveOpenCodeTrace(root)
+		})
+		if base == nil {
+			return nil
+		}
+		return base()
+	}
+	return report
+}
+
+func requireLiveOpenCodeTrace(t *testing.T, label string, report *liveOpenCodeTraceReport) {
+	t.Helper()
+	if report == nil {
+		return
+	}
+	if !report.captured {
+		t.Fatalf("%s trace was not captured before private cleanup", label)
+	}
+	if report.err != nil {
+		t.Fatalf("%s trace validation failed: %v", label, report.err)
 	}
 }
 
@@ -1575,6 +2351,366 @@ func TestOpenCodeImagePlainRunOutput(t *testing.T) {
 	})
 }
 
+func liveOpenCodeProbeTestConfig(t *testing.T) []byte {
+	t.Helper()
+	raw, err := openCodeSessionConfig("/bin/fazai", "/private/cwd", "/run/fazai.sock", "capability", "anthropic", "anthropic", "anthropic/claude", "prompt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func liveOpenCodeDecodeTestJSON(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func TestLiveOpenCodeDiagnosticModes(t *testing.T) {
+	for _, mode := range []string{"", liveOpenCodeConfigDefault, liveOpenCodeConfigMinimal} {
+		t.Setenv(liveOpenCodeConfigEnv, mode)
+		got, err := liveOpenCodeConfigMode()
+		if err != nil || got != mode {
+			t.Fatalf("config mode %q = %q, %v", mode, got, err)
+		}
+	}
+	t.Setenv(liveOpenCodeConfigEnv, "unknown")
+	if _, err := liveOpenCodeConfigMode(); err == nil {
+		t.Fatal("unknown config diagnostic accepted")
+	}
+	for _, value := range []string{"", "0"} {
+		t.Setenv(liveOpenCodeTraceEnv, value)
+		enabled, err := liveOpenCodeTraceMode()
+		if err != nil || enabled {
+			t.Fatalf("trace mode %q = %v, %v", value, enabled, err)
+		}
+	}
+	t.Setenv(liveOpenCodeTraceEnv, "1")
+	enabled, err := liveOpenCodeTraceMode()
+	if err != nil || !enabled {
+		t.Fatalf("trace mode 1 = %v, %v", enabled, err)
+	}
+	t.Setenv(liveOpenCodeTraceEnv, "yes")
+	if _, err := liveOpenCodeTraceMode(); err == nil {
+		t.Fatal("unknown trace diagnostic accepted")
+	}
+}
+
+func TestLiveOpenCodeProbeConfigTransform(t *testing.T) {
+	raw := liveOpenCodeProbeTestConfig(t)
+	base := liveOpenCodeDecodeTestJSON(t, raw)
+	preserved := []string{"permissions", "policies", "mcp", "experimental", "model", "share", "plugins"}
+
+	defaultRaw, err := transformLiveOpenCodeProbeConfig(raw, liveOpenCodeConfigDefault)
+	if err != nil {
+		t.Fatalf("default-agent transform: %v", err)
+	}
+	defaultCfg := liveOpenCodeDecodeTestJSON(t, defaultRaw)
+	if defaultCfg["default_agent"] != "build" {
+		t.Fatalf("default-agent default_agent = %v", defaultCfg["default_agent"])
+	}
+	agents, ok := defaultCfg["agents"].(map[string]any)
+	if !ok {
+		t.Fatal("default-agent agents are malformed")
+	}
+	if _, ok := agents["fazai"]; ok {
+		t.Fatal("default-agent retained the custom fazai agent")
+	}
+	if _, ok := agents["build"]; ok {
+		t.Fatal("default-agent retained the generated build overlay")
+	}
+	for _, name := range []string{"general", "explore", "plan"} {
+		if _, ok := agents[name]; !ok {
+			t.Fatalf("default-agent lost generated hidden agent %s", name)
+		}
+	}
+	for _, key := range preserved {
+		if !reflect.DeepEqual(defaultCfg[key], base[key]) {
+			t.Fatalf("default-agent changed preserved config key %s", key)
+		}
+	}
+
+	minimalRaw, err := transformLiveOpenCodeProbeConfig(raw, liveOpenCodeConfigMinimal)
+	if err != nil {
+		t.Fatalf("minimal transform: %v", err)
+	}
+	minimal := liveOpenCodeDecodeTestJSON(t, minimalRaw)
+	for _, key := range []string{"agents", "default_agent", "experimental"} {
+		if _, ok := minimal[key]; ok {
+			t.Fatalf("minimal retained %s", key)
+		}
+	}
+	for _, key := range []string{"permissions", "policies", "mcp", "model", "share", "plugins"} {
+		if !reflect.DeepEqual(minimal[key], base[key]) {
+			t.Fatalf("minimal changed preserved config key %s", key)
+		}
+	}
+	if _, err := decodeLiveOpenCodeProbeConfig(minimalRaw); err != nil {
+		t.Fatalf("minimal config lost mandatory isolation: %v", err)
+	}
+	if _, err := decodeLiveOpenCodeProbeConfig(defaultRaw); err != nil {
+		t.Fatalf("default-agent config lost mandatory isolation: %v", err)
+	}
+
+	if _, err := transformLiveOpenCodeProbeConfig(raw, "unknown"); err == nil {
+		t.Fatal("unknown config transform accepted")
+	}
+	var tampered map[string]any
+	if err := json.Unmarshal(raw, &tampered); err != nil {
+		t.Fatal(err)
+	}
+	policies := tampered["policies"].([]any)
+	kept := policies[:0]
+	for _, item := range policies {
+		rule := item.(map[string]any)
+		if !(rule["action"] == "integration.connect" && rule["resource"] == "*") {
+			kept = append(kept, item)
+		}
+	}
+	tampered["policies"] = kept
+	tamperedRaw, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transformLiveOpenCodeProbeConfig(tamperedRaw, liveOpenCodeConfigMinimal); err == nil {
+		t.Fatal("config transform accepted a missing integration.connect deny")
+	}
+}
+
+func TestLiveOpenCodeTraceConfigMutation(t *testing.T) {
+	root := "/tmp/fazai-trace-test"
+	pluginDir := filepath.Join(root, liveOpenCodeTracePluginDir)
+	httpTrace := filepath.Join(root, liveOpenCodeTraceHTTPFile)
+	wsTrace := filepath.Join(root, liveOpenCodeTraceWSFile)
+	baseRaw := liveOpenCodeProbeTestConfig(t)
+	configs := map[string][]byte{"full": baseRaw}
+	for _, mode := range []string{liveOpenCodeConfigDefault, liveOpenCodeConfigMinimal} {
+		raw, err := transformLiveOpenCodeProbeConfig(baseRaw, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		configs[mode] = raw
+	}
+	for name, raw := range configs {
+		t.Run(name, func(t *testing.T) {
+			base := liveOpenCodeDecodeTestJSON(t, raw)
+			mutatedRaw, err := liveOpenCodeTraceConfig(raw, pluginDir, httpTrace, wsTrace)
+			if err != nil {
+				t.Fatalf("trace config mutation: %v", err)
+			}
+			mutated := liveOpenCodeDecodeTestJSON(t, mutatedRaw)
+			plugins, ok := mutated["plugins"].([]any)
+			if !ok || len(plugins) != 1 {
+				t.Fatalf("trace plugins = %#v", mutated["plugins"])
+			}
+			plugin, ok := plugins[0].(map[string]any)
+			if !ok || len(plugin) != 2 || plugin["package"] != pluginDir {
+				t.Fatalf("trace plugin entry = %#v", plugins[0])
+			}
+			options, ok := plugin["options"].(map[string]any)
+			if !ok || len(options) != 2 || options["http"] != httpTrace || options["ws"] != wsTrace {
+				t.Fatalf("trace plugin options = %#v", plugin["options"])
+			}
+			basePolicies := base["policies"].([]any)
+			policies := mutated["policies"].([]any)
+			if len(policies) != len(basePolicies)+1 {
+				t.Fatalf("trace policy count = %d, want %d", len(policies), len(basePolicies)+1)
+			}
+			if !reflect.DeepEqual(policies[:len(basePolicies)], basePolicies) {
+				t.Fatal("trace mutation reordered or changed existing policies")
+			}
+			last := policies[len(policies)-1].(map[string]any)
+			if last["action"] != "plugin.use" || last["resource"] != pluginDir || last["effect"] != "allow" {
+				t.Fatalf("final exact plugin allow = %#v", last)
+			}
+			denyAt := -1
+			for i, item := range policies {
+				rule := item.(map[string]any)
+				if rule["action"] == "plugin.use" && rule["resource"] == "*" && rule["effect"] == "deny" {
+					denyAt = i
+				}
+			}
+			if denyAt == -1 || denyAt >= len(policies)-1 {
+				t.Fatal("blanket plugin deny is not before the exact local allow")
+			}
+			for _, key := range []string{"permissions", "mcp", "share", "model"} {
+				if !reflect.DeepEqual(mutated[key], base[key]) {
+					t.Fatalf("trace mutation changed preserved config key %s", key)
+				}
+			}
+			if _, err := liveOpenCodeTraceConfig(mutatedRaw, pluginDir, httpTrace, wsTrace); err == nil {
+				t.Fatal("trace mutation accepted an already nonempty plugin list")
+			}
+		})
+	}
+	if _, err := liveOpenCodeTraceConfig(baseRaw, pluginDir+"*", httpTrace, wsTrace); err == nil {
+		t.Fatal("trace config accepted a wildcard-capable plugin path")
+	}
+	if _, err := liveOpenCodeTraceConfig(baseRaw, pluginDir, httpTrace, filepath.Join(root, "other", liveOpenCodeTraceWSFile)); err == nil {
+		t.Fatal("trace config accepted nonsibling output paths")
+	}
+}
+
+func liveOpenCodeTraceTestFields() map[string]any {
+	return map[string]any{
+		"providerID":    "anthropic",
+		"modelID":       "anthropic/claude-opus-4.5",
+		"agentID":       "fazai",
+		"integrationID": "anthropic",
+		"vision":        true,
+		"png":           true,
+		"replacement":   liveOpenCodeTraceReplacementNone,
+	}
+}
+
+func liveOpenCodeTraceTestLine(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestLiveOpenCodeTraceRecordParser(t *testing.T) {
+	valid := liveOpenCodeTraceTestLine(t, liveOpenCodeTraceTestFields())
+	record, err := parseLiveOpenCodeTraceRecord(valid)
+	if err != nil {
+		t.Fatalf("valid trace record rejected: %v", err)
+	}
+	if record.ProviderID != "anthropic" || record.ModelID != "anthropic/claude-opus-4.5" || record.AgentID != "fazai" || record.IntegrationID != "anthropic" || !record.Vision || !record.PNG || record.Replacement != liveOpenCodeTraceReplacementNone {
+		t.Fatalf("unexpected trace record: %+v", record)
+	}
+
+	unbound := liveOpenCodeTraceTestFields()
+	unbound["integrationID"] = liveOpenCodeTraceIntegrationUnbound
+	if _, err := parseLiveOpenCodeTraceRecord(liveOpenCodeTraceTestLine(t, unbound)); err != nil {
+		t.Fatalf("fixed unbound integration sentinel rejected: %v", err)
+	}
+
+	cases := map[string]func(map[string]any){
+		"null vision":         func(fields map[string]any) { fields["vision"] = nil },
+		"numeric vision":      func(fields map[string]any) { fields["vision"] = 1 },
+		"null png":            func(fields map[string]any) { fields["png"] = nil },
+		"null provider":       func(fields map[string]any) { fields["providerID"] = nil },
+		"empty provider":      func(fields map[string]any) { fields["providerID"] = "" },
+		"unsafe agent":        func(fields map[string]any) { fields["agentID"] = "bad agent" },
+		"unsafe model":        func(fields map[string]any) { fields["modelID"] = "bad model" },
+		"unsafe integration":  func(fields map[string]any) { fields["integrationID"] = "bad integration" },
+		"unknown replacement": func(fields map[string]any) { fields["replacement"] = "IMAGE_REMOVED" },
+		"extra field":         func(fields map[string]any) { fields["extra"] = true },
+		"missing replacement": func(fields map[string]any) { delete(fields, "replacement") },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			fields := liveOpenCodeTraceTestFields()
+			mutate(fields)
+			if _, err := parseLiveOpenCodeTraceRecord(liveOpenCodeTraceTestLine(t, fields)); err == nil {
+				t.Fatal("malformed trace record accepted")
+			}
+		})
+	}
+
+	duplicate := strings.Replace(valid, `"providerID":"anthropic"`, `"providerID":"anthropic","providerID":"other"`, 1)
+	if _, err := parseLiveOpenCodeTraceRecord(duplicate); err == nil {
+		t.Fatal("duplicate trace field accepted")
+	}
+	if _, err := parseLiveOpenCodeTraceRecord(valid + " {}"); err == nil {
+		t.Fatal("trace record with trailing data accepted")
+	}
+	if _, err := parseLiveOpenCodeTraceRecord(""); err == nil {
+		t.Fatal("empty trace record accepted")
+	}
+	if _, err := parseLiveOpenCodeTraceRecord(valid + strings.Repeat("x", liveOpenCodeTraceMaxLineBytes)); err == nil {
+		t.Fatal("oversized trace record accepted")
+	}
+}
+
+func writeLiveOpenCodeTraceTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveOpenCodeTraceFileParser(t *testing.T) {
+	valid := liveOpenCodeTraceTestLine(t, liveOpenCodeTraceTestFields()) + "\n"
+	dir := t.TempDir()
+	path := filepath.Join(dir, liveOpenCodeTraceHTTPFile)
+	writeLiveOpenCodeTraceTestFile(t, path, valid+valid)
+	records, err := parseLiveOpenCodeTraceFile(path)
+	if err != nil {
+		t.Fatalf("valid trace file rejected: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("trace record count = %d, want 2", len(records))
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, path, "")
+	records, err = parseLiveOpenCodeTraceFile(path)
+	if err != nil || len(records) != 0 {
+		t.Fatalf("empty trace file = %d records, %v", len(records), err)
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, path, strings.TrimSuffix(valid, "\n"))
+	if _, err := parseLiveOpenCodeTraceFile(path); err == nil {
+		t.Fatal("trace file without a trailing newline accepted")
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, path, strings.Repeat(valid, liveOpenCodeTraceMaxRecords+1))
+	if _, err := parseLiveOpenCodeTraceFile(path); err == nil {
+		t.Fatal("trace file above the record bound accepted")
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, path, strings.Repeat("x", liveOpenCodeTraceMaxFileBytes+1))
+	if _, err := parseLiveOpenCodeTraceFile(path); err == nil {
+		t.Fatal("trace file above the byte bound accepted")
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, path, valid)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseLiveOpenCodeTraceFile(path); err == nil {
+		t.Fatal("non-0600 trace file accepted")
+	}
+
+	if _, err := parseLiveOpenCodeTraceFile(filepath.Join(dir, "absent")); err == nil {
+		t.Fatal("absent trace file accepted")
+	}
+}
+
+func TestReadLiveOpenCodeTraceRequiresMarker(t *testing.T) {
+	dir := t.TempDir()
+	httpTrace := filepath.Join(dir, liveOpenCodeTraceHTTPFile)
+	wsTrace := filepath.Join(dir, liveOpenCodeTraceWSFile)
+	writeLiveOpenCodeTraceTestFile(t, httpTrace, "")
+	writeLiveOpenCodeTraceTestFile(t, wsTrace, "")
+	if _, err := readLiveOpenCodeTrace(dir); err == nil {
+		t.Fatal("empty trace files did not fail the absent-marker check")
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, httpTrace, liveOpenCodeTraceTestLine(t, liveOpenCodeTraceTestFields())+"\n")
+	evidence, err := readLiveOpenCodeTrace(dir)
+	if err != nil {
+		t.Fatalf("valid trace evidence rejected: %v", err)
+	}
+	if len(evidence.http) != 1 || len(evidence.ws) != 0 {
+		t.Fatalf("trace evidence counts = %d/%d, want 1/0", len(evidence.http), len(evidence.ws))
+	}
+
+	writeLiveOpenCodeTraceTestFile(t, wsTrace, "malformed\n")
+	if _, err := readLiveOpenCodeTrace(dir); err == nil {
+		t.Fatal("malformed websocket trace accepted because HTTP trace was valid")
+	}
+}
+
 func TestLiveOpenCodeImage(t *testing.T) {
 	if os.Getenv(liveOpenCodeImageEnv) != "1" {
 		t.Skip("set FAZAI_LIVE_OPENCODE_IMAGE=1 to run the installed-OpenCode image probe")
@@ -1583,11 +2719,22 @@ func TestLiveOpenCodeImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s must be empty, acp or run", liveOpenCodeTransportEnv)
 	}
+	configMode, err := liveOpenCodeConfigMode()
+	if err != nil {
+		t.Fatalf("%s must be empty, default-agent or minimal", liveOpenCodeConfigEnv)
+	}
+	if configMode != "" && transport != liveOpenCodeTransportRun {
+		t.Fatalf("%s is a plain-run diagnostic and cannot be used with the ACP transport", liveOpenCodeConfigEnv)
+	}
+	trace, err := liveOpenCodeTraceMode()
+	if err != nil {
+		t.Fatalf("%s must be empty, 0 or 1", liveOpenCodeTraceEnv)
+	}
 	switch transport {
 	case liveOpenCodeTransportACP:
-		runLiveOpenCodeImageACP(t)
+		runLiveOpenCodeImageACP(t, trace)
 	case liveOpenCodeTransportRun:
-		runLiveOpenCodeImagePlain(t)
+		runLiveOpenCodeImagePlain(t, configMode, trace)
 	default:
 		t.Fatal("unreachable OpenCode image probe transport")
 	}
@@ -1621,7 +2768,17 @@ func liveOpenCodeImageOptions(t *testing.T, mcpExe string, production []mcp.Tool
 	}
 }
 
-func runLiveOpenCodeImageACP(t *testing.T) {
+func prepareLiveOpenCodeTrace(spec *openCodeLaunchSpec, enabled bool) (*liveOpenCodeTraceReport, error) {
+	if !enabled {
+		return nil, nil
+	}
+	if err := installLiveOpenCodeTrace(spec); err != nil {
+		return nil, err
+	}
+	return wrapLiveOpenCodeTraceCleanup(spec), nil
+}
+
+func runLiveOpenCodeImageACP(t *testing.T, trace bool) {
 	code, production, mcpExe, markers, catalogMode := setupLiveOpenCodeImageProbe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), liveOpenCodeProbeRunTimeout)
 	defer cancel()
@@ -1635,15 +2792,28 @@ func runLiveOpenCodeImageACP(t *testing.T) {
 		return nil
 	}
 	privateRoot := ""
+	var traceReport *liveOpenCodeTraceReport
 	prepare := func(ctx context.Context, launchOpts Options) (*openCodeLaunchSpec, error) {
 		spec, err := prepareLiveOpenCodeImageLaunch(ctx, launchOpts, catalogMode, nil)
-		if err == nil {
-			privateRoot = filepath.Dir(spec.cwd)
+		if err != nil {
+			return nil, err
 		}
-		return spec, err
+		privateRoot = filepath.Dir(spec.cwd)
+		traceReport, err = prepareLiveOpenCodeTrace(spec, trace)
+		if err != nil {
+			cleanupErr := spec.cleanup()
+			if cleanupErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("clean up OpenCode image probe trace preparation: %w", cleanupErr))
+			}
+			return nil, err
+		}
+		return spec, nil
 	}
 	sess, err := newOpenCodeWithProcessStarter(ctx, opts, prepare, startRPCProcess)
 	if err != nil {
+		if traceReport != nil && traceReport.captured && traceReport.err != nil {
+			t.Fatalf("NewOpenCode image probe failed: %v; trace validation failed: %v", err, traceReport.err)
+		}
 		t.Fatalf("NewOpenCode image probe failed: %v", err)
 	}
 	if sess == nil {
@@ -1688,6 +2858,7 @@ func runLiveOpenCodeImageACP(t *testing.T) {
 	res, turnErr := sess.Turn(ctx, liveOpenCodeImageProbePrompt(), evs.fn)
 	events := evs.snapshot()
 	cleanup()
+	requireLiveOpenCodeTrace(t, "ACP image probe", traceReport)
 	state := requireLiveOpenCodeImageMarkers(t, "ACP image probe", markers)
 	if err := validateLiveOpenCodeImageToolUses(events, state.calls); err != nil {
 		t.Fatalf("ACP image probe canonical ToolUse validation failed: %v", err)
@@ -1704,7 +2875,7 @@ func runLiveOpenCodeImageACP(t *testing.T) {
 	requireLiveOpenCodeImageFinalAnswer(t, "ACP image probe", state.calls, liveOpenCodeImageFinalText(events), code)
 }
 
-func runLiveOpenCodeImagePlain(t *testing.T) {
+func runLiveOpenCodeImagePlain(t *testing.T, configMode string, trace bool) {
 	code, production, mcpExe, markers, catalogMode := setupLiveOpenCodeImageProbe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), liveOpenCodeProbeRunTimeout)
 	defer cancel()
@@ -1733,6 +2904,16 @@ func runLiveOpenCodeImagePlain(t *testing.T) {
 	}
 	t.Cleanup(cleanup)
 
+	if err := applyLiveOpenCodeConfigMode(spec, configMode); err != nil {
+		cleanup()
+		t.Fatalf("plain-run image probe config diagnostic setup failed: %v", err)
+	}
+	traceReport, err := prepareLiveOpenCodeTrace(spec, trace)
+	if err != nil {
+		cleanup()
+		t.Fatalf("plain-run image probe trace setup failed: %v", err)
+	}
+
 	stdout, runErr := runLiveOpenCodePlainProbe(ctx, spec, liveOpenCodeImageProbePrompt())
 	var obs liveOpenCodeRunObservation
 	var parseErr error
@@ -1741,6 +2922,7 @@ func runLiveOpenCodeImagePlain(t *testing.T) {
 	}
 	zeroBytes(stdout)
 	cleanup()
+	requireLiveOpenCodeTrace(t, "plain-run image probe", traceReport)
 
 	state := requireLiveOpenCodeImageMarkers(t, "plain-run image probe", markers)
 	if runErr != nil {
