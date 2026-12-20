@@ -252,6 +252,11 @@ func TestLivePopupPassThrough(t *testing.T) {
 	if _, mapped := x.scanPopups(); mapped != 0 {
 		t.Fatal("the suppressed probe click reopened a popup")
 	}
+	// Park the pointer back on the entry before release: the baseline was taken with
+	// the pointer there, so restored frames compare the same hover state and the
+	// receiver never gains hover inside the patch area. The motion itself passes
+	// through like every suppressed input.
+	x.off("popup re-park pointer", func(ctx context.Context) error { return x.in.Move(ctx, entryPt) })
 	unblock()
 	if got := waitParticipantPass(t, pass); got.err != nil {
 		t.Fatalf("popup suppression/restoration: %v", got.err)
@@ -284,6 +289,9 @@ func TestLivePopupPassThrough(t *testing.T) {
 		t.Fatalf("compare reopened interior patch: %v", err)
 	} else if n*2 < patch.Dx()*patch.Dy() {
 		t.Fatalf("reopened interior patch %v changed only %d of %d pixels against baseline, want the menu back at half or more", patch, n, patch.Dx()*patch.Dy())
+	}
+	if *presses != 4 {
+		t.Fatalf("final press count %d, want exactly 4 (control, focus, open, reopen)", *presses)
 	}
 }
 
