@@ -192,8 +192,10 @@ type Controller struct {
 	effects    map[*call]struct{} // calls whose effect started and whose worker hasn't finished
 	ovClear    chan struct{}      // closed when the latest ClearAnnotations (and every earlier one) returned
 
-	modelCache   map[core.AgentKind]modelCacheEntry
-	modelFetches map[core.AgentKind]*modelFetch
+	modelCache    map[core.AgentKind]modelCacheEntry
+	modelFetches  map[core.AgentKind]*modelFetch
+	modelFallback *modelFallbackState
+	selectionGen  uint64 // bumps on every agent/model/effort selection change
 }
 
 // releaseStatus tracks ReleaseAll batches. Mutating effects wait for a pending release and are
