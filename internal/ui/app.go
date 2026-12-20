@@ -247,11 +247,7 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		a.dispatch.Start(
 			func(ev core.Event) {
 				if ev.Kind == core.EvSettings && a.ctl != nil {
-					settings := a.ctl.Settings()
-					a.applySettings(settings)
-					if a.tray != nil {
-						a.tray.setYolo(settings.Approvals == core.ApproveYolo)
-					}
+					a.applySettings(a.ctl.Settings())
 				}
 				if ev.Kind == core.EvState && a.tray != nil {
 					a.tray.setState(ev.State)
@@ -363,13 +359,8 @@ func (a *App) runGTKLoop(
 			gtkApp.Quit()
 			return
 		}
-		a.startTray(func() {
-			a.dispatch.ScheduleDirect(func() {
-				if !shutDown.Load() {
-					gtkApp.Quit()
-				}
-			})
-		}, tray.Run)
+		// Tray actions already execute on this thread, so Quit needs no further marshaling.
+		a.startTray(gtkApp.Quit, tray.Run)
 	})
 
 	gtkApp.ConnectShutdown(func() {

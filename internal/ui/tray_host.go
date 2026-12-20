@@ -102,7 +102,7 @@ func (h *trayHost) enqueueAction(action tray.Action) {
 // dispatchAction runs on the GTK main loop. Menu callbacks can be stale, so enabledness
 // and the state-dependent verb come from the controller now, not from the menu snapshot.
 func (h *trayHost) dispatchAction(action tray.Action) {
-	if h.ctx.Err() != nil || !realTrayAction(action) {
+	if h.ctx.Err() != nil {
 		return
 	}
 	status := h.ctl.Status()
@@ -136,14 +136,8 @@ func (h *trayHost) dispatchAction(action tray.Action) {
 	}
 }
 
-func realTrayAction(action tray.Action) bool {
-	switch action {
-	case tray.Talk, tray.TypeRequest, tray.NewConversation, tray.Open, tray.ToggleYolo, tray.PauseResume, tray.Quit:
-		return true
-	}
-	return false
-}
-
+// trayActionEnabled fails closed: an action the menu model does not list, known or not,
+// is never dispatched.
 func trayActionEnabled(snapshot tray.Snapshot, action tray.Action) bool {
 	for _, item := range snapshot.Items() {
 		if item.Action == action {
