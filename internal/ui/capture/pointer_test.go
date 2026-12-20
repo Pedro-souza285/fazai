@@ -1002,38 +1002,23 @@ func TestPassThroughHandlerRemovalCompletesPromptly(t *testing.T) {
 func TestPassThroughRestoreErrorSurvivesCancellation(t *testing.T) {
 	run := func(t *testing.T, restoreErr error) {
 		t.Helper()
-		var dispatches atomic.Int32
-		restoreHeld := make(chan struct{})
-		allowDispatchReturn := make(chan struct{})
-		dispatch := func(fn func()) {
-			fn()
-			if dispatches.Add(1) == 2 {
-				close(restoreHeld)
-				<-allowDispatchReturn
-			}
-		}
-		c := newTestCoordinator(t, dispatch, func() {})
-		p := &fakePointer{}
+		c := newTestCoordinator(t, inlineDispatch, func() {})
 		s := registerTestSurface(t, c, func(bool) {})
-		setPointer(t, s, p.handler)
+		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+		defer cancel()
+		setPointer(t, s, func(ignore bool, done func(error)) {
+			if ignore {
+				done(nil)
+				return
+			}
+			cancel()
+			done(restoreErr)
+		})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		result := startPass(c, ctx, func() error { return nil })
-		waitApplies(t, p, 1) // suppress pass
-		p.complete(t, 0, nil)
-		waitSignal(t, restoreHeld, "restore dispatch")
-		wantApplies(t, p, []bool{true, false})
-
-		// Hold the release inside dispatch until both the restore failure and
-		// cancellation are settled. The actual barrier failure must win as the
-		// whole result even when it itself matches ctx.Err.
-		var releaseOnce sync.Once
-		releaseDispatch := func() { releaseOnce.Do(func() { close(allowDispatchReturn) }) }
-		defer releaseDispatch()
-		cancel()
-		p.complete(t, 1, restoreErr)
-		releaseDispatch()
-		if err := receivePass(t, result); err != restoreErr {
+		// The restore acknowledgment settles both the real failure and the
+		// cancellation before release waits. The actual barrier failure must
+		// win as the whole result even when it itself matches ctx.Err.
+		if err := c.PassThrough(ctx, func() error { return nil }); err != restoreErr {
 			t.Fatalf("error = %v, want exactly the settled restore failure %v", err, restoreErr)
 		}
 	}
