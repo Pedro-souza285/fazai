@@ -450,7 +450,7 @@ if ! "${docker[@]}" image inspect "$base_image" >/dev/null 2>&1; then
 	die "base image $base_image still isn't present after scripts/ci.sh true"
 fi
 
-image=fazai-ci-browser:latest
+image=fazai-ci-browser:0.37.1
 if ! "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
 	t_img=$SECONDS
 	echo "boat-live: building test-only image $image (chromium, nodejs/npm, agent-browser@0.37.1)"
@@ -459,7 +459,9 @@ if ! "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
 FROM fazai-ci:latest
 RUN pacman -Syu --noconfirm --needed chromium nodejs npm && pacman -Scc --noconfirm
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PUPPETEER_SKIP_DOWNLOAD=1
-RUN npm install -g --no-audit --no-fund agent-browser@0.37.1 && npm cache clean --force
+RUN npm install -g --no-audit --no-fund agent-browser@0.37.1 && \
+    chmod 0755 /usr/lib/node_modules/agent-browser/bin/agent-browser-linux-* && \
+    npm cache clean --force
 DOCKERFILE
 	status=0
 	run_tracked setsid timeout --signal=TERM --kill-after=10s 900s \
