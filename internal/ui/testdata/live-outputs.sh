@@ -3,7 +3,7 @@
 # Run it through the container so host flags stay behind the opt-in boundary:
 #
 #   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-outputs.sh \
-#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]
+#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|pointer|both]
 #
 # Every session boots its own private headless sway (software renderer, no input
 # devices, three outputs) in a fresh /tmp/fazai-live.*/xdg runtime, so nothing
@@ -21,6 +21,8 @@
 #   canvas         ./internal/ui/canvas        ^TestLiveCanvas$
 #   overlay        ./internal/ui               ^TestLiveOverlay$
 #   window         ./internal/ui               ^TestLiveWindow$
+#   pointer        ./internal/ui/capture/pointergtk and ./internal/ui/hud
+#                  frame-barrier, real-pointer input-region and HUD restore tests
 #   interaction    ./internal/ui               ^TestLiveInteraction$ (real keys and
 #                  pointer through a virtual keyboard and pointer, warmed before the
 #                  window maps; keyboard and focus of the window and its pages)
@@ -74,9 +76,9 @@ if [[ -z ${FAZAI_OUTPUTS_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1500s "$dir/live-outputs.sh" "$@"
 fi
 mode=${1:-both}
-usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both]"
+usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|pointer|both]"
 case "$mode" in
-	smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both) ;;
+	smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|pointer|both) ;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -424,6 +426,14 @@ case "$mode" in
 		build_test interaction ./internal/ui \
 			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
 		run_test interaction ./internal/ui TestLiveInteraction 1
+		;;
+	pointer)
+		build_test pointer ./internal/ui/capture/pointergtk ./internal/ui/capture/pointergtk
+		build_test hudpointer ./internal/ui/hud ./internal/ui/hud,./internal/ui/capture/pointergtk
+		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantCommitBarrier
+		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantInputRegions
+		run_test pointer ./internal/ui/capture/pointergtk TestLivePopupPassThrough
+		run_test hudpointer ./internal/ui/hud TestLiveHUDPointerRestore
 		;;
 	ime)
 		build_test ime ./internal/ui/hud ./internal/ui/hud

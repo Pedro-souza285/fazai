@@ -173,12 +173,16 @@ func (s *surfaceOverlay) Pulse(p desktop.Point, kind core.PulseKind) {
 	s.post(func() { s.host.pulse(p, kind, start) })
 }
 
-// PassThrough is a placeholder that runs fn as is; phase 2 (fz-ui) empties the input regions.
+// PassThrough delegates to capture.Coordinator, with which every input-region
+// participant registers before it can intercept pointer input.
 func (s *surfaceOverlay) PassThrough(ctx context.Context, fn func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if s.initErr != nil {
+		return s.initErr
 	}
-	return fn()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.coord.PassThrough(ctx, fn)
 }
 
 // HideForCapture hides every registered fazai surface, waits for the compositor

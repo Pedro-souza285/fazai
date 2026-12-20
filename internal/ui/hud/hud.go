@@ -17,6 +17,7 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
+	"github.com/nathabonfim59/fazai/internal/ui/capture/pointergtk"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/dots"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
@@ -55,6 +56,7 @@ const maxTimeout = time.Hour
 type HUD struct {
 	model   *hudmodel.Model
 	surface *capture.Surface
+	pointer *pointergtk.Participant
 	w       *widgets
 	css     *gtk.CSSProvider
 	display *gdk.Display
@@ -153,6 +155,12 @@ func New(app *gtk.Application, coord *capture.Coordinator, model *hudmodel.Model
 		return nil, fmt.Errorf("hud: register capture surface: %w", err)
 	}
 	h.surface = surface
+	pointer, err := pointergtk.NewParticipant(win, h.surface, h.restoreInputRegion)
+	if err != nil {
+		h.teardown()
+		return nil, fmt.Errorf("hud: register pointer participant: %w", err)
+	}
+	h.pointer = pointer
 	return h, nil
 }
 
@@ -204,6 +212,10 @@ func (h *HUD) teardown() {
 	if h.tickID != 0 {
 		h.w.capsule.RemoveTickCallback(h.tickID)
 		h.tickID = 0
+	}
+	if h.pointer != nil {
+		h.pointer.Close()
+		h.pointer = nil
 	}
 	if h.surface != nil {
 		h.surface.Unregister()
