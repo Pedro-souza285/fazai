@@ -606,9 +606,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !lastRow.btn.GrabFocus() {
 		t.Fatal("the last visible model row did not take focus")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Down, 0) {
-		t.Fatal("Down at the page end was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Down, 0)
 	if p.picker.page != 1 {
 		t.Fatalf("Down at the page end went to page %d, want 1", p.picker.page)
 	}
@@ -616,9 +614,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Down at the page end did not focus the first row of the next page")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Up, 0) {
-		t.Fatal("Up at the page start was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Up, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("Up at the page start went to page %d, want 0", p.picker.page)
 	}
@@ -626,9 +622,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[pickerPageSize-1].btn.IsFocus() {
 		t.Error("Up at the page start did not focus the last row of the previous page")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_End, 0) {
-		t.Fatal("End was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_End, 0)
 	if p.picker.page != 2 {
 		t.Fatalf("End went to page %d, want the last page 2", p.picker.page)
 	}
@@ -636,9 +630,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[6].btn.IsFocus() {
 		t.Error("End did not focus the last row")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Home, 0) {
-		t.Fatal("Home was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Home, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("Home went to page %d, want 0", p.picker.page)
 	}
@@ -650,9 +642,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	keysView := p.picker.view
 	keysLabel := p.picker.pageLabel.Text()
 	keysRows := modelListChildren(p)
-	if !pickerDispatchKey(t, p, gdk.KEY_Down, 0) {
-		t.Fatal("within-page Down was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Down, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("within-page Down went to page %d, want 0", p.picker.page)
 	}
@@ -673,9 +663,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 			}
 		}
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Up, 0) {
-		t.Fatal("within-page Up was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Up, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("within-page Up went to page %d, want 0", p.picker.page)
 	}
@@ -686,9 +674,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !reflect.DeepEqual(p.picker.view, keysView) || p.picker.pageLabel.Text() != keysLabel {
 		t.Error("within-page Up rewrote cached view or page label")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Page_Down, 0) {
-		t.Fatal("Page Down was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Page_Down, 0)
 	if p.picker.page != 1 {
 		t.Fatalf("Page Down went to page %d, want 1", p.picker.page)
 	}
@@ -696,9 +682,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Page Down did not keep the row position on the next page")
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Page_Up, 0) {
-		t.Fatal("Page Up was not handled")
-	}
+	pickerDispatchKey(t, p, gdk.KEY_Page_Up, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("Page Up went to page %d, want 0", p.picker.page)
 	}
@@ -706,7 +690,8 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Page Up did not keep the row position on the previous page")
 	}
-	if pickerDispatchKey(t, p, gdk.KEY_Down, gdk.ShiftMask) {
+	pickerDispatchKey(t, p, gdk.KEY_Down, gdk.ShiftMask)
+	if p.picker.key(gdk.KEY_Down, gdk.ShiftMask) {
 		t.Error("Shift+Down was consumed by the picker")
 	}
 	if p.picker.page != 0 {
@@ -740,10 +725,14 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if p.picker.page != 1 {
 		t.Errorf("Previous went to page %d, want 1", p.picker.page)
 	}
-	if !pickerDispatchKey(t, p, gdk.KEY_Home, 0) {
-		t.Fatal("Home was not handled")
+	pickerDispatchKey(t, p, gdk.KEY_Home, 0)
+	if p.picker.page != 0 {
+		t.Errorf("Home after Previous left page %d, want page 0", p.picker.page)
 	}
 	requireRowCount(t, p, pickerPageSize)
+	if !p.picker.rows[0].btn.IsFocus() {
+		t.Error("Home after Previous did not focus the first row")
+	}
 
 	// A draft agent is separate from the saved agent's setup check, and a real agent switch
 	// clears the stored query and the search field.
@@ -1075,16 +1064,13 @@ func pickerKeyController(t *testing.T, p *Page) *gtk.EventControllerKey {
 }
 
 // pickerDispatchKey emits key-pressed on the picker's own controller, the handler GTK
-// invokes for a focused row, so the list's connection and return value are exercised
-// without injecting desktop input.
-func pickerDispatchKey(t *testing.T, p *Page, keyval uint, mods gdk.ModifierType) bool {
+// invokes for a focused row. gotk4's Object.Emit leaves a gboolean signal return
+// uninitialized (GoValue reports glib.InvalidValue), so handling is proven through the
+// observable state and focus changes after the emit; return-value checks such as modified
+// chords call pk.key directly only where it has no side effects.
+func pickerDispatchKey(t *testing.T, p *Page, keyval uint, mods gdk.ModifierType) {
 	t.Helper()
-	ret := pickerKeyController(t, p).Emit("key-pressed", uint32(keyval), uint32(0), uint32(mods))
-	handled, ok := ret.(bool)
-	if !ok {
-		t.Fatalf("key-pressed returned %T, want bool", ret)
-	}
-	return handled
+	pickerKeyController(t, p).Emit("key-pressed", uint32(keyval), uint32(0), uint32(mods))
 }
 
 // activate is Space or Enter on a button: GTK animates the press and emits clicked when
