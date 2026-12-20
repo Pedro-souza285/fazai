@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dispatch } from './commands.js';
 
+const NO_RECEIVER = 'Could not establish connection. Receiving end does not exist.';
+
 function emitter() {
   const listeners = new Set();
   return {
@@ -34,7 +36,9 @@ function makeChrome({ tabs = [], windows = [{ id: 1, type: 'normal', focused: tr
     tabs: tabs.map((tab) => ({ status: 'complete', title: '', active: false, ...tab })),
     sent: [],
     captures: [],
+    injections: [],
     onSendMessage: null,
+    onInject: null,
     captureResult: 'data:image/png;base64,iVBORw0KGgo=',
   };
   const onUpdated = emitter();
@@ -154,6 +158,16 @@ function makeChrome({ tabs = [], windows = [{ id: 1, type: 'normal', focused: tr
       onUpdated,
       onRemoved,
     },
+    scripting: {
+      executeScript: async (options) => {
+        const entry = clone(options);
+        state.injections.push(entry);
+        if (state.onInject) {
+          return state.onInject(entry, state);
+        }
+        return [];
+      },
+    },
     state,
     emitUpdated(tabID, changeInfo, tab) {
       onUpdated.emit(tabID, changeInfo, tab);
@@ -177,12 +191,13 @@ function tab(id, url, extra = {}) {
   };
 }
 
-function context(connection = {}, signal) {
+function context(connection = {}, signal, extra = {}) {
   return {
     id: 'command-1',
     deadlineMs: Date.now() + 5000,
     signal,
     connection,
+    ...extra,
   };
 }
 
@@ -233,6 +248,7 @@ test('manifest uses fixed identity, capture permission, and ordered http(s) cont
     .join('');
   assert.equal(extensionID, 'ffjknmdagadmjdipnkiijkgplmoianch');
   assert.deepEqual(manifest.host_permissions, ['<all_urls>']);
+  assert.deepEqual([...manifest.permissions].sort(), ['nativeMessaging', 'scripting', 'tabs']);
   assert.deepEqual(manifest.content_scripts[0].js, ['snapshot.js', 'content.js']);
   assert.deepEqual(manifest.content_scripts[0].matches, ['http://*/*', 'https://*/*']);
   assert.equal(manifest.content_scripts[0].all_frames, false);
@@ -280,18 +296,43 @@ test('unknown methods and unexpected arguments are rejected', async () => {
   }, context()), /Unknown argument/);
 });
 
-test('activate, close, and navigate are browser-level operations on chrome://newtab', async () => {
+test('activate, close, and navigate reject non-http(s) source tabs with no effect', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'chrome://newtab/', { active: false })] });
+  let dispatches = 0;
+  const onDispatch = { markEffectDispatched: () => { dispatches += 1; } };
+  let mutations = 0;
+  const originalWindowUpdate = chrome.windows.update;
+  const originalTabUpdate = chrome.tabs.update;
+  const originalTabRemove = chrome.tabs.remove;
+  chrome.windows.update = (...args) => { mutations += 1; return originalWindowUpdate(...args); };
+  chrome.tabs.update = (...args) => { mutations += 1; return originalTabUpdate(...args); };
+  chrome.tabs.remove = (...args) => { mutations += 1; return originalTabRemove(...args); };
+
+  await assert.rejects(dispatch(chrome, 'activate', { tab_id: 10 }, context({}, undefined, onDispatch)), /Browser-internal/);
+  await assert.rejects(dispatch(chrome, 'navigate', {
+    tab_id: 10,
+    url: 'https://example.test/',
+  }, context({}, undefined, onDispatch)), /Browser-internal/);
+  await assert.rejects(dispatch(chrome, 'close', { tab_id: 10 }, context({}, undefined, onDispatch)), /Browser-internal/);
+  assert.equal(mutations, 0);
+  assert.equal(dispatches, 0);
+  assert.equal(chrome.state.tabs.length, 1);
+  assert.equal(chrome.state.tabs[0].url, 'chrome://newtab/');
+  assert.equal(chrome.state.tabs[0].active, false);
+});
+
+test('activate, close, and navigate work on normal http(s) tabs', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/', { active: false })] });
   const activated = await dispatch(chrome, 'activate', { tab_id: 10 }, context());
   assert.equal(activated.tab_id, 10);
   assert.equal(chrome.state.tabs[0].active, true);
 
   const navigated = await dispatch(chrome, 'navigate', {
     tab_id: 10,
-    url: 'https://example.test/',
+    url: 'https://next.test/',
   }, context());
-  assert.equal(navigated.url, 'https://example.test/');
-  assert.equal(chrome.state.tabs[0].url, 'https://example.test/');
+  assert.equal(navigated.url, 'https://next.test/');
+  assert.equal(chrome.state.tabs[0].url, 'https://next.test/');
 
   chrome.state.tabs[0].status = 'complete';
   const closed = await dispatch(chrome, 'close', { tab_id: 10 }, context());
@@ -457,7 +498,42 @@ test('ref action rejects after active tab or URL changes', async () => {
   }, context(connection)), /stale|URL/);
 });
 
-test('content cancellation uses original tab id, awaits terminal reply, then reports cancellation', async () => {
+test('content cancellation awaits terminal settlement and returns the validated result', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const connection = {};
+  await snapshot(chrome, connection);
+  const contentReply = deferred();
+  let dispatches = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    return contentReply.promise;
+  };
+  const controller = new AbortController();
+  const operation = dispatch(chrome, 'click', {
+    snapshot_id: 'snap-1',
+    ref: '@e1',
+  }, context(connection, controller.signal, {
+    markEffectDispatched: () => { dispatches += 1; },
+  }));
+  const state = observe(operation);
+  await tick();
+  assert.equal(dispatches, 1);
+  controller.abort();
+  await tick();
+  assert.equal(state(), 'pending');
+  const cancel = chrome.state.sent.find((entry) => entry.message.type === 'fazai-cancel');
+  assert.equal(cancel.tabID, 10);
+  assert.equal(cancel.options.frameId, 0);
+  assert.equal(cancel.message.id, chrome.state.sent[0].message.id);
+  contentReply.resolve({ result: { text: 'effect finished' } });
+  const result = await operation;
+  assert.deepEqual(result, { text: 'effect finished' });
+  assert.equal(dispatches, 1);
+});
+
+test('cancelled content effect with an error or failed reply reports an unknown outcome', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
   const connection = {};
   await snapshot(chrome, connection);
@@ -473,21 +549,44 @@ test('content cancellation uses original tab id, awaits terminal reply, then rep
     snapshot_id: 'snap-1',
     ref: '@e1',
   }, context(connection, controller.signal));
-  const state = observe(operation);
   await tick();
   controller.abort();
+  contentReply.resolve({ error: 'Canceled' });
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Browser action outcome unknown');
+    return true;
+  });
+
+  const failed = deferred();
+  let sends = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    sends += 1;
+    return failed.promise;
+  };
+  const secondController = new AbortController();
+  const second = dispatch(chrome, 'fill', {
+    snapshot_id: 'snap-1',
+    ref: '@e1',
+    text: 'hello',
+  }, {
+    ...context(connection, secondController.signal),
+    id: 'command-fill',
+  });
   await tick();
-  assert.equal(state(), 'pending');
-  const cancel = chrome.state.sent.find((entry) => entry.message.type === 'fazai-cancel');
-  assert.equal(cancel.tabID, 10);
-  assert.equal(cancel.options.frameId, 0);
-  assert.equal(cancel.message.id, chrome.state.sent[0].message.id);
-  contentReply.resolve({ result: { text: 'effect finished' } });
-  await assert.rejects(operation, /Cancelled/);
+  secondController.abort();
+  failed.reject(new Error('The message port closed before a response was received.'));
+  await assert.rejects(second, (error) => {
+    assert.equal(error.message, 'Browser action outcome unknown');
+    return true;
+  });
+  assert.equal(sends, 1);
 });
 
-test('tab mutation does not settle before the Chrome API mutation settles', async () => {
-  const chrome = makeChrome({ tabs: [tab(10, 'chrome://newtab/')] });
+test('tab mutation awaits terminal settlement and returns the validated result after cancellation', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://start.test/')] });
   let applyMutation;
   chrome.tabs.update = () => new Promise((resolve) => {
     applyMutation = () => {
@@ -496,19 +595,26 @@ test('tab mutation does not settle before the Chrome API mutation settles', asyn
     };
   });
   const controller = new AbortController();
+  let dispatches = 0;
   const operation = dispatch(chrome, 'navigate', {
     tab_id: 10,
     url: 'https://example.test/',
-  }, context({}, controller.signal));
+  }, context({}, controller.signal, {
+    markEffectDispatched: () => { dispatches += 1; },
+  }));
   const state = observe(operation);
   await tick();
   assert.equal(typeof applyMutation, 'function');
+  assert.equal(dispatches, 1);
   controller.abort();
   await tick();
   assert.equal(state(), 'pending');
   applyMutation();
-  await assert.rejects(operation, /Cancelled/);
+  const result = await operation;
+  assert.equal(result.text, 'Navigated tab 10');
+  assert.equal(result.url, 'https://example.test/');
   assert.equal(chrome.state.tabs[0].url, 'https://example.test/');
+  assert.equal(dispatches, 1);
 });
 
 test('screenshot validates active tab before and after and returns png data', async () => {
@@ -739,7 +845,12 @@ test('content request IDs are namespaced per connection and cancel repeats the f
   assert.equal(cancel.tabID, 10);
   assert.equal(cancel.message.id, forwarded.message.id);
   reply.resolve({ result: { text: 'clicked' } });
-  await assert.rejects(operation, /Cancelled/);
+  const result = await operation;
+  assert.deepEqual(result, { text: 'clicked' });
+  assert.equal(
+    chrome.state.sent.filter((entry) => entry.message.type === 'fazai-cancel').length,
+    1,
+  );
 
   const second = {};
   await snapshot(chrome, second);
@@ -836,8 +947,8 @@ test('selector wait timeout cancels at the wait timeout and awaits the terminal 
   }
 });
 
-test('cancelled tab mutation reports cancellation only after the mutation rejects', async () => {
-  const chrome = makeChrome({ tabs: [tab(10, 'chrome://newtab/')] });
+test('cancelled tab mutation awaits rejection and reports an unknown outcome', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
   let rejectMutation;
   chrome.tabs.update = () => new Promise((resolve, reject) => {
     rejectMutation = reject;
@@ -845,7 +956,7 @@ test('cancelled tab mutation reports cancellation only after the mutation reject
   const controller = new AbortController();
   const operation = dispatch(chrome, 'navigate', {
     tab_id: 10,
-    url: 'https://example.test/',
+    url: 'https://next.test/',
   }, context({}, controller.signal));
   const state = observe(operation);
   await tick();
@@ -853,10 +964,13 @@ test('cancelled tab mutation reports cancellation only after the mutation reject
   await tick();
   assert.equal(state(), 'pending');
   rejectMutation(new Error('boomed'));
-  await assert.rejects(operation, /Cancelled/);
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Browser action outcome unknown');
+    return true;
+  });
 });
 
-test('cancellation after window focus prevents tab activation', async () => {
+test('cancellation after window focus prevents tab activation and reports an unknown outcome', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/', { active: false })] });
   let finishFocus;
   chrome.windows.update = () => new Promise((resolve) => {
@@ -867,15 +981,23 @@ test('cancellation after window focus prevents tab activation', async () => {
     tabUpdates += 1;
   };
   const controller = new AbortController();
-  const operation = dispatch(chrome, 'activate', { tab_id: 10 }, context({}, controller.signal));
+  let dispatches = 0;
+  const operation = dispatch(chrome, 'activate', { tab_id: 10 }, context({}, controller.signal, {
+    markEffectDispatched: () => { dispatches += 1; },
+  }));
   const state = observe(operation);
   await tick();
+  assert.equal(dispatches, 1);
   controller.abort();
   await tick();
   assert.equal(state(), 'pending');
   finishFocus(clone(chrome.state.windows[0]));
-  await assert.rejects(operation, /Cancelled/);
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Browser action outcome unknown');
+    return true;
+  });
   assert.equal(tabUpdates, 0);
+  assert.equal(dispatches, 1);
 });
 
 test('text rejects content result URLs that do not match the captured tab', async () => {
@@ -986,13 +1108,574 @@ test('wait cleans up listeners when control cancels before event wait attaches h
   }
 });
 
-test('tabs inventory quotes titles and URLs safely', async () => {
+test('tabs inventory quotes titles safely and removes query, fragment, and credentials from URLs', async () => {
   const title = 'quote "and" backslash \\ tab';
-  const url = 'https://example.test/?q="quoted"&x=\\';
+  const url = 'https://user:secret@example.test/?q="quoted"&x=\\#frag';
   const chrome = makeChrome({
     tabs: [tab(10, url, { title, active: true })],
   });
   const result = await dispatch(chrome, 'tabs', {}, context({}));
   assert.equal(result.text.includes(`title=${JSON.stringify(title)}`), true);
-  assert.equal(result.text.includes(`url=${JSON.stringify(url)}`), true);
+  assert.equal(result.tabs[0].url, 'https://example.test/');
+  assert.equal(result.text.includes('url="https://example.test/"'), true);
+  assert.equal(result.text.includes('secret'), false);
+  assert.equal(result.text.includes('quoted'), false);
+  assert.equal(result.text.includes('frag'), false);
+});
+
+test('tabs inventory includes only valid normal window http(s) tabs and bounds the count', async () => {
+  const tabs = [
+    tab(10, 'https://user:secret@example.test/path?token=abc#frag', {
+      title: 'Example page',
+      active: true,
+    }),
+    tab(11, 'chrome://settings/', { active: false }),
+    tab(12, 'file:///etc/passwd', { active: false }),
+    tab(13, 'http://plain.test/a?q=1#hash', { active: false }),
+    tab(14, 'https://popup.test/', { windowId: 2, active: true }),
+    tab(15, 'not a url', { active: false }),
+    { id: 16, url: 'https://invalid-id.test/', active: false },
+    tab(17, 'https://example.test/b?x=1', { windowId: 1, active: false }),
+  ];
+  for (let index = 0; index < 60; index += 1) {
+    tabs.push(tab(100 + index, `https://bulk.test/${index}?token=${index}#part`, { active: false }));
+  }
+  const chrome = makeChrome({
+    tabs,
+    windows: [
+      { id: 1, type: 'normal', focused: true },
+      { id: 2, type: 'popup', focused: false },
+    ],
+  });
+  const result = await dispatch(chrome, 'tabs', {}, context({}));
+  assert.equal(result.total, 63);
+  assert.equal(result.tabs.length, 50);
+  assert.deepEqual(
+    result.tabs.slice(0, 3).map((item) => [item.tab_id, item.url]),
+    [
+      [10, 'https://example.test/path'],
+      [13, 'http://plain.test/a'],
+      [17, 'https://example.test/b'],
+    ],
+  );
+  assert.equal(result.tabs[0].title, 'Example page');
+  assert.equal(result.text.startsWith('63 tabs\n'), true);
+  assert.equal(result.text.includes('tab 11 '), false);
+  assert.equal(result.text.includes('tab 12 '), false);
+  assert.equal(result.text.includes('tab 14 '), false);
+  assert.equal(result.text.includes('tab 15 '), false);
+  assert.equal(result.text.includes('tab 16 '), false);
+  assert.equal(result.text.includes('secret'), false);
+  assert.equal(result.text.includes('token'), false);
+  assert.equal(result.text.includes('#frag'), false);
+  assert.match(result.text, /truncated$/);
+});
+
+test('explicit tab operations revalidate URL and identity before dispatching effects', async () => {
+  for (const operation of ['activate', 'close', 'navigate']) {
+    const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+    const originalGet = chrome.tabs.get.bind(chrome.tabs);
+    let gets = 0;
+    chrome.tabs.get = async (id) => {
+      gets += 1;
+      const current = await originalGet(id);
+      if (gets >= 2) {
+        current.url = 'https://changed.test/';
+      }
+      return current;
+    };
+    let mutations = 0;
+    let dispatches = 0;
+    chrome.windows.update = async () => { mutations += 1; return clone(chrome.state.windows[0]); };
+    chrome.tabs.update = async () => { mutations += 1; return clone(chrome.state.tabs[0]); };
+    chrome.tabs.remove = async () => { mutations += 1; };
+    const args = operation === 'navigate'
+      ? { tab_id: 10, url: 'https://next.test/' }
+      : { tab_id: 10 };
+    await assert.rejects(dispatch(chrome, operation, args, context({}, undefined, {
+      markEffectDispatched: () => { dispatches += 1; },
+    })), /URL changed/);
+    assert.equal(mutations, 0, operation);
+    assert.equal(dispatches, 0, operation);
+  }
+
+  const moved = makeChrome({
+    tabs: [tab(10, 'https://example.test/')],
+    windows: [
+      { id: 1, type: 'normal', focused: true },
+      { id: 2, type: 'normal', focused: false },
+    ],
+  });
+  const originalMovedGet = moved.tabs.get.bind(moved.tabs);
+  let movedGets = 0;
+  moved.tabs.get = async (id) => {
+    movedGets += 1;
+    const current = await originalMovedGet(id);
+    if (movedGets >= 2) {
+      current.windowId = 2;
+    }
+    return current;
+  };
+  let movedMutations = 0;
+  let movedDispatches = 0;
+  moved.tabs.remove = async () => { movedMutations += 1; };
+  await assert.rejects(dispatch(moved, 'close', { tab_id: 10 }, context({}, undefined, {
+    markEffectDispatched: () => { movedDispatches += 1; },
+  })), /moved/);
+  assert.equal(movedMutations, 0);
+  assert.equal(movedDispatches, 0);
+});
+
+test('effect dispatch callback runs once immediately before each validated mutation', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/', { active: false })] });
+  const events = [];
+  const originalWindowUpdate = chrome.windows.update.bind(chrome.windows);
+  const originalTabUpdate = chrome.tabs.update.bind(chrome.tabs);
+  chrome.windows.update = async (...args) => {
+    events.push('focus');
+    return originalWindowUpdate(...args);
+  };
+  chrome.tabs.update = async (...args) => {
+    events.push('activate');
+    return originalTabUpdate(...args);
+  };
+  let dispatches = 0;
+  const result = await dispatch(chrome, 'activate', { tab_id: 10 }, context({}, undefined, {
+    markEffectDispatched: () => {
+      dispatches += 1;
+      events.push('dispatch');
+    },
+  }));
+  assert.equal(result.tab_id, 10);
+  assert.equal(dispatches, 1);
+  assert.deepEqual(events, ['dispatch', 'focus', 'activate']);
+});
+
+test('pre-dispatch cancellation keeps Cancelled and never marks or invokes an effect', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const originalGet = chrome.tabs.get.bind(chrome.tabs);
+  let release;
+  let delayFirst = true;
+  chrome.tabs.get = async (id) => {
+    if (delayFirst) {
+      delayFirst = false;
+      await new Promise((resolve) => { release = resolve; });
+    }
+    return originalGet(id);
+  };
+  let updates = 0;
+  let dispatches = 0;
+  chrome.tabs.update = async () => { updates += 1; };
+  const controller = new AbortController();
+  const operation = dispatch(chrome, 'navigate', {
+    tab_id: 10,
+    url: 'https://next.test/',
+  }, context({}, controller.signal, {
+    markEffectDispatched: () => { dispatches += 1; },
+  }));
+  const state = observe(operation);
+  await tick();
+  assert.equal(typeof release, 'function');
+  controller.abort();
+  release();
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Cancelled');
+    return true;
+  });
+  assert.equal(state(), 'rejected');
+  assert.equal(updates, 0);
+  assert.equal(dispatches, 0);
+});
+
+test('cancelled open and close effects await settlement and report unknown on failure', async () => {
+  for (const operation of ['open', 'close']) {
+    const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+    let rejectMutation;
+    chrome.tabs.create = () => new Promise((resolve, reject) => { rejectMutation = reject; });
+    chrome.tabs.remove = () => new Promise((resolve, reject) => { rejectMutation = reject; });
+    const controller = new AbortController();
+    let dispatches = 0;
+    const args = operation === 'open' ? { url: 'https://new.test/' } : { tab_id: 10 };
+    const pending = dispatch(chrome, operation, args, context({}, controller.signal, {
+      markEffectDispatched: () => { dispatches += 1; },
+    }));
+    const state = observe(pending);
+    await tick();
+    assert.equal(typeof rejectMutation, 'function', operation);
+    assert.equal(dispatches, 1, operation);
+    controller.abort();
+    await tick();
+    assert.equal(state(), 'pending', operation);
+    rejectMutation(new Error('failed'));
+    await assert.rejects(pending, (error) => {
+      assert.equal(error.message, 'Browser action outcome unknown');
+      return true;
+    });
+  }
+});
+
+test('post-dispatch deadline returns the validated result or unknown, never Deadline exceeded', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let resolveUpdate;
+  chrome.tabs.update = () => new Promise((resolve) => { resolveUpdate = resolve; });
+  const pending = dispatch(chrome, 'navigate', {
+    tab_id: 10,
+    url: 'https://next.test/',
+  }, {
+    id: 'deadline-success',
+    connection: {},
+    deadlineMs: Date.now() + 40,
+    markEffectDispatched: () => {},
+  });
+  await tick();
+  assert.equal(typeof resolveUpdate, 'function');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  resolveUpdate(clone(chrome.state.tabs[0]));
+  const result = await pending;
+  assert.equal(result.url, 'https://next.test/');
+
+  const failing = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let rejectUpdate;
+  failing.tabs.update = () => new Promise((resolve, reject) => { rejectUpdate = reject; });
+  const failed = dispatch(failing, 'navigate', {
+    tab_id: 10,
+    url: 'https://next.test/',
+  }, {
+    id: 'deadline-failure',
+    connection: {},
+    deadlineMs: Date.now() + 40,
+    markEffectDispatched: () => {},
+  });
+  await tick();
+  assert.equal(typeof rejectUpdate, 'function');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  rejectUpdate(new Error('failed'));
+  await assert.rejects(failed, (error) => {
+    assert.equal(error.message, 'Browser action outcome unknown');
+    return true;
+  });
+});
+
+test('snapshot injects top-frame isolated content scripts once on exact no-receiver and retries once', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let sends = 0;
+  let dispatches = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    sends += 1;
+    if (sends === 1) {
+      return Promise.reject(new Error(NO_RECEIVER));
+    }
+    return Promise.resolve({
+      result: { text: 'tree', snapshot_id: 'snap-1', url: 'https://example.test/' },
+    });
+  };
+  const connection = {};
+  const result = await dispatch(chrome, 'snapshot', {}, context(connection, undefined, {
+    markEffectDispatched: () => { dispatches += 1; },
+  }));
+  assert.equal(result.snapshot_id, 'snap-1');
+  assert.equal(result.text.startsWith('Snapshot snap-1 in tab 10 at https://example.test/\n'), true);
+  assert.equal(sends, 2);
+  assert.equal(dispatches, 0);
+  assert.equal(chrome.state.injections.length, 1);
+  assert.deepEqual(chrome.state.injections[0], {
+    target: { tabId: 10, frameIds: [0] },
+    files: ['snapshot.js', 'content.js'],
+  });
+  const forwarded = chrome.state.sent.filter((entry) => entry.message.type === 'fazai');
+  assert.equal(forwarded.length, 2);
+  assert.equal(forwarded[0].message.id, forwarded[1].message.id);
+  assert.equal(forwarded[0].options.frameId, 0);
+  assert.equal(forwarded[1].options.frameId, 0);
+});
+
+test('text injects once on exact no-receiver and retries once', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let sends = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    sends += 1;
+    if (sends === 1) {
+      return Promise.reject(new Error(NO_RECEIVER));
+    }
+    return Promise.resolve({ result: { text: 'rendered', url: 'https://example.test/' } });
+  };
+  const result = await dispatch(chrome, 'text', {}, context({}));
+  assert.equal(result.text, 'rendered');
+  assert.equal(sends, 2);
+  assert.equal(chrome.state.injections.length, 1);
+  assert.deepEqual(chrome.state.injections[0], {
+    target: { tabId: 10, frameIds: [0] },
+    files: ['snapshot.js', 'content.js'],
+  });
+});
+
+test('selector wait probe injects once on exact no-receiver and retries once', async () => {
+  const chrome = makeChrome({
+    tabs: [tab(10, 'https://example.test/', { active: false })],
+  });
+  let sends = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    sends += 1;
+    if (sends === 1) {
+      return Promise.reject(new Error(NO_RECEIVER));
+    }
+    return Promise.resolve({ result: { text: 'visible', url: 'https://example.test/' } });
+  };
+  const result = await dispatch(chrome, 'wait', {
+    tab_id: 10,
+    selector: '#ready',
+    timeout_ms: 1000,
+  }, context({}));
+  assert.match(result.text, /selector is visible/);
+  assert.equal(sends, 2);
+  assert.equal(chrome.state.injections.length, 1);
+  assert.deepEqual(chrome.state.injections[0], {
+    target: { tabId: 10, frameIds: [0] },
+    files: ['snapshot.js', 'content.js'],
+  });
+});
+
+test('read-only retry is attempted once and injection failure does not retry', async () => {
+  const repeated = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let repeatedSends = 0;
+  repeated.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    repeatedSends += 1;
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  await assert.rejects(dispatch(repeated, 'snapshot', {}, context({})), /fresh snapshot/);
+  assert.equal(repeatedSends, 2);
+  assert.equal(repeated.state.injections.length, 1);
+
+  const failedInject = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let failedSends = 0;
+  failedInject.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    failedSends += 1;
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  failedInject.state.onInject = () => {
+    throw new Error('Cannot access contents of url');
+  };
+  await assert.rejects(
+    dispatch(failedInject, 'snapshot', {}, context({})),
+    /injection failed/i,
+  );
+  assert.equal(failedSends, 1);
+  assert.equal(failedInject.state.injections.length, 1);
+});
+
+test('other send errors, restricted tabs, and cancellation never inject or retry', async () => {
+  for (const message of [
+    'The message port closed before a response was received.',
+    'Could not establish connection.',
+    `${NO_RECEIVER} `,
+  ]) {
+    const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+    let sends = 0;
+    chrome.state.onSendMessage = (entry) => {
+      if (entry.message.type === 'fazai-cancel') {
+        return Promise.resolve(undefined);
+      }
+      sends += 1;
+      return Promise.reject(new Error(message));
+    };
+    await assert.rejects(dispatch(chrome, 'text', {}, context({})), /Content message failed/);
+    assert.equal(sends, 1);
+    assert.equal(chrome.state.injections.length, 0);
+  }
+
+  const restricted = makeChrome({ tabs: [tab(10, 'chrome://newtab/')] });
+  await assert.rejects(dispatch(restricted, 'snapshot', {}, context({})), /Browser-internal/);
+  assert.equal(restricted.state.sent.length, 0);
+  assert.equal(restricted.state.injections.length, 0);
+
+  const cancelled = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const reply = deferred();
+  let cancelledSends = 0;
+  cancelled.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    cancelledSends += 1;
+    return reply.promise;
+  };
+  const controller = new AbortController();
+  const operation = dispatch(cancelled, 'snapshot', {}, context({}, controller.signal));
+  await tick();
+  controller.abort();
+  await tick();
+  reply.reject(new Error(NO_RECEIVER));
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Cancelled');
+    return true;
+  });
+  assert.equal(cancelledSends, 1);
+  assert.equal(cancelled.state.injections.length, 0);
+
+  const duringInject = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let resolveInject;
+  duringInject.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  duringInject.state.onInject = () => new Promise((resolve) => { resolveInject = resolve; });
+  const injectController = new AbortController();
+  const injecting = dispatch(duringInject, 'snapshot', {}, context({}, injectController.signal));
+  const injectingState = observe(injecting);
+  await tick();
+  assert.equal(duringInject.state.injections.length, 1);
+  assert.equal(typeof resolveInject, 'function');
+  injectController.abort();
+  resolveInject([]);
+  await assert.rejects(injecting, (error) => {
+    assert.equal(error.message, 'Cancelled');
+    return true;
+  });
+  assert.equal(injectingState(), 'rejected');
+  assert.equal(
+    duringInject.state.sent.filter((entry) => entry.message.type === 'fazai').length,
+    1,
+  );
+});
+
+test('injection revalidates tab identity, URL, and active state before and after executeScript', async () => {
+  const before = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let beforeSends = 0;
+  before.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    beforeSends += 1;
+    before.state.tabs[0].url = 'https://changed.test/';
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  await assert.rejects(
+    dispatch(before, 'snapshot', {}, context({})),
+    /URL changed|Active tab/,
+  );
+  assert.equal(beforeSends, 1);
+  assert.equal(before.state.injections.length, 0);
+
+  const afterUrl = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let afterUrlSends = 0;
+  afterUrl.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    afterUrlSends += 1;
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  afterUrl.state.onInject = () => {
+    afterUrl.state.tabs[0].url = 'https://changed.test/';
+    return Promise.resolve([]);
+  };
+  await assert.rejects(
+    dispatch(afterUrl, 'text', {}, context({})),
+    /URL changed|Active tab/,
+  );
+  assert.equal(afterUrlSends, 1);
+  assert.equal(afterUrl.state.injections.length, 1);
+
+  const afterActive = makeChrome({
+    tabs: [
+      tab(10, 'https://example.test/', { active: true }),
+      tab(11, 'https://other.test/', { active: false }),
+    ],
+  });
+  let afterActiveSends = 0;
+  afterActive.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    afterActiveSends += 1;
+    return Promise.reject(new Error(NO_RECEIVER));
+  };
+  afterActive.state.onInject = () => {
+    afterActive.state.tabs[0].active = false;
+    afterActive.state.tabs[1].active = true;
+    return Promise.resolve([]);
+  };
+  await assert.rejects(
+    dispatch(afterActive, 'text', {}, context({})),
+    /Active tab changed/,
+  );
+  assert.equal(afterActiveSends, 1);
+  assert.equal(afterActive.state.injections.length, 1);
+});
+
+test('effect commands never inject or retry after no-receiver or other send errors', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const connection = {};
+  await snapshot(chrome, connection);
+  const effects = [
+    ['click', { snapshot_id: 'snap-1', ref: '@e1' }],
+    ['fill', { snapshot_id: 'snap-1', ref: '@e1', text: 'value' }],
+    ['select', { snapshot_id: 'snap-1', ref: '@e1', value: 'choice' }],
+    ['press', { snapshot_id: 'snap-1', ref: '@e1', key: 'Enter' }],
+    ['scroll', { snapshot_id: 'snap-1', ref: '@e1', direction: 'down', pixels: 20 }],
+  ];
+  for (const [method, args] of effects) {
+    let sends = 0;
+    let dispatches = 0;
+    chrome.state.onSendMessage = (entry) => {
+      if (entry.message.type === 'fazai-cancel') {
+        return Promise.resolve(undefined);
+      }
+      sends += 1;
+      return Promise.reject(new Error(NO_RECEIVER));
+    };
+    const forwardedBefore = chrome.state.sent.filter((entry) => entry.message.type === 'fazai').length;
+    await assert.rejects(dispatch(chrome, method, args, {
+      ...context(connection, undefined, {
+        markEffectDispatched: () => { dispatches += 1; },
+      }),
+      id: `effect-${method}`,
+    }), /fresh snapshot/);
+    assert.equal(sends, 1, method);
+    assert.equal(
+      chrome.state.sent.filter((entry) => entry.message.type === 'fazai').length - forwardedBefore,
+      1,
+      method,
+    );
+    assert.equal(dispatches, 1, method);
+    assert.equal(chrome.state.injections.length, 0, method);
+  }
+
+  let otherSends = 0;
+  let otherDispatches = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    otherSends += 1;
+    return Promise.reject(new Error('The message port closed before a response was received.'));
+  };
+  await assert.rejects(dispatch(chrome, 'click', {
+    snapshot_id: 'snap-1',
+    ref: '@e1',
+  }, {
+    ...context(connection, undefined, {
+      markEffectDispatched: () => { otherDispatches += 1; },
+    }),
+    id: 'effect-other-error',
+  }), /Content message failed/);
+  assert.equal(otherSends, 1);
+  assert.equal(otherDispatches, 1);
+  assert.equal(chrome.state.injections.length, 0);
 });
