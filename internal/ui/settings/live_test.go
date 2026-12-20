@@ -416,6 +416,8 @@ func TestLiveSettingsPicker(t *testing.T) {
 	requireRequests(t, ctl, core.AgentClaude)
 	requireRowCount(t, p, pickerPageSize)
 	requirePickerViewportShowsOption(t, w, p)
+	requireModelPressed(t, p, "")
+	requireSelectionSlots(t, w, p)
 	if p.picker.rows[0].id != "vision-00" {
 		t.Fatalf("first page starts at %q, want vision-00", p.picker.rows[0].id)
 	}
@@ -443,9 +445,11 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Errorf("model list is %d tall, want at most %d", h, pickerListMaxH)
 	}
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
+	requireInside(t, p, "dark default row", p.picker.defaultRow.btn, p.scroll, p.picker.scroll)
 	c := w.Capture("settings-picker-dark")
 	requireText(t, c, p, "picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
+	requireMarkContrast(t, c, p, p.picker.defaultRow, style.Dark.Selected)
 
 	// A catalog that shrinks while the selection has no listed ID still clamps paging into
 	// the new page range instead of keeping a stale page index.
@@ -504,6 +508,14 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if p.picker.selectionNote.Visible() {
 		t.Error("a listed selection kept the unavailable note")
 	}
+	requireModelPressed(t, p, "vision-02")
+	requireSelectionSlots(t, w, p)
+	// Re-pressing the selected toggle leaves the ID, pressed state and mark in place.
+	activate(t, w, "re-press the selected vision-02 row", &row.btn.Button)
+	if p.st.form.Model != "vision-02" {
+		t.Errorf("re-pressing the selected row changed model to %q", p.st.form.Model)
+	}
+	requireModelPressed(t, p, "vision-02")
 
 	// A repaint and an unrelated health update leave the rows and focus alone.
 	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{Hex: "Hex isn't running", Claude: "Claude Code isn't logged in"}})
@@ -571,6 +583,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Fatalf("model query %q, want vision-1", got)
 	}
 	requireRowCount(t, p, pickerPageSize)
+	requireModelMarks(t, p)
 	if p.picker.rows[0].id != "vision-10" {
 		t.Errorf("search page rows %v, want first vision-10", pickerRowIDs(p))
 	}
@@ -581,6 +594,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	p.picker.search.SetText("zzzz")
 	w.Settle()
 	requireRowCount(t, p, 0)
+	requireModelMarks(t, p)
 	if !p.picker.matchNote.Visible() {
 		t.Error("a no-match search hid its note")
 	}
@@ -611,6 +625,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Fatalf("Down at the page end went to page %d, want 1", p.picker.page)
 	}
 	requireRowCount(t, p, pickerPageSize)
+	requireModelMarks(t, p)
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Down at the page end did not focus the first row of the next page")
 	}
@@ -622,11 +637,13 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[pickerPageSize-1].btn.IsFocus() {
 		t.Error("Up at the page start did not focus the last row of the previous page")
 	}
+	requireModelPressed(t, p, "vision-02")
 	pickerDispatchKey(t, p, gdk.KEY_End, 0)
 	if p.picker.page != 2 {
 		t.Fatalf("End went to page %d, want the last page 2", p.picker.page)
 	}
 	requireRowCount(t, p, 7)
+	requireModelMarks(t, p)
 	if !p.picker.rows[6].btn.IsFocus() {
 		t.Error("End did not focus the last row")
 	}
@@ -682,6 +699,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Page Down did not keep the row position on the next page")
 	}
+	requireModelMarks(t, p)
 	pickerDispatchKey(t, p, gdk.KEY_Page_Up, 0)
 	if p.picker.page != 0 {
 		t.Fatalf("Page Up went to page %d, want 0", p.picker.page)
@@ -690,6 +708,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Page Up did not keep the row position on the previous page")
 	}
+	requireModelPressed(t, p, "vision-02")
 	pickerDispatchKey(t, p, gdk.KEY_Down, gdk.ShiftMask)
 	if p.picker.key(gdk.KEY_Down, gdk.ShiftMask) {
 		t.Error("Shift+Down was consumed by the picker")
@@ -715,6 +734,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 		activate(t, w, "next model page", p.picker.next)
 	}
 	requireRowCount(t, p, 7)
+	requireModelMarks(t, p)
 	if p.picker.next.Sensitive() || p.picker.next.IsFocus() {
 		t.Errorf("at the last page Next sensitive %v focused %v", p.picker.next.Sensitive(), p.picker.next.IsFocus())
 	}
@@ -733,6 +753,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	if !p.picker.rows[0].btn.IsFocus() {
 		t.Error("Home after Previous did not focus the first row")
 	}
+	requireModelPressed(t, p, "vision-02")
 
 	// A draft agent is separate from the saved agent's setup check, and a real agent switch
 	// clears the stored query and the search field.
@@ -868,6 +889,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	}
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
 	requirePickerViewportShowsOption(t, w, p)
+	requireSelectionSlots(t, w, p)
 	c = w.Capture("settings-picker-narrow-dark")
 	requireText(t, c, p, "narrow picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "narrow picker catalog status", p.picker.catalogStatus, style.Dark.Base)
@@ -936,9 +958,14 @@ func TestLiveSettingsPicker(t *testing.T) {
 	w.Style(style.WindowCSS(true))
 	w.Settle()
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
+	w.Settle()
+	requireSelectionSlots(t, w, p)
+	selectedRow := modelRow(t, p, provider)
+	requireInside(t, p, "light selected option", selectedRow.btn, p.scroll, p.picker.scroll)
 	c = w.Capture("settings-picker-light")
 	requireText(t, c, p, "light picker setup status", p.picker.setupStatus, style.Light.Base)
 	requireText(t, c, p, "light picker catalog status", p.picker.catalogStatus, style.Light.Base)
+	requireMarkContrast(t, c, p, selectedRow, style.Light.Selected)
 	requireModelPressed(t, p, provider)
 	p.root.SetMarginEnd(0)
 
@@ -1037,6 +1064,7 @@ func requireNoModelPressed(t *testing.T, p *Page) {
 				r.id, r.btn.Active(), r.btn.HasCSSClass(style.ClassSelected))
 		}
 	}
+	requireModelMarks(t, p)
 }
 
 // pickerKeyController finds the list's own EventControllerKey, the one GTK delivers
@@ -1130,6 +1158,91 @@ func requireModelPressed(t *testing.T, p *Page, id string) {
 	}
 	if !seen {
 		t.Errorf("selected model row %q is not visible on page %d: %v", id, p.picker.page, pickerRowIDs(p))
+	}
+	requireModelMarks(t, p)
+}
+
+// selectionMarkOf finds a row's check mark by the visible SettingsSelectedMark glyph in
+// its widget descendants, without depending on any picker field holding the label.
+func selectionMarkOf(r *modelPickerRow) *gtk.Label {
+	want := copybook.Text(copybook.SettingsSelectedMark)
+	var found *gtk.Label
+	var walk func(gtk.Widgetter)
+	walk = func(w gtk.Widgetter) {
+		if w == nil || found != nil {
+			return
+		}
+		if l, ok := w.(*gtk.Label); ok && l.Text() == want {
+			found = l
+			return
+		}
+		for c := gtk.BaseWidget(w).FirstChild(); c != nil; c = gtk.BaseWidget(c).NextSibling() {
+			walk(c)
+		}
+	}
+	walk(r.btn)
+	return found
+}
+
+// requireModelMarks proves the visible mark is shown exactly on the selected row and
+// hidden by opacity on every other visible row, including when the selected row is on
+// another page or filtered out.
+func requireModelMarks(t *testing.T, p *Page) {
+	t.Helper()
+	rows := append([]*modelPickerRow{p.picker.defaultRow}, p.picker.rows...)
+	for _, r := range rows {
+		on := r.id == p.picker.view.Selected
+		mark := selectionMarkOf(r)
+		if mark == nil {
+			t.Errorf("model row %q has no %q selection mark", r.id, copybook.Text(copybook.SettingsSelectedMark))
+			continue
+		}
+		if (mark.Opacity() == 1) != on {
+			t.Errorf("model row %q selection mark opacity %v, want visible=%v", r.id, mark.Opacity(), on)
+		}
+		if !mark.Visible() {
+			t.Errorf("model row %q selection mark slot is not visible", r.id)
+		}
+	}
+}
+
+// requireSelectionSlots proves every visible row's mark reserves the same non-zero width,
+// so selecting or paging never shifts row content.
+func requireSelectionSlots(t *testing.T, w *pagetest.Window, p *Page) {
+	t.Helper()
+	w.Settle()
+	rows := append([]*modelPickerRow{p.picker.defaultRow}, p.picker.rows...)
+	slot := 0
+	for i, r := range rows {
+		mark := selectionMarkOf(r)
+		if mark == nil {
+			t.Errorf("model row %q has no %q selection mark", r.id, copybook.Text(copybook.SettingsSelectedMark))
+			continue
+		}
+		if got := mark.Width(); got <= 0 || (i > 0 && got != slot) {
+			t.Errorf("model row %q selection slot width %d, want positive equal to %d", r.id, got, slot)
+		} else if i == 0 {
+			slot = got
+		}
+	}
+}
+
+// requireMarkContrast measures the visible selected mark's strongest ink against the
+// selected row's own fill at the capture's 2x scale; a mark is a component, needing 3:1.
+func requireMarkContrast(t *testing.T, c desktop.Capture, p *Page, row *modelPickerRow, fill style.RGB) {
+	t.Helper()
+	mark := selectionMarkOf(row)
+	if mark == nil {
+		t.Fatalf("selected model row %q has no %q mark", row.id, copybook.Text(copybook.SettingsSelectedMark))
+	}
+	if mark.Opacity() != 1 {
+		t.Fatalf("selected model row %q mark opacity %v, want 1", row.id, mark.Opacity())
+	}
+	br := boundsIn(t, p, row.btn)
+	requireFill(t, c, "selected row "+row.id+" fill", desktop.Point{X: br.X + br.W - 12, Y: br.Y + br.H/2}, fill)
+	mr := boundsIn(t, p, mark)
+	if got := strongest(t, c, mr, rgba(fill)); got < 3 {
+		t.Errorf("model row %q selection mark reaches %.2f:1 on its selected fill, want 3", row.id, got)
 	}
 }
 
