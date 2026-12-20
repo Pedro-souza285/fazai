@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 )
@@ -153,9 +154,24 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 		return ErrClosed
 	}
 	old := c.settings
+	oldAgent := agent.NormalizeKind(old.Agent)
+	newAgent := agent.NormalizeKind(s.Agent)
+	if newAgent != oldAgent || s.Model != old.Model || s.Effort != old.Effort {
+		c.selectionGen++
+		c.modelFallback = nil
+	}
 	c.settings = s
 	c.queueLocked(&persistOp{kind: opSettings, settings: s})
 	c.emitLocked(core.Event{Kind: core.EvSettings})
+	if newAgent != oldAgent {
+		c.hp.generation++
+		if c.deps.CheckHealth != nil {
+			c.health.Claude = checkingAgentHealth(newAgent)
+			h := c.health
+			c.emitLocked(core.Event{Kind: core.EvHealth, Health: &h})
+			c.probeLocked()
+		}
+	}
 	if s.NeedTakeover && !old.NeedTakeover && !c.takeoverOKLocked() {
 		// Requiring takeover now while the watcher is down stops what is acting.
 		c.stopForWatcherLocked(c.takeoverTextLocked())
@@ -255,16 +271,6 @@ func (c *Controller) forgetLocked(id string) {
 
 // Recheck refreshes the live takeover state at once and re-runs the setup probes in the
 // background; the result arrives as EvHealth. Without probes it re-publishes Health now.
-// ListModels is a placeholder until the backends land (phase 2, fz-back).
-func (c *Controller) ListModels(agent core.AgentKind) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return
-	}
-	c.emitLocked(core.Event{Kind: core.EvModels, Models: &core.ModelList{Agent: agent, Err: "listing models isn't available yet"}})
-}
-
 func (c *Controller) Recheck() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

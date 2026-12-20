@@ -8,7 +8,7 @@ Change settings on the Settings page of the fazai window (`fazai ctl show window
 |---|---|---|
 | **Model** | Claude Code's default | A Claude Code model name, like `claude-sonnet-4-5`. Empty uses whatever `claude` uses by default. |
 | **Effort** | Default | How long Claude thinks before acting: Low, Medium, High, X-high or Max. |
-| **Ask before** | Important steps | When to stop for your OK. See [Approvals](./using.md#approvals). Commands always ask. |
+| **Ask before** | Important steps | When to stop for your OK. See [Approvals](./using.md#approvals). Commands always ask, unless yolo is on (`fazai ctl yolo on`). |
 | **Require takeover detection** | on | Act only while fazai can tell when you touch the mouse or keyboard. Turn off only if you can't join the `input` group. |
 | **Language hint** | Hex's setting | Passed to Hex for dictation, like `pt-BR`. |
 | **Follow-up window** | 3m | Requests within this time continue the same conversation. Write it like `3m` or `90s`; `0s` makes every request a new conversation. |
@@ -25,7 +25,7 @@ Change settings on the Settings page of the fazai window (`fazai ctl show window
 
 History holds your requests, Claude's answers and a one-line summary of each step. It never holds screenshots or audio. Delete conversations from the Conversations page, or remove the folder.
 
-`settings.json` is written by the window; you rarely need to edit it. If you do, stop the daemon first. Fields you leave out keep their defaults, and if fazai can't read the file it reports the problem and runs with the defaults. The field names are `model`, `effort`, `approvals` (`consequential`, `everything` or `nothing`), `need_takeover`, `language`, `continue_within` (in nanoseconds), `show_overlay` and `hud_edge` (`top` or `bottom`).
+`settings.json` is written by the window; you rarely need to edit it. If you do, stop the daemon first. Fields you leave out keep their defaults, and if fazai can't read the file it reports the problem and runs with the defaults. The field names are `agent` (`claude`, `codex` or `opencode`; empty means `claude`), `model`, `effort`, `approvals` (`consequential`, `everything`, `nothing` or `yolo`), `need_takeover`, `language`, `continue_within` (in nanoseconds), `show_overlay` and `hud_edge` (`top` or `bottom`).
 
 ## Environment
 

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 const (
@@ -97,6 +99,43 @@ type Session struct {
 	continuityUsed bool
 }
 
+const (
+	modelNotFoundMarker = "model_not_found"
+	modelIssuePrefix    = "There's an issue with the selected model ("
+)
+
+// isModelNotFoundAssistant reports Claude Code's machine-readable API error envelope. Claude
+// Code 2.1.x emits assistant lines with error="model_not_found" and is_api_error_message=true;
+// the terminal result often carries api_error_status=404, but that status alone is not evidence.
+func isModelNotFoundAssistant(m *assistantMsg) bool {
+	return m.IsAPIErrorMessage && (m.Error == modelNotFoundMarker || m.Message.Error == modelNotFoundMarker)
+}
+
+// exactModelIssueDiagnostic matches Claude Code 2.1.353's exact invalid-model terminal
+// diagnostic: its prefix and body are present in the installed binary, and headless output
+// carries no hint suffix. Accepting an unverified suffix would broaden positive evidence.
+// Matching the model in its parenthetical keeps a fallback model's rejection from being
+// mistaken for the requested one.
+func exactModelIssueDiagnostic(text, model string) bool {
+	return text == modelIssuePrefix+model+"). It may not exist or you may not have access to it."
+}
+
+// verifiedModelUnavailable classifies only positive evidence: Claude's machine model_not_found
+// marker or the exact documented terminal diagnostic. A bare 404 can be an endpoint or network
+// failure, and arbitrary assistant prose is never evidence.
+func verifiedModelUnavailable(requested, terminal string, machine bool) bool {
+	if requested == "" {
+		return false
+	}
+	if exactModelIssueDiagnostic(terminal, requested) {
+		return true
+	}
+	if strings.HasPrefix(terminal, modelIssuePrefix) {
+		return false // the exact diagnostic is present, but it names another model
+	}
+	return machine
+}
+
 // closedError is returned once the process is gone; it matches ErrClosed.
 type closedError struct {
 	cause error
@@ -131,6 +170,10 @@ func New(ctx context.Context, opts Options) (*Session, error) {
 func newSession(ctx context.Context, opts Options) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	opts.Kind = NormalizeKind(opts.Kind)
+	if opts.Kind != core.AgentClaude {
+		return nil, fmt.Errorf("agent: %s isn't supported by the Claude backend", opts.Kind)
 	}
 	if err := opts.validate(); err != nil {
 		return nil, err
@@ -763,19 +806,20 @@ func (s *Session) Turn(ctx context.Context, text string, fn func(Event)) (Result
 func (s *Session) runTurn(ctx context.Context, gen uint64, fn func(Event)) (Result, error) {
 	start := time.Now()
 	var (
-		rec       reconciler
-		toolsSeen = map[string]bool{}
-		uuidSeen  = map[string]bool{}
-		cancelled bool
-		acked     bool
-		sawText   bool
-		gotResult *resultMsg
-		ackCh     chan controlReply
-		sendErr   <-chan error
-		timer     *time.Timer
-		timeout   <-chan time.Time
-		ctxDone   = ctx.Done()
-		stopCh    = s.stop
+		rec           reconciler
+		toolsSeen     = map[string]bool{}
+		uuidSeen      = map[string]bool{}
+		cancelled     bool
+		acked         bool
+		sawText       bool
+		modelRejected bool
+		gotResult     *resultMsg
+		ackCh         chan controlReply
+		sendErr       <-chan error
+		timer         *time.Timer
+		timeout       <-chan time.Time
+		ctxDone       = ctx.Done()
+		stopCh        = s.stop
 	)
 	defer func() {
 		if timer != nil {
@@ -851,7 +895,11 @@ func (s *Session) runTurn(ctx context.Context, gen uint64, fn func(Event)) (Resu
 		}
 		res.Cancelled = cancelled
 		if !cancelled && (gotResult.IsError || gotResult.Subtype != "success") {
-			return res, &TurnError{Subtype: gotResult.Subtype, Message: sanitizeDiag(gotResult.Result, s.secrets...), Result: res}
+			turnErr := &TurnError{Subtype: gotResult.Subtype, Message: sanitizeDiag(gotResult.Result, s.secrets...), Result: res}
+			if verifiedModelUnavailable(s.opts.Model, gotResult.Result, modelRejected) {
+				return res, &ModelUnavailableError{Model: s.opts.Model, Err: turnErr}
+			}
+			return res, turnErr
 		}
 		return res, nil
 	}
@@ -880,6 +928,10 @@ func (s *Session) runTurn(ctx context.Context, gen uint64, fn func(Event)) (Resu
 			}
 		case m.assistant != nil:
 			ensureInit()
+			if s.opts.Model != "" && isModelNotFoundAssistant(m.assistant) {
+				modelRejected = true
+				break // the machine-marked diagnostic is terminal error metadata, not assistant text
+			}
 			u := m.assistant.UUID
 			if u != "" && uuidSeen[u] {
 				break // a repeated event

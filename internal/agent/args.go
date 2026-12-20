@@ -109,7 +109,7 @@ func buildArgs(o Options, mcpJSON string) []string {
 		"--mcp-config", mcpJSON,
 		"--allowedTools", allowedToolPattern,
 		"--permission-mode", "default",
-		"--append-system-prompt", systemPrompt,
+		"--append-system-prompt", systemPromptWithSuffix(o.PromptSuffix),
 		"--no-session-persistence",
 	}
 	if o.Model != "" {

@@ -75,10 +75,13 @@ type coreDeps struct {
 	// Store persists settings and history (nil: memory only). The controller reads the saved
 	// history once while it is built and writes only from its own background worker.
 	Store orchestrator.Store
-	// CheckHealth runs the setup probes for Run's first check and every Recheck (nil: Health
-	// follows only the live watcher and input release). Tests inject a fake: the real probes run
-	// commands and dial sockets.
-	CheckHealth func(ctx context.Context) health.Report
+	// CheckHealth runs the setup probes for Run's first check and every Recheck, for the
+	// selected agent kind it is given (nil: Health follows only the live watcher and input
+	// release). Tests inject a fake: the real probes run commands and dial sockets.
+	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
+	// ListModels reads one agent CLI's vision-capable model catalog. Tests inject a
+	// fake: production may exec the agent CLI or query its catalog service.
+	ListModels func(ctx context.Context, kind core.AgentKind) ([]core.ModelInfo, error)
 
 	Voice    orchestrator.VoiceStarter
 	NewAgent orchestrator.AgentFactory
@@ -121,20 +124,27 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 		Overlay:     overlay,
 		A11y:        a11y,
 		Store:       store,
-		CheckHealth: daemonChecker().Run,
+		CheckHealth: daemonHealthCheck,
+		ListModels:  agent.ListModels,
 		Voice:       orchestrator.HexVoice(hexapi.New(hexapi.Options{})),
-		NewAgent:    orchestrator.Claude,
+		NewAgent:    orchestrator.StartAgent,
 		Agent:       agent.Options{Socket: ipc.SocketPath()},
 		Watcher:     takeover.New(),
 	})
 }
 
+// daemonHealthCheck builds the probe set for the agent snapshot of one controller probe run.
+func daemonHealthCheck(ctx context.Context, kind core.AgentKind) health.Report {
+	return daemonChecker(kind).Run(ctx)
+}
+
 // daemonChecker is doctor's probe set without takeover: the daemon's own watcher reports that
-// live, and a probe would open the input devices a second time. The accessibility probe dials a
-// connection of its own, separate from the backend the tools use.
-func daemonChecker() *health.Checker {
+// live, and a probe would open the input devices a second time. The selected agent is chosen
+// again for every run so a settings switch never answers with the previous CLI. The accessibility
+// probe dials a connection of its own, separate from the backend the tools use.
+func daemonChecker(kind core.AgentKind) *health.Checker {
 	return &health.Checker{Probes: []health.Probe{
-		health.ClaudeProbe(health.ClaudeOptions{}),
+		health.AgentProbe(kind),
 		health.HexProbe(health.HexOptions{}),
 		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
 		health.A11yProbe(dialA11y),
@@ -190,6 +200,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 		Overlay:     overlay,
 		Store:       d.Store,
 		CheckHealth: d.CheckHealth,
+		ListModels:  d.ListModels,
 		Timing:      d.Timing,
 	}, d.Settings)
 	if err != nil {

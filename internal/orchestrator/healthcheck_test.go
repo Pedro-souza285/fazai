@@ -13,25 +13,37 @@ import (
 
 // fakeChecker hands each probe run to the test, which answers it with a report.
 type fakeChecker struct {
-	runs  chan chan health.Report
-	count atomic.Int32
+	runs         chan checkerRun
+	count        atomic.Int32
+	finished     atomic.Int32
+	cancelReport health.Report // returned when ctx ends; empty unless a test needs a late report
 }
 
-func newFakeChecker() *fakeChecker { return &fakeChecker{runs: make(chan chan health.Report, 8)} }
+type checkerRun struct {
+	kind  core.AgentKind
+	reply chan health.Report
+}
 
-func (f *fakeChecker) run(ctx context.Context) health.Report {
+func newFakeChecker() *fakeChecker { return &fakeChecker{runs: make(chan checkerRun, 8)} }
+
+func (f *fakeChecker) run(ctx context.Context, kind core.AgentKind) health.Report {
 	f.count.Add(1)
-	reply := make(chan health.Report, 1)
-	f.runs <- reply
+	defer f.finished.Add(1)
+	run := checkerRun{kind: kind, reply: make(chan health.Report, 1)}
 	select {
-	case r := <-reply:
+	case f.runs <- run:
+	case <-ctx.Done():
+		return f.cancelReport
+	}
+	select {
+	case r := <-run.reply:
 		return r
 	case <-ctx.Done():
-		return health.Report{}
+		return f.cancelReport
 	}
 }
 
-func (f *fakeChecker) next(t *testing.T) chan health.Report {
+func (f *fakeChecker) nextCall(t *testing.T) checkerRun {
 	t.Helper()
 	select {
 	case r := <-f.runs:
@@ -39,7 +51,12 @@ func (f *fakeChecker) next(t *testing.T) chan health.Report {
 	case <-time.After(waitFor):
 		t.Fatal("no probe run started")
 	}
-	return nil
+	return checkerRun{}
+}
+
+func (f *fakeChecker) next(t *testing.T) chan health.Report {
+	t.Helper()
+	return f.nextCall(t).reply
 }
 
 func (f *fakeChecker) none(t *testing.T) {
@@ -69,6 +86,203 @@ func (h *harness) untilHealth(pred func(core.Health) bool) core.Health {
 	h.t.Helper()
 	evs := h.until(func(e core.Event) bool { return e.Kind == core.EvHealth && pred(*e.Health) })
 	return *evs[len(evs)-1].Health
+}
+
+func updateAgent(t *testing.T, c *Controller, kind core.AgentKind) {
+	t.Helper()
+	set := c.Settings()
+	set.Agent = kind
+	if err := c.UpdateSettings(set); err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+}
+
+func TestAgentSwitchPublishesCheckingAndStartsProbe(t *testing.T) {
+	fc := newFakeChecker()
+	h := newHarness(t, withChecker(fc))
+	set := h.c.Settings()
+	set.Agent = core.AgentCodex
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- h.c.UpdateSettings(set) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("UpdateSettings: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		select {
+		case run := <-fc.runs:
+			run.reply <- report()
+		default:
+		}
+		t.Fatal("UpdateSettings blocked on the health probe")
+	}
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("UpdateSettings took %v", d)
+	}
+
+	evs := h.until(func(e core.Event) bool { return e.Kind == core.EvHealth })
+	if len(evs) != 2 || evs[0].Kind != core.EvSettings || evs[1].Kind != core.EvHealth ||
+		evs[1].Health == nil || evs[1].Health.Claude != "Checking Codex…" {
+		t.Fatalf("events %v, want settings then checking-codex health", kinds(evs))
+	}
+	run := fc.nextCall(t)
+	if run.kind != core.AgentCodex {
+		t.Fatalf("probe kind %q, want codex", run.kind)
+	}
+	if got := h.c.Status().Health.Claude; got != "Checking Codex…" {
+		t.Fatalf("Health.Claude %q while the probe is gated", got)
+	}
+}
+
+func TestEmptyAgentAndClaudeAliasDoNotRecheck(t *testing.T) {
+	fc := newFakeChecker()
+	h := newHarness(t, withChecker(fc))
+	for _, kind := range []core.AgentKind{core.AgentClaude, ""} {
+		before := fc.count.Load()
+		updateAgent(t, h.c, kind)
+		fc.none(t)
+		if got := fc.count.Load(); got != before {
+			t.Fatalf("empty ⇔ claude started %d probes", got-before)
+		}
+		evs := h.until(func(e core.Event) bool { return e.Kind == core.EvSettings })
+		for _, e := range append(evs, h.quiet(30*time.Millisecond)...) {
+			if e.Kind == core.EvHealth {
+				t.Fatalf("empty ⇔ claude published health %+v", e.Health)
+			}
+		}
+	}
+	if got := h.c.Status().Health.Claude; got != "" {
+		t.Fatalf("Health.Claude %q after a normalization-only update", got)
+	}
+}
+
+func TestAgentHealthDiscardsStaleProbeAcrossABA(t *testing.T) {
+	fc := newFakeChecker()
+	h := newHarness(t, withChecker(fc))
+	h.c.Recheck()
+	first := fc.nextCall(t)
+	if first.kind != core.AgentClaude {
+		t.Fatalf("initial probe kind %q, want claude", first.kind)
+	}
+
+	// The first claude probe outlives the whole A→B→A round trip. Its kind is current again
+	// when it answers, so only its older generation can reject it.
+	updateAgent(t, h.c, core.AgentCodex)
+	updateAgent(t, h.c, core.AgentClaude)
+	fc.none(t) // everything coalesces behind the first probe
+	first.reply <- report(
+		probeOK(health.Claude),
+		probeFailed(health.Hex, "stale Hex failure", ""),
+	)
+	second := fc.nextCall(t)
+	if second.kind != core.AgentClaude {
+		t.Fatalf("second probe kind %q, want the latest claude request", second.kind)
+	}
+
+	got := h.c.Status().Health
+	if got.Claude != "Checking Claude…" || got.Hex != "" {
+		t.Fatalf("stale A-B-A report applied: %+v", got)
+	}
+	second.reply <- report(
+		probeFailed(health.Claude, "Claude Code isn't logged in", ""),
+		probeOK(health.Hex),
+	)
+	h.untilHealth(func(hl core.Health) bool {
+		return hl.Claude == "Claude Code isn't logged in" && hl.Hex == ""
+	})
+	if n := fc.count.Load(); n != 2 {
+		t.Fatalf("probe runs %d, want the stale first run plus the latest claude run", n)
+	}
+}
+
+func TestAgentHealthRunsCoalescedProbeForLatestKind(t *testing.T) {
+	fc := newFakeChecker()
+	h := newHarness(t, withChecker(fc))
+	h.c.Recheck()
+	first := fc.nextCall(t)
+	if first.kind != core.AgentClaude {
+		t.Fatalf("initial probe kind %q, want claude", first.kind)
+	}
+
+	updateAgent(t, h.c, core.AgentCodex)
+	fc.none(t) // codex is coalesced behind the claude probe
+	first.reply <- report(
+		probeOK(health.Claude),
+		probeFailed(health.Hex, "stale Hex failure", ""),
+	)
+	second := fc.nextCall(t)
+	if second.kind != core.AgentCodex {
+		t.Fatalf("second probe kind %q, want coalesced codex", second.kind)
+	}
+	if got := h.c.Status().Health; got.Claude != "Checking Codex…" || got.Hex != "" {
+		t.Fatalf("stale claude report applied after the switch: %+v", got)
+	}
+
+	second.reply <- report(
+		probeFailed(health.Claude, "Codex CLI isn't logged in", ""),
+		probeOK(health.Hex),
+	)
+	h.untilHealth(func(hl core.Health) bool {
+		return hl.Claude == "Codex CLI isn't logged in" && hl.Hex == ""
+	})
+	if n := fc.count.Load(); n != 2 {
+		t.Fatalf("probe runs %d, want the stale first run plus the coalesced codex run", n)
+	}
+}
+
+func TestTakeoverHealthUpdateKeepsCheckingAgent(t *testing.T) {
+	fc := newFakeChecker()
+	h := newHarness(t, withChecker(fc))
+	updateAgent(t, h.c, core.AgentCodex)
+	h.untilHealth(func(hl core.Health) bool { return hl.Claude == "Checking Codex…" })
+	run := fc.nextCall(t) // keep the probe gated, so checking cannot resolve by itself
+
+	h.c.ReportTakeover(takeover.Health{Fault: "the keyboard watcher stopped"})
+	got := h.untilHealth(func(hl core.Health) bool { return hl.Takeover == "the keyboard watcher stopped" })
+	if got.Claude != "Checking Codex…" {
+		t.Fatalf("takeover-only update replaced Health.Claude with %q", got.Claude)
+	}
+	run.reply <- report(probeOK(health.Claude))
+	h.untilHealth(func(hl core.Health) bool { return hl.Claude == "" })
+}
+
+func TestAgentHealthCloseSuppressesPendingProbe(t *testing.T) {
+	fc := newFakeChecker()
+	// Close cancels the probe before it finishes waiting. The checker still returns a real
+	// report, as a slow CLI can after its context ends; it must be discarded whole.
+	fc.cancelReport = report(
+		probeOK(health.Claude),
+		probeFailed(health.Hex, "late close Hex failure", ""),
+	)
+	h := newHarness(t, withChecker(fc))
+	updateAgent(t, h.c, core.AgentCodex)
+	h.untilHealth(func(hl core.Health) bool { return hl.Claude == "Checking Codex…" })
+	_ = fc.nextCall(t)
+	if err := h.c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := h.c.Status().Health; got.Claude != "Checking Codex…" || got.Hex != "" {
+		t.Fatalf("late report applied during Close: %+v", got)
+	}
+	if finished, started := fc.finished.Load(), fc.count.Load(); started != 1 || finished != 1 {
+		t.Fatalf("%d of %d probe runs finished during Close, want the one gated run", finished, started)
+	}
+	h.c.Recheck()
+	fc.none(t)
+	for _, e := range h.quiet(50 * time.Millisecond) {
+		if e.Kind == core.EvHealth {
+			t.Fatalf("health event after Close %+v", e.Health)
+		}
+	}
+	h.c.mu.Lock()
+	running := h.c.hp.running
+	h.c.mu.Unlock()
+	if running {
+		t.Fatal("the probe worker is still tracked after Close")
+	}
 }
 
 func TestHealthRunStartsFirstProbe(t *testing.T) {
