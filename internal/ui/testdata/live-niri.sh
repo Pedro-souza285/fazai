@@ -124,10 +124,63 @@ drop_kid() { # pid already waited for
 	kids=("${keep[@]}")
 }
 
+# tray_cleanup unmounts FUSE mounts at or below the session tree, deepest first,
+# and reports leftover mounts and processes still using the private runtime dir.
+tray_cleanup() { # session tree
+	python3 -I - "$1" <<'PY'
+import os, pathlib, re, subprocess, sys
+root = os.fsencode(sys.argv[1].rstrip("/"))
+prefix = root + b"/"
+
+def mounts():
+    found = []
+    with open("/proc/self/mountinfo", "rb") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) < 5:
+                continue
+            point = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), fields[4])
+            if (point == root or point.startswith(prefix)) and point not in found:
+                found.append(point)
+    return sorted(found, key=lambda p: (p.count(b"/"), len(p)), reverse=True)
+
+for point in mounts():
+    try:
+        subprocess.run(["fusermount3", "-u", os.fsdecode(point)], timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print("live-niri: unmount failed:", os.fsdecode(point), err, file=sys.stderr)
+
+left = mounts()
+for point in left:
+    print("live-niri: still mounted under session:", os.fsdecode(point), file=sys.stderr)
+
+marker = b"XDG_RUNTIME_DIR=" + root + b"/xdg"
+ignore = {os.getpid(), os.getppid()}
+survivors = []
+for path in pathlib.Path("/proc").glob("[0-9]*/environ"):
+    pid = int(path.parent.name)
+    if pid in ignore:
+        continue
+    try:
+        if marker in path.read_bytes().split(b"\0"):
+            survivors.append(pid)
+    except OSError:
+        continue
+for pid in sorted(survivors):
+    print("live-niri: survivor process", pid, "has private runtime dir", file=sys.stderr)
+sys.exit(1 if left or survivors else 0)
+PY
+}
+
 end_session() {
-	kill_kids
-	if [[ -n $sess ]]; then rm -rf "$sess"; fi
+	local tree=$sess
 	sess=""
+	kill_kids
+	[[ -n $tree ]] || return 0
+	if [[ $mode == tray ]]; then
+		tray_cleanup "$tree" || return 1
+	fi
+	rm -rf -- "$tree" || return 1
 }
 
 cleanup() {
@@ -148,8 +201,9 @@ cleanup() {
 		cat "$log" >&2 || true
 	fi
 	if [[ -n $log && -d ${caps:-} ]]; then export_pngs "$caps" || true; fi
-	end_session
-	rm -rf "$build"
+	end_session || status=1
+	rm -rf -- "$build" || status=1
+	exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT # run the EXIT trap even while waiting on a child
@@ -305,6 +359,20 @@ start_session() {
 		tray)
 			kdl="$sess/niri.kdl"
 			tray_kdl "$kdl" || die "writing the tray-mode niri config failed"
+			mkdir -m 0700 "$sess/dbus-services" || die "creating the tray bus servicedir failed"
+			cat >"$sess/dbus-session.conf" <<EOF || die "writing the tray-mode bus config failed"
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>$sess/dbus-services</servicedir>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
 			;;
 	esac
 
@@ -347,8 +415,8 @@ prof="$sess/$mode.cover"
 	fi
 	runner=()
 	if [[ $mode == tray ]]; then
-		export FAZAI_LIVE_TRAY=1
-		runner=(dbus-run-session --)
+		export FAZAI_LIVE_TRAY=1 GTK_A11Y=none GIO_USE_VFS=local
+		runner=(dbus-run-session --config-file="$sess/dbus-session.conf" --)
 	fi
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_DIR="$caps" \
 		FAZAI_LIVE_LAYOUT="$layout" FAZAI_LIVE_OUTPUT="$FOCUS" GSK_RENDERER=cairo \
@@ -369,6 +437,9 @@ fi
 # export fails the run too, but never hides the test's own verdict.
 failed=""
 export_pngs "$caps" || failed="exporting captured frames failed"
+if [[ $mode == tray ]] && grep -Eq "dbus-daemon\[[0-9]+\]:.* (Activating service name=|Successfully activated service )" "$log"; then
+	failed="private bus activated a D-Bus service${failed:+; $failed}"
+fi
 if ((status != 0)); then
 	failed="$test_name failed (exit $status)${failed:+; $failed}"
 elif ! grep -q "^--- PASS: $test_name " "$log"; then
