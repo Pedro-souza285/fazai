@@ -149,15 +149,16 @@ func checkCodex(ctx context.Context, o CodexOptions) Result {
 	if failed != nil {
 		return *failed
 	}
-	// Runtime sessions rely on 0.177.4's config/override contract; fail clearly on older or
-	// prerelease CLIs instead of running options their schema might not support.
-	if !versionAtLeast(version, [3]int{0, 177, 4}) {
+	// Runtime sessions use the strict app-server config contract validated against 0.167.1;
+	// fail clearly on older or prerelease CLIs instead of running options their schema might
+	// not support.
+	if !versionAtLeast(version, [3]int{0, 167, 1}) {
 		if _, stable := parseStableVersion(version); stable {
 			return agentResult(label, Failed, "Codex CLI is too old",
-				"Update Codex CLI to version 0.177.4 or newer, then run codex login status in a terminal.", "found "+version)
+				"Update Codex CLI to version 0.167.1 or newer, then run codex login status in a terminal.", "found "+version)
 		}
 		return agentResult(label, Failed, "Codex CLI version isn't supported",
-			"Update Codex CLI to version 0.177.4 or newer, then run codex login status in a terminal.", "found "+version)
+			"Update Codex CLI to version 0.167.1 or newer, then run codex login status in a terminal.", "found "+version)
 	}
 
 	stdout, stderr, runErr := run(ctx, path, []string{"login", "status", "-c", `cli_auth_credentials_store="file"`}, env, cwd)

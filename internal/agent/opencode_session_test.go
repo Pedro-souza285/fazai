@@ -304,6 +304,41 @@ func (f *fakeOpenCodeACP) prompt(id json.RawMessage, raw json.RawMessage) {
 		f.textChunks()
 		f.invalidModelError(id)
 		return
+	case "turn-prompt-acp-error":
+		acpFakeError(id, -32000, "openai rate limit exceeded [429]; retry after 12s", map[string]any{
+			"sessionId": f.session,
+			"data":      "data-field-must-not-leak",
+		})
+		return
+	case "turn-prompt-acp-error-hostile":
+		blob := strings.Repeat("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo", 3)
+		capabilityEcho := "capability-test-\x1b[0msecret\x00-9"
+		sessionEcho := f.session[:10] + "\x00" + f.session[10:]
+		acpFakeError(id, -32000, "\x1b[31mopenai rate limit\x1b[0m; "+capabilityEcho+" api_key=hunter2 Bearer abc.def "+sessionEcho+" data:image/png;base64,"+blob+" retry soon", map[string]any{
+			"data": "data-field-must-not-leak",
+		})
+		return
+	case "turn-prompt-acp-error-serialized-input":
+		acpFakeError(id, -32000, `failed {"sessionId":"`+f.session+`","prompt":[{"type":"text","text":"draw the screen please"}],"data":{"api_key":"hunter2"}}`, nil)
+		return
+	case "turn-prompt-acp-error-long-serialized-input":
+		acpFakeError(id, -32000, `failed {"sessionId":"`+f.session+`","prompt":[{"type":"text","text":"draw the screen please"}],"data":{"api_key":"hunter2"}}`+strings.Repeat(" noise", diagScanBytes/5+100), nil)
+		return
+	case "turn-prompt-acp-error-array-input":
+		acpFakeError(id, -32000, `failed input ["draw the screen please"]`, nil)
+		return
+	case "turn-prompt-acp-error-prompt-echo":
+		acpFakeError(id, -32000, "openai outage while handling "+params.Prompt[0].Text+"; retry soon", nil)
+		return
+	case "turn-prompt-acp-error-empty":
+		acpFakeError(id, -32000, "", nil)
+		return
+	case "turn-prompt-acp-error-controls":
+		acpFakeError(id, -32000, "\x00\x1b[31m\n\t ", nil)
+		return
+	case "turn-prompt-acp-error-long":
+		acpFakeError(id, -32000, strings.Repeat("noise ", 200)+"openai outage final", nil)
+		return
 	case "turn-wrong-response-id":
 		acpFakeResult(json.RawMessage(`999`), map[string]any{"stopReason": "end_turn"})
 		return

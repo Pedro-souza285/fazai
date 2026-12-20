@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const (
@@ -24,6 +25,12 @@ const (
 var (
 	openCodeSessionIDPattern = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
 	openCodeBareToolPattern  = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	// Quoted input or credential keys are enough evidence that the text is a serialized
+	// wire fragment rather than a human-readable provider diagnostic.
+	openCodeACPErrorSerializedKey = regexp.MustCompile(`(?i)"(?:sessionid|prompt|params|arguments|data|access_token|refresh_token|api[_-]?key|authorization|password|secret|token)"\s*:`)
+	// Bracketed prose such as [429] is useful; arrays become object-like evidence when they
+	// contain quoted items, separators or nested structures.
+	openCodeACPErrorArrayLike = regexp.MustCompile(`\[[^\]]*(?:"|'|,|\{)[^\]]*\]`)
 )
 
 // OpenCode is one initialized, isolated `opencode acp` session. The initialization path owns
@@ -43,6 +50,9 @@ type OpenCode struct {
 	requestedModel string
 	effort         string
 	mode           string
+	// diagCapability is the exact MCP capability, retained only so a child echo of it can be
+	// redacted from a terminal diagnostic. Source account credentials are never copied here.
+	diagCapability string
 	tools          *openCodeToolIndex
 	init           Init
 
@@ -109,6 +119,7 @@ func newOpenCodeWithProcessStarter(ctx context.Context, opts Options, prepare op
 		mode:             "fazai",
 		tools:            toolIndex,
 		requestedModel:   opts.Model,
+		diagCapability:   opts.SessionCapability,
 		continuity:       append([]Entry(nil), opts.Continuity...),
 		interruptTimeout: interruptTimeout,
 		turnSem:          make(chan struct{}, 1),
@@ -299,11 +310,54 @@ type openCodeInvalidModelProof struct {
 type openCodeACPError struct {
 	method       string
 	code         int
+	detail       string
 	invalidModel *openCodeInvalidModelProof
 }
 
 func (e *openCodeACPError) Error() string {
-	return fmt.Sprintf("agent: OpenCode %s failed with ACP error %d", e.method, e.code)
+	text := fmt.Sprintf("agent: OpenCode %s failed with ACP error %d", e.method, e.code)
+	if e.detail != "" {
+		text += ": " + e.detail
+	}
+	return text
+}
+
+// newOpenCodeACPError keeps only the exact invalid-model proof and a sanitized human-readable
+// detail. The wire data object and the unsanitized message string are never retained. Startup
+// methods deliberately keep the original generic diagnostic; the detail is narrow to prompts.
+func newOpenCodeACPError(method string, wire *rpcError, capability, sessionID string, promptSecrets ...string) *openCodeACPError {
+	err := &openCodeACPError{
+		method:       method,
+		code:         wire.Code,
+		invalidModel: openCodeInvalidModelProofFromWire(wire),
+	}
+	if method == "session/prompt" {
+		secrets := append([]string{capability, sessionID}, promptSecrets...)
+		err.detail = openCodeSafeACPErrorDetail(wire.Message, secrets...)
+	}
+	return err
+}
+
+func openCodeSafeACPErrorDetail(raw string, secrets ...string) string {
+	// Inspect the complete message before sanitizeDiag keeps only its tail: a long prefix can
+	// otherwise push a serialized input object outside the scanned suffix. ANSI sequences are
+	// stripped first because CSI itself uses square brackets; control removal also keeps those
+	// sequences or NUL bytes from splitting a hostile key.
+	shape := ansiRE.ReplaceAllString(raw, "")
+	shape = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return -1
+		}
+		return r
+	}, shape)
+	if openCodeUnsafeACPErrorText(shape) {
+		return ""
+	}
+	return sanitizeDiag(shape, secrets...)
+}
+
+func openCodeUnsafeACPErrorText(text string) bool {
+	return strings.ContainsAny(text, "{}") || openCodeACPErrorSerializedKey.MatchString(text) || openCodeACPErrorArrayLike.MatchString(text)
 }
 
 // openCodeInvalidModelProofFromWire recognizes exactly the v2.5 InvalidModelError mapping:
@@ -378,7 +432,7 @@ func (s *OpenCode) acpCall(ctx context.Context, timeout time.Duration, method st
 			return s.protocolError("agent: OpenCode ACP response ordering violation")
 		}
 		if msg.Error != nil {
-			return &openCodeACPError{method: method, code: msg.Error.Code, invalidModel: openCodeInvalidModelProofFromWire(msg.Error)}
+			return newOpenCodeACPError(method, msg.Error, s.diagCapability, s.sessionID)
 		}
 		if err := json.Unmarshal(msg.Result, out); err != nil {
 			return s.protocolError("agent: OpenCode ACP response invalid")

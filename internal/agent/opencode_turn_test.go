@@ -581,6 +581,9 @@ func TestOpenCodeTurnPreEffectInvalidModelTypedOnlyAfterSynchronousCleanup(t *te
 	if !errors.Is(err, ErrModelUnavailable) {
 		t.Fatalf("err = %T %v, want ErrModelUnavailable", err, err)
 	}
+	if err.Error() != "agent: OpenCode model isn't available" {
+		t.Fatalf("stale-model fallback captured provider diagnostic text: %q", err.Error())
+	}
 	if len(events) != 1 {
 		t.Fatalf("events for pre-effect model failure = %#v", events)
 	}
@@ -649,6 +652,165 @@ func TestOpenCodeTurnInvalidModelCleanupFailureRemovesFallbackType(t *testing.T)
 	}
 	if !errors.Is(err, syntheticCleanupErr) {
 		t.Fatalf("cleanup failure identity missing: %v", err)
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorCleanupFailureKeepsTypedIdentity(t *testing.T) {
+	syntheticCleanupErr := errors.New("synthetic provider-error cleanup failure")
+	started := startOpenCodeFakePrepared(t, "turn-prompt-acp-error", nil, func(spec *openCodeLaunchSpec) {
+		base := spec.cleanup
+		spec.cleanup = func() error { return errors.Join(base(), syntheticCleanupErr) }
+	})
+	if started.err != nil {
+		t.Fatalf("newOpenCode: %v", started.err)
+	}
+	_, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "go")
+	var acpErr *openCodeACPError
+	if !errors.As(err, &acpErr) {
+		t.Fatalf("err = %T %v, want openCodeACPError in joined cleanup failure", err, err)
+	}
+	if !errors.Is(err, syntheticCleanupErr) {
+		t.Fatalf("provider-error cleanup identity missing: %v", err)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("provider-error cleanup failure typed for stale-model retry: %v", err)
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorIncludesSanitizedMessage(t *testing.T) {
+	started := startOpenCodeTurnFake(t, "turn-prompt-acp-error", nil)
+	res, err, events := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "go")
+	if err == nil {
+		t.Fatal("prompt ACP error unexpectedly succeeded")
+	}
+	var acpErr *openCodeACPError
+	if !errors.As(err, &acpErr) {
+		t.Fatalf("err = %T %v, want openCodeACPError", err, err)
+	}
+	want := "agent: OpenCode session/prompt failed with ACP error -32000: openai rate limit exceeded [429]; retry after 12s"
+	if err.Error() != want {
+		t.Fatalf("err = %q, want %q", err.Error(), want)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("provider error typed for stale-model retry: %v", err)
+	}
+	if res != (Result{}) {
+		t.Fatalf("terminal error returned a partial result: %+v", res)
+	}
+	if len(events) != 1 {
+		t.Fatalf("events for pre-effect provider failure = %#v", events)
+	}
+	if _, ok := events[0].(Init); !ok {
+		t.Fatalf("first pre-effect event is %#v, want Init", events[0])
+	}
+	if strings.Contains(err.Error(), "data-field-must-not-leak") || strings.Contains(err.Error(), openCodeACPTestSession) {
+		t.Fatalf("error retained wire data or session identity: %q", err.Error())
+	}
+	if !started.session.Spent() {
+		t.Fatal("provider error left session warm")
+	}
+	waitOpenCodeDone(t, started.session, 5*time.Second)
+	if got := started.cleanups.Load(); got != 1 {
+		t.Fatalf("cleanup ran %d times", got)
+	}
+	if got := len(openCodePromptFrames(readOpenCodeACPLog(t, started.logPath))); got != 1 {
+		t.Fatalf("prompt count = %d, want no retry inside the spent session", got)
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorScrubsHostileMessage(t *testing.T) {
+	started := startOpenCodeTurnFake(t, "turn-prompt-acp-error-hostile", func(o *Options) {
+		o.SessionCapability = "capability-test-secret-9"
+	})
+	_, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "go")
+	if err == nil {
+		t.Fatal("hostile prompt ACP error unexpectedly succeeded")
+	}
+	text := err.Error()
+	if !strings.Contains(text, "openai rate limit") || !strings.Contains(text, "retry soon") {
+		t.Fatalf("sanitized error lost actionable prose: %q", text)
+	}
+	for _, bad := range []string{
+		"capability-test-secret-9", "hunter2", "abc.def", "QUJDREVG", openCodeACPTestSession,
+		"data-field-must-not-leak", "\x1b", "\x00", "\n",
+	} {
+		if strings.Contains(text, bad) {
+			t.Fatalf("%q leaked in prompt ACP diagnostic %q", bad, text)
+		}
+	}
+	if !strings.Contains(text, "[redacted]") {
+		t.Fatalf("sanitized error does not show redaction evidence: %q", text)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("hostile provider error typed for stale-model retry: %v", err)
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorUnsafeOrEmptyFallsBackGeneric(t *testing.T) {
+	for _, scenario := range []string{
+		"turn-prompt-acp-error-serialized-input",
+		"turn-prompt-acp-error-long-serialized-input",
+		"turn-prompt-acp-error-array-input",
+		"turn-prompt-acp-error-empty",
+		"turn-prompt-acp-error-controls",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			started := startOpenCodeTurnFake(t, scenario, nil)
+			_, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "draw the screen please")
+			if err == nil {
+				t.Fatal("unsafe prompt ACP error unexpectedly succeeded")
+			}
+			want := "agent: OpenCode session/prompt failed with ACP error -32000"
+			if err.Error() != want {
+				t.Fatalf("err = %q, want generic fallback %q", err.Error(), want)
+			}
+			for _, bad := range []string{"draw the screen please", openCodeACPTestSession, "hunter2"} {
+				if strings.Contains(err.Error(), bad) {
+					t.Fatalf("%q leaked in generic fallback %q", bad, err.Error())
+				}
+			}
+			var acpErr *openCodeACPError
+			if !errors.As(err, &acpErr) {
+				t.Fatalf("err = %T %v, want openCodeACPError", err, err)
+			}
+			if errors.Is(err, ErrModelUnavailable) {
+				t.Fatalf("unsafe provider error typed for stale-model retry: %v", err)
+			}
+			if !started.session.Spent() {
+				t.Fatal("unsafe provider error left session warm")
+			}
+		})
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorRedactsPlainPromptEcho(t *testing.T) {
+	started := startOpenCodeTurnFake(t, "turn-prompt-acp-error-prompt-echo", nil)
+	prompt := "draw the screen please"
+	_, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), prompt)
+	if err == nil {
+		t.Fatal("prompt-echoing ACP error unexpectedly succeeded")
+	}
+	text := err.Error()
+	if strings.Contains(text, prompt) {
+		t.Fatalf("exact prompt echoed in diagnostic: %q", text)
+	}
+	if !strings.Contains(text, "openai outage while handling [redacted]; retry soon") {
+		t.Fatalf("prompt echo was not redacted in place: %q", text)
+	}
+}
+
+func TestOpenCodeTurnPromptACPErrorMessageIsBounded(t *testing.T) {
+	started := startOpenCodeTurnFake(t, "turn-prompt-acp-error-long", nil)
+	_, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "go")
+	if err == nil {
+		t.Fatal("long prompt ACP error unexpectedly succeeded")
+	}
+	text := err.Error()
+	if got := len([]rune(text)); got > 480 {
+		t.Fatalf("prompt ACP diagnostic length = %d runes, want bounded: %q", got, text)
+	}
+	if !strings.Contains(text, "openai outage final") || !strings.Contains(text, "…") {
+		t.Fatalf("bounded diagnostic lost the useful tail or truncation marker: %q", text)
 	}
 }
 

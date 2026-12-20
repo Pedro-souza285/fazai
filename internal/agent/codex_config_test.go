@@ -209,6 +209,97 @@ func requireLine(t *testing.T, text, line string) {
 	}
 }
 
+var codexDeprecatedFeatureAliases = []string{
+	"codex_hooks",
+	"collab",
+	"connectors",
+	"experimental_use_unified_exec_tool",
+	"code_mode_host_grpc",
+	"web_search_cached",
+	"web_search_request",
+	"web_search",
+	"imagegenext",
+	"memory_tool",
+	"request_permissions",
+	"shell_zsh_fork",
+}
+
+func codexTOMLAssignments(t *testing.T, content, table string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	inTable := table == ""
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inTable = table != "" && line == table
+			continue
+		}
+		if !inTable {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("config table %q has non-assignment line %q", table, line)
+		}
+		key = strings.TrimSpace(key)
+		if key == "" {
+			t.Fatalf("config table %q has an empty key in %q", table, line)
+		}
+		if _, exists := out[key]; exists {
+			t.Fatalf("config table %q repeats key %q", table, key)
+		}
+		out[key] = strings.TrimSpace(value)
+	}
+	return out
+}
+
+func TestCodexConfigStrict01671RemovesDeprecatedAliases(t *testing.T) {
+	cfg, err := codexConfigTOML("/opt/fazai/fazai", "/run/user/1000/fazai.sock", "capability")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := codexTOMLAssignments(t, cfg, "")
+	features := codexTOMLAssignments(t, cfg, "[features]")
+	agents := codexTOMLAssignments(t, cfg, "[agents]")
+
+	for _, alias := range codexDeprecatedFeatureAliases {
+		if value, ok := features[alias]; ok {
+			t.Errorf("[features].%s = %s still uses a deprecated alias", alias, value)
+		}
+	}
+	if _, ok := features["multi_agent"]; ok {
+		t.Error("[features].multi_agent must not be re-added for collab")
+	}
+	for key, want := range map[string]string{
+		"hooks":                              "false",
+		"apps":                               "false",
+		"unified_exec":                       "false",
+		"image_generation":                   "false",
+		"memories":                           "false",
+		"exec_permission_approvals":          "false",
+		"multi_agent_v2":                     "false",
+		"collaboration_modes":                "false",
+		"omit_app_server_notification_media": "true",
+		"skip_host_skill_discovery":          "true",
+	} {
+		if got := features[key]; got != want {
+			t.Errorf("[features].%s = %q, want %s", key, got, want)
+		}
+	}
+	if got := top["web_search"]; got != `"disabled"` {
+		t.Errorf("top-level web_search = %q, want disabled", got)
+	}
+	if got := top["suppress_unstable_features_warning"]; got != "true" {
+		t.Errorf("top-level suppress_unstable_features_warning = %q, want true", got)
+	}
+	if got := agents["enabled"]; got != "false" {
+		t.Errorf("[agents].enabled = %q, want false", got)
+	}
+}
+
 func checkNoSecrets(t *testing.T, where, text string, secrets ...string) {
 	t.Helper()
 	for _, secret := range secrets {
@@ -502,6 +593,7 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`sandbox_mode = "read-only"`,
 		`approval_policy = "never"`,
 		`web_search = "disabled"`,
+		`suppress_unstable_features_warning = true`,
 		`allow_login_shell = false`,
 		`check_for_update_on_startup = false`,
 		`include_apps_instructions = false`,
@@ -513,18 +605,13 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`[features]`,
 		`shell_tool = false`,
 		`unified_exec = false`,
-		`experimental_use_unified_exec_tool = false`,
-		`shell_zsh_fork = false`,
+		`exec_permission_approvals = false`,
 		`shell_snapshot = false`,
 		`write_stdin_approval = false`,
 		`view_image = false`,
 		`image_generation = false`,
-		`imagegenext = false`,
 		`defer_image_generation = false`,
-		`web_search = false`,
-		`web_search_cached = false`,
 		`web_search_indexed_default = false`,
-		`web_search_request = false`,
 		`standalone_web_search = false`,
 		`search_tool = false`,
 		`browser_use = false`,
@@ -537,7 +624,6 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`apps_early_resource_discovery = false`,
 		`enable_mcp_apps = false`,
 		`catalog_apps_instructions = false`,
-		`connectors = false`,
 		`plugins = false`,
 		`plugin_hooks = false`,
 		`plugin_discovery_prefetch = false`,
@@ -546,14 +632,12 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`remote_plugin = false`,
 		`multi_agent_mode = false`,
 		`multi_agent_v2 = false`,
-		`collab = false`,
 		`collaboration_modes = false`,
 		`enable_fanout = false`,
 		`agent_message_board = false`,
 		`agent_message_board_mcp = false`,
 		`send_async_message = false`,
 		`wake_on_agent_messages = false`,
-		`codex_hooks = false`,
 		`hooks = false`,
 		`skill_search = false`,
 		`skill_catalog_deltas = false`,
@@ -563,7 +647,6 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`omit_app_server_notification_media = true`,
 		`omit_skill_descriptions = true`,
 		`memories = false`,
-		`memory_tool = false`,
 		`code_mode = false`,
 		`code_mode_host = false`,
 		`code_mode_tool_search = false`,

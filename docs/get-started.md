@@ -80,7 +80,7 @@ Then:
 codex login
 ```
 
-Sign in with ChatGPT. fazai needs a stable Codex 0.177.4 or newer and a login stored in Codex's file credential store (`auth.json`). Keyring-only logins and API-key logins don't pass the setup check. Don't edit `auth.json` or keyring entries directly. `OPENAI_API_KEY` and other provider settings are removed from the environment before Codex starts.
+Sign in with ChatGPT. fazai needs a stable Codex 0.167.1 or newer and a login stored in Codex's file credential store (`auth.json`). Keyring-only logins and API-key logins don't pass the setup check. Don't edit `auth.json` or keyring entries directly. `OPENAI_API_KEY` and other provider settings are removed from the environment before Codex starts. Codex runtime validates strict configuration and fails closed on unsupported options.
 
 ### OpenCode
 

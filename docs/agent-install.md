@@ -46,7 +46,7 @@ The user logs in to the agent themselves. Never ask for the account or key.
 | agent | what the user needs |
 |---|---|
 | Claude Code (default) | Install it from https://claude.com/claude-code if `claude` is missing, then run `claude auth login` and choose the Claude subscription, not an API key. |
-| Codex | A stable Codex 0.177.4 or newer. Before login, set `cli_auth_credentials_store = "file"` in the normal Codex config (`~/.codex/config.toml`, or `$CODEX_HOME/config.toml` when `CODEX_HOME` is used), then run `codex login` and sign in with ChatGPT. Never edit credential files or keyring entries directly. Keyring-only and API-key logins don't pass fazai's check. |
+| Codex | A stable Codex 0.167.1 or newer. Before login, set `cli_auth_credentials_store = "file"` in the normal Codex config (`~/.codex/config.toml`, or `$CODEX_HOME/config.toml` when `CODEX_HOME` is used), then run `codex login` and sign in with ChatGPT. Never edit credential files or keyring entries directly. Keyring-only and API-key logins don't pass fazai's check. |
 | OpenCode | A stable OpenCode 2.2.6 or newer. Run `opencode auth login` and store a provider account as OAuth or as a key in OpenCode. A key only present in the environment doesn't count, and external secret-store references aren't supported. |
 
 Other prerequisites:

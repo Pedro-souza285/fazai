@@ -17,7 +17,7 @@ Start with `fazai doctor`. It reads your settings and checks the selected agent 
 | doctor says | fix |
 |---|---|
 | Codex CLI isn't installed | Install Codex and make sure `codex` is on your `PATH`, then run `codex login`. |
-| Codex CLI is too old, or its version isn't supported | Update to a stable Codex 0.177.4 or newer, then run `codex login status` in a terminal. |
+| Codex CLI is too old, or its version isn't supported | Update to a stable Codex 0.167.1 or newer, then run `codex login status` in a terminal. |
 | Codex isn't logged in | Run `codex login` and sign in with ChatGPT. |
 | Codex uses an API key, not a ChatGPT login | Run `codex login` and sign in with ChatGPT instead. fazai doesn't use an OpenAI key from the environment or an API-key login. |
 | Codex keyring-only logins aren't supported by this check | Set `cli_auth_credentials_store = "file"` in the normal Codex config (`~/.codex/config.toml`, or `$CODEX_HOME/config.toml` when `CODEX_HOME` is used), then run `codex login` again and sign in with ChatGPT. Never edit credential files or keyring entries directly. |
