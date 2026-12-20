@@ -138,6 +138,21 @@ func (p *Page) refresh() {
 		return
 	}
 	p.shown = v
+	for i, rv := range v.rows {
+		if old.rows[i] == rv {
+			continue
+		}
+		if old.rows[i].detail != "" && rv.detail == "" {
+			d := p.rows[i].detail
+			d.SelectRegion(0, 0)
+			if d.IsFocus() {
+				p.recheck.GrabFocus()
+			}
+		}
+		if link := p.rows[i].link; link != nil && old.rows[i].link && !rv.link && link.IsFocus() {
+			p.recheck.GrabFocus()
+		}
+	}
 	p.paint(old, v)
 }
 
@@ -349,7 +364,7 @@ func newCheckRow(browser bool) *checkRow {
 	r.tag.SetVisible(false)
 	r.detail = selectable(wrapped("", style.ClassDescription))
 	r.detail.SetVisible(false)
-	r.detail.SetSelectable(false)
+	r.detail.SetCanFocus(false)
 	// The detail's text lines up under the title, past the mark column.
 	r.detail.SetMarginStart(style.IconSize + markGap - style.SelectablePad)
 
@@ -389,9 +404,11 @@ func newCheckRow(browser bool) *checkRow {
 // markGap separates the mark column from the row's text.
 const markGap = style.Space12
 
-// show updates a changed row from the row the page showed before. Hidden detail text is
-// cached and unselectable, so showing the same reason again needs no new layout; a title
-// change or pending mark clears the prior agent's text even while hidden.
+// show updates a changed row from the row the page showed before. The detail is selectable
+// once from construction: hiding drops its focusability and unmaps it, while its cached
+// text lets the same reason show again without new layout; re-showing restores
+// focusability. Selection clear and focus handoff run earlier in refresh. A title change
+// or pending mark clears the prior agent's text even while hidden.
 func (r *checkRow) show(old, v rowView) {
 	if old.title != v.title {
 		r.title.SetText(v.title)
@@ -409,7 +426,7 @@ func (r *checkRow) show(old, v rowView) {
 	switch {
 	case oldShown && !shown:
 		r.detail.SetVisible(false)
-		r.detail.SetSelectable(false)
+		r.detail.SetCanFocus(false)
 		if (old.title != v.title || v.mark == markUnchecked) && r.detail.Text() != "" {
 			r.detail.SetText("")
 		}
@@ -417,7 +434,7 @@ func (r *checkRow) show(old, v rowView) {
 		if r.detail.Text() != v.detail {
 			r.detail.SetText(v.detail)
 		}
-		r.detail.SetSelectable(true)
+		r.detail.SetCanFocus(true)
 		r.detail.SetVisible(true)
 	case shown && old.detail != v.detail:
 		r.detail.SetText(v.detail)
