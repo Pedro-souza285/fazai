@@ -48,6 +48,7 @@ type Page struct {
 	agent, effort, approvals, edge *choice
 	takeover, overlay              *gtk.Switch
 	picker                         *modelPicker
+	approvalWarning                *gtk.Label
 	effortShown                    bool // cached by refresh: the effort row is visible
 	effortRow                      *gtk.Box
 	effortSep                      *gtk.Box
@@ -244,6 +245,7 @@ func (p *Page) buildAgent() *gtk.Box {
 }
 
 func (p *Page) buildApprovals() *gtk.Box {
+	p.approvalWarning = newWrapped(copybook.Text(copybook.SettingsYoloWarning), style.ClassStrong)
 	p.approvals = p.newChoice(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, []option{
 		{string(core.ApproveConsequential), copybook.SettingsApproveImportant},
 		{string(core.ApproveEverything), copybook.SettingsApproveEvery},
