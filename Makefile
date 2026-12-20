@@ -3,9 +3,9 @@ GO ?= go
 # build share the cached gotk4 objects instead of compiling them twice (issue #1).
 export GOFLAGS += -trimpath
 PKGS := ./...
-RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/... ./internal/desktop/atspi/... ./internal/health/... ./internal/desktop/wayland/...
+RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/... ./internal/desktop/atspi/... ./internal/health/... ./internal/desktop/wayland/... ./internal/browser/...
 
-.PHONY: check fmt vet test race build run-demo
+.PHONY: check fmt vet test race build run-demo js
 
 check: fmt vet test race build
 
@@ -29,3 +29,7 @@ build:
 
 run-demo: build
 	./bin/fazai --demo
+
+# The browser extension's unit tests (pure Node, no browser).
+js:
+	node --test extension/*.test.js
