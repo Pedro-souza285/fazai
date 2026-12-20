@@ -139,6 +139,9 @@ func TestDaemonCheckerHasNoTakeoverProbe(t *testing.T) {
 	if covered[health.Takeover] {
 		t.Error("the daemon probes takeover; its own watcher reports it live")
 	}
+	if covered[health.Browser] {
+		t.Error("the daemon probes browser; its own bridge reports it live")
+	}
 }
 
 // The daemon's production checker selects the agent probe anew from the kind every run. An empty

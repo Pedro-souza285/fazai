@@ -143,6 +143,10 @@ type Dependencies struct {
 	// given; nil leaves Health to the live takeover and release state. It must return promptly
 	// once ctx ends.
 	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
+	// BrowserStatus is the browser bridge's cheap status snapshot: empty means the extension is
+	// connected, anything else is the reason it is not. It must never block or do I/O; nil
+	// reports the extension as disconnected.
+	BrowserStatus func() string
 	// ListModels reads the vision-capable models of one agent. It must return promptly once
 	// ctx ends; nil reports model listing unavailable. The controller owns caching and
 	// single-flight, so implementations only query the CLI.
@@ -246,6 +250,7 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 	now := c.now()
 	c.conv = core.Conversation{ID: newID("conv"), Started: now, Updated: now}
 	c.health.Takeover = c.takeoverTextLocked()
+	c.health.Browser = c.browserStatus()
 	return c, nil
 }
 
@@ -282,6 +287,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.mu.Lock()
 			if !c.closed {
 				c.updateTakeoverLocked()
+				c.updateBrowserLocked()
 			}
 			c.mu.Unlock()
 		}

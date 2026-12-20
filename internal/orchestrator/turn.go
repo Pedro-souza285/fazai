@@ -101,21 +101,22 @@ type fallbackRetry struct {
 // session is one Claude process and the capability that authorizes its tool calls. Request IDs
 // seen under the capability stay recorded until it is revoked, so replays are always refused.
 type session struct {
-	agent          AgentSession
-	capability     string
-	verified       bool
-	revoked        bool
-	ids            map[string]idState
-	live           map[string]*call
-	active         *turn          // the turn whose Claude Turn is running now
-	last           chan struct{}  // closed when the latest Turn on this process returned
-	kind           core.AgentKind // normalized; empty settings and "claude" share a process
-	requested      string         // the model in settings when the process was started
-	model          string         // the effective model passed to the CLI after any verified fallback
-	effort         string
-	selectionGen   uint64 // selectionGen when this session was acquired for the original attempt
-	turns          int
-	fallbackNotice bool // an adapter already reported its native fallback for this process
+	agent            AgentSession
+	capability       string
+	verified         bool
+	revoked          bool
+	ids              map[string]idState
+	live             map[string]*call
+	active           *turn          // the turn whose Claude Turn is running now
+	last             chan struct{}  // closed when the latest Turn on this process returned
+	kind             core.AgentKind // normalized; empty settings and "claude" share a process
+	requested        string         // the model in settings when the process was started
+	model            string         // the effective model passed to the CLI after any verified fallback
+	effort           string
+	selectionGen     uint64 // selectionGen when this session was acquired for the original attempt
+	turns            int
+	fallbackNotice   bool // an adapter already reported its native fallback for this process
+	browserConnected bool // the connection boolean baked into this process's browser guidance
 }
 
 // closeAgent stops a process off the lock; a failure is reported without its diagnostics.
@@ -532,24 +533,29 @@ func (c *Controller) sessionFor(tr *turn, hist int, retry *fallbackRetry) (*sess
 			c.modelFallback = nil
 		}
 	}
+	browserConnected := c.browserStatus() == ""
 	if s := c.sess; s != nil && s.agent != nil && !s.agent.Spent() &&
-		s.kind == kind && s.requested == requested && s.model == effective && s.effort == effort {
+		s.kind == kind && s.requested == requested && s.model == effective && s.effort == effort &&
+		s.browserConnected == browserConnected {
 		s.selectionGen = c.selectionGen
 		c.mu.Unlock()
 		return s, nil
 	}
-	// No process, a dead one, or the agent/model/effort changed: replace it (text-only continuity).
+	// No process, a dead one, the agent/model/effort changed, or the browser connection boolean
+	// baked into the system prompt changed: replace it (text-only continuity). Anything the old
+	// process already caused stays recorded under its revoked capability and is never replayed.
 	c.revokeLocked()
 	done := make(chan struct{})
 	close(done)
 	s := &session{capability: newCapability(), ids: map[string]idState{}, live: map[string]*call{}, last: done,
-		kind: kind, requested: requested, model: effective, effort: effort, selectionGen: c.selectionGen}
+		kind: kind, requested: requested, model: effective, effort: effort, selectionGen: c.selectionGen,
+		browserConnected: browserConnected}
 	c.sess = s
 	c.deps.Tools.Reset() // a new process has seen no screenshot
 	opts := c.deps.Agent
 	opts.SessionCapability = s.capability
 	opts.Kind, opts.Model, opts.Effort = s.kind, s.model, s.effort
-	opts.PromptSuffix = tools.BrowserGuidance(false)
+	opts.PromptSuffix = tools.BrowserGuidance(s.browserConnected)
 	opts.Continuity = c.continuityLocked(hist)
 	opts.OnInit = func(in agent.Init) error { return c.onInit(s, in) }
 	c.mu.Unlock()

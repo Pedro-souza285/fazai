@@ -269,8 +269,9 @@ func (c *Controller) forgetLocked(id string) {
 	c.queueLocked(&persistOp{kind: opDelete, id: id})
 }
 
-// Recheck refreshes the live takeover state at once and re-runs the setup probes in the
-// background; the result arrives as EvHealth. Without probes it re-publishes Health now.
+// Recheck refreshes the live takeover and browser state at once and re-runs the setup probes in
+// the background; the result arrives as EvHealth. Without probes it re-publishes Health now when
+// the browser refresh did not already do so.
 func (c *Controller) Recheck() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -278,8 +279,12 @@ func (c *Controller) Recheck() {
 		return
 	}
 	c.updateTakeoverLocked()
+	browserChanged := c.updateBrowserLocked()
 	if c.deps.CheckHealth != nil {
 		c.probeLocked()
+		return
+	}
+	if browserChanged {
 		return
 	}
 	h := c.health
