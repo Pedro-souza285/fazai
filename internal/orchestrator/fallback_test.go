@@ -16,6 +16,15 @@ import (
 )
 
 const staleModelNotice = `The model "openai/gpt-vision" isn't available; using Claude's default model`
+const openCodeStaleModel = "providera/stale#fast"
+const openCodeStaleNotice = `The model "providera/stale#fast" isn't available; trying another image-capable OpenCode model`
+
+func requireOpenCodeFallbackOptions(t *testing.T, opts agent.Options, requested string) {
+	t.Helper()
+	if opts.Kind != core.AgentOpenCode || opts.Model != "" || opts.OpenCodeFallbackFrom != requested {
+		t.Fatalf("OpenCode fallback factory options %+v, want empty model with fallback source %q", opts, requested)
+	}
+}
 
 func invalidModelErr() error {
 	return fmt.Errorf("the CLI rejected the model: %w", agent.ErrModelUnavailable)
@@ -164,6 +173,285 @@ func TestWarmDefaultProcessIsReusedAfterModelFallback(t *testing.T) {
 
 	h.runTurn(b, "two", "second")
 	h.noAgent()
+}
+
+func TestOpenCodeInvalidModelFallbackPassesRejectedModel(t *testing.T) {
+	h := newHarness(t,
+		withSettings(func(s *core.Settings) {
+			s.Agent = core.AgentOpenCode
+			s.Model = openCodeStaleModel
+		}),
+		withDeps(func(d *Dependencies) { d.Agent.OpenCodeFallbackFrom = "injected-template-state" }),
+	)
+	h.c.Submit("one")
+	firstOpts := h.nextAgentOptions()
+	if firstOpts.Kind != core.AgentOpenCode || firstOpts.Model != openCodeStaleModel || firstOpts.OpenCodeFallbackFrom != "" {
+		t.Fatalf("first OpenCode factory options %+v", firstOpts)
+	}
+	a := h.nextAgent()
+	ft := h.nextTurn(a)
+	h.finish(ft, agent.Result{}, invalidModelErr())
+
+	early := h.until(func(e core.Event) bool { return e.Kind == core.EvNotice })
+	if got := early[len(early)-1].Text; got != openCodeStaleNotice {
+		t.Fatalf("OpenCode fallback notice %q, want %q", got, openCodeStaleNotice)
+	}
+	secondOpts := h.nextAgentOptions()
+	requireOpenCodeFallbackOptions(t, secondOpts, openCodeStaleModel)
+	b := h.nextAgent()
+	ft2 := h.nextTurn(b)
+	if ft2.text != "one" {
+		t.Fatalf("fallback turn %q, want the same user message", ft2.text)
+	}
+	h.emit(ft2, agent.ModelFallback{Requested: openCodeStaleModel, Effective: "providerb/vision"})
+	h.emit(ft2, agent.AssistantText{ID: "m", Text: "done"})
+	h.finish(ft2, agent.Result{Model: "providerb/vision"}, nil)
+	rest := h.untilState(core.StateDone)
+	evs := append(early, rest...)
+	if countEvent(evs, core.EvNotice) != 1 || countEvent(evs, core.EvUserMessage) != 1 || countEvent(evs, core.EvError) != 0 {
+		t.Fatalf("fallback event counts in %s", seq(evs))
+	}
+	if got := messageRoles(h.c); got != "user,assistant" {
+		t.Fatalf("history roles %s", got)
+	}
+	h.noTurn(b, 30*time.Millisecond)
+}
+
+func TestOpenCodeStartupFactoryFallbackStopsWithoutVisionAlternative(t *testing.T) {
+	h := newHarness(t,
+		withSettings(func(s *core.Settings) {
+			s.Agent = core.AgentOpenCode
+			s.Model = openCodeStaleModel
+		}),
+		withAgentStartErrors(
+			invalidModelErr(),
+			errors.New("No OpenCode model with image input is available"),
+		),
+	)
+	h.c.Submit("one")
+	firstOpts := h.nextAgentOptions()
+	if firstOpts.Kind != core.AgentOpenCode || firstOpts.Model != openCodeStaleModel || firstOpts.OpenCodeFallbackFrom != "" {
+		t.Fatalf("first OpenCode factory options %+v", firstOpts)
+	}
+
+	early := h.until(func(e core.Event) bool { return e.Kind == core.EvNotice })
+	if got := early[len(early)-1].Text; got != openCodeStaleNotice {
+		t.Fatalf("OpenCode fallback notice %q, want %q", got, openCodeStaleNotice)
+	}
+	secondOpts := h.nextAgentOptions()
+	requireOpenCodeFallbackOptions(t, secondOpts, openCodeStaleModel)
+	rest := h.untilState(core.StateError)
+	evs := append(early, rest...)
+	if countEvent(evs, core.EvNotice) != 1 || countEvent(evs, core.EvError) != 1 {
+		t.Fatalf("fallback factory failure event counts in %s", seq(evs))
+	}
+	select {
+	case o := <-h.agentOpts:
+		t.Fatalf("missing vision alternative started a third factory: %+v", o)
+	case <-time.After(30 * time.Millisecond):
+	}
+	h.noAgent()
+	if got := messageRoles(h.c); got != "user" {
+		t.Fatalf("history roles %s", got)
+	}
+}
+
+func TestOpenCodeFallbackWarmReuseAndReplacementKeepRejectedModel(t *testing.T) {
+	h := newHarness(t, withSettings(func(s *core.Settings) {
+		s.Agent = core.AgentOpenCode
+		s.Model = openCodeStaleModel
+	}))
+	h.c.Submit("one")
+	h.nextAgentOptions()
+	a := h.nextAgent()
+	h.finish(h.nextTurn(a), agent.Result{}, invalidModelErr())
+	h.untilKind(core.EvNotice)
+	fallbackOpts := h.nextAgentOptions()
+	requireOpenCodeFallbackOptions(t, fallbackOpts, openCodeStaleModel)
+	fallback := h.nextAgent()
+	ft := h.nextTurn(fallback)
+	h.emit(ft, agent.AssistantText{ID: "m", Text: "first"})
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+
+	h.runTurn(fallback, "two", "second")
+	h.noAgent() // warm fallback reuse starts no factory
+
+	if err := fallback.Close(); err != nil {
+		t.Fatalf("close warm fallback: %v", err)
+	}
+	h.c.Submit("three")
+	replacementOpts := h.nextAgentOptions()
+	requireOpenCodeFallbackOptions(t, replacementOpts, openCodeStaleModel)
+	replacement := h.nextAgent()
+	if replacement == fallback {
+		t.Fatal("spent fallback process was reused")
+	}
+	ft3 := h.nextTurn(replacement)
+	if ft3.text != "three" {
+		t.Fatalf("replacement turn %q, want %q", ft3.text, "three")
+	}
+	h.emit(ft3, agent.AssistantText{ID: "m3", Text: "third"})
+	h.finish(ft3, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+}
+
+func TestOpenCodeFallbackFromForgottenAfterReselection(t *testing.T) {
+	h := newHarness(t, withSettings(func(s *core.Settings) {
+		s.Agent = core.AgentOpenCode
+		s.Model = openCodeStaleModel
+	}))
+	h.c.Submit("one")
+	h.nextAgentOptions()
+	a := h.nextAgent()
+	h.finish(h.nextTurn(a), agent.Result{}, invalidModelErr())
+	h.untilKind(core.EvNotice)
+	h.nextAgentOptions()
+	fallback := h.nextAgent()
+	ft := h.nextTurn(fallback)
+	h.emit(ft, agent.AssistantText{ID: "m", Text: "first"})
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+
+	set := h.c.Settings()
+	set.Model = "providerb/other"
+	if err := h.c.UpdateSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	set.Model = openCodeStaleModel
+	if err := h.c.UpdateSettings(set); err != nil {
+		t.Fatal(err)
+	}
+
+	h.c.Submit("two")
+	retryOpts := h.nextAgentOptions()
+	if retryOpts.Kind != core.AgentOpenCode || retryOpts.Model != openCodeStaleModel || retryOpts.OpenCodeFallbackFrom != "" {
+		t.Fatalf("A-B-A reselection did not retry the explicit model without inherited fallback state: %+v", retryOpts)
+	}
+	retry := h.nextAgent()
+	h.finish(h.nextTurn(retry), agent.Result{}, invalidModelErr())
+	h.untilKind(core.EvNotice)
+	secondFallbackOpts := h.nextAgentOptions()
+	requireOpenCodeFallbackOptions(t, secondFallbackOpts, openCodeStaleModel)
+	secondFallback := h.nextAgent()
+	ft2 := h.nextTurn(secondFallback)
+	if ft2.text != "two" {
+		t.Fatalf("second fallback turn %q, want %q", ft2.text, "two")
+	}
+	h.emit(ft2, agent.AssistantText{ID: "m2", Text: "second"})
+	h.finish(ft2, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+}
+
+func TestOpenCodeEmptyModelFailureDoesNotFallback(t *testing.T) {
+	h := newHarness(t,
+		withSettings(func(s *core.Settings) { s.Agent = core.AgentOpenCode }),
+		withDeps(func(d *Dependencies) { d.Agent.OpenCodeFallbackFrom = "injected-template-state" }),
+	)
+	h.c.Submit("one")
+	opts := h.nextAgentOptions()
+	if opts.Kind != core.AgentOpenCode || opts.Model != "" || opts.OpenCodeFallbackFrom != "" {
+		t.Fatalf("empty OpenCode factory options %+v, want no inherited fallback source", opts)
+	}
+	a := h.nextAgent()
+	h.finish(h.nextTurn(a), agent.Result{}, invalidModelErr())
+	evs := h.untilState(core.StateError)
+	if countEvent(evs, core.EvNotice) != 0 {
+		t.Fatalf("empty OpenCode model produced a fallback notice in %s", seq(evs))
+	}
+	select {
+	case o := <-h.agentOpts:
+		t.Fatalf("empty OpenCode model started an unauthorized fallback factory: %+v", o)
+	case <-time.After(30 * time.Millisecond):
+	}
+	h.noAgent()
+}
+
+func TestOpenCodeFallbackRefusedWithCancellationOrUnsafeCleanup(t *testing.T) {
+	neverFactory := func(t *testing.T, h *harness) {
+		t.Helper()
+		select {
+		case o := <-h.agentOpts:
+			t.Fatalf("unsafe OpenCode failure started a fallback factory: %+v", o)
+		case <-time.After(30 * time.Millisecond):
+		}
+		h.noAgent()
+	}
+	settings := withSettings(func(s *core.Settings) {
+		s.Agent = core.AgentOpenCode
+		s.Model = openCodeStaleModel
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		h := newHarness(t, settings)
+		h.c.Submit("one")
+		h.nextAgentOptions()
+		a := h.nextAgent()
+		ft := h.nextTurn(a)
+		h.c.Cancel()
+		h.untilState(core.StateIdle)
+		h.finish(ft, agent.Result{}, invalidModelErr())
+		if q := h.quiet(40 * time.Millisecond); countEvent(q, core.EvNotice) != 0 {
+			t.Fatalf("cancelled OpenCode turn produced a fallback notice in %s", seq(q))
+		}
+		neverFactory(t, h)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"context canceled", context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded},
+		{"group kill failure", &tools.GroupKillError{Err: errors.New("signal process group failed")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, settings)
+			h.c.Submit("one")
+			h.nextAgentOptions()
+			a := h.nextAgent()
+			h.finish(h.nextTurn(a), agent.Result{}, errors.Join(invalidModelErr(), tc.cause))
+			evs := h.untilState(core.StateError)
+			if countEvent(evs, core.EvNotice) != 0 {
+				t.Fatalf("unsafe OpenCode failure produced a fallback notice in %s", seq(evs))
+			}
+			neverFactory(t, h)
+			if got := messageRoles(h.c); got != "user" {
+				t.Fatalf("history roles %s", got)
+			}
+		})
+	}
+}
+
+func TestOpenCodeFallbackFromResetForOtherAgents(t *testing.T) {
+	for _, kind := range []core.AgentKind{core.AgentClaude, core.AgentCodex} {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newHarness(t,
+				withSettings(func(s *core.Settings) {
+					s.Agent = kind
+					s.Model = "stale-model"
+				}),
+				withDeps(func(d *Dependencies) { d.Agent.OpenCodeFallbackFrom = "injected-template-state" }),
+			)
+			h.c.Submit("one")
+			firstOpts := h.nextAgentOptions()
+			if firstOpts.OpenCodeFallbackFrom != "" {
+				t.Fatalf("first %s factory inherited OpenCode fallback state: %+v", kind, firstOpts)
+			}
+			a := h.nextAgent()
+			h.finish(h.nextTurn(a), agent.Result{}, invalidModelErr())
+			h.untilKind(core.EvNotice)
+			fallbackOpts := h.nextAgentOptions()
+			if fallbackOpts.Model != "" || fallbackOpts.OpenCodeFallbackFrom != "" {
+				t.Fatalf("%s fallback factory inherited OpenCode fallback state: %+v", kind, fallbackOpts)
+			}
+			fallback := h.nextAgent()
+			ft := h.nextTurn(fallback)
+			h.emit(ft, agent.AssistantText{ID: "m", Text: "done"})
+			h.finish(ft, agent.Result{}, nil)
+			h.untilState(core.StateDone)
+		})
+	}
 }
 
 func TestInvalidModelFallbackHappensOnlyOnce(t *testing.T) {
@@ -544,7 +832,7 @@ func TestAgentModelFallbackNoticeMatchesSessionKindAndRequestedModel(t *testing.
 	}
 	h.emit(ft, agent.ModelFallback{Requested: "stale-sonnet"})
 	notice := h.untilKind(core.EvNotice)
-	want := `The model "stale-sonnet" isn't available; using opencode's default model`
+	want := `The model "stale-sonnet" isn't available; trying another image-capable OpenCode model`
 	if notice.Text != want {
 		t.Fatalf("notice %q, want attempted session kind in %q", notice.Text, want)
 	}

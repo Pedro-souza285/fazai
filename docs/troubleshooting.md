@@ -36,11 +36,11 @@ Start with `fazai doctor`. It reads your settings and checks the selected agent 
 
 ## Models and effort
 
-**The OpenCode model list says image-capable models cannot be verified.** The list needs fresh metadata from models.dev to prove image input. Check the network connection and try again. If the metadata answer is malformed, too large or incomplete, try again later or update fazai. The list fails closed rather than guessing. This is a model-list error, not proof that the selected model or default can't run.
+**The OpenCode model list says image-capable models cannot be verified.** The list needs fresh metadata from models.dev to prove image input. Check the network connection and try again. If the metadata answer is malformed, too large or incomplete, try again later or update fazai. The list fails closed rather than guessing. Because startup uses the same proof, a catalog or metadata failure also stops an OpenCode session. It doesn't prove your account or the model itself is down.
 
-**A model is missing from the list.** The list is deliberately positive-only: unknown image capability is left out. Absence doesn't prove the model is invalid or unavailable to your account, but an unlisted model may not be able to read screenshots. Prefer a listed model or leave **Model** empty.
+**A model is missing from the list.** The list is deliberately positive-only: unknown image capability is left out. Absence doesn't prove the model is invalid or unavailable to your account. For OpenCode, the explicit `provider/model` base before `#variant` is checked. If the catalog loads successfully but omits that model, fazai may try one other listed model before any action. Catalog evidence is not a guarantee of vision support or account access.
 
-**The capsule says a model isn't available and uses the default.** The saved model was positively verified as unusable before the turn acted, so fazai substituted the selected CLI's default and told you. Pick another model or clear **Model**. Absence from a picker catalog alone never causes this substitution.
+**The capsule says a model isn't available and tries another one.** The saved model was positively verified as unusable before the turn acted, so fazai told you before substituting another model. Claude Code and Codex use the CLI default. OpenCode tries one other listed `provider/model` base, not its CLI default. If no listed model with positive image evidence remains, the turn fails with a clear error. Pick another model or clear **Model**. For Claude Code and Codex, absence from a picker catalog alone never causes this substitution.
 
 **Effort seems to have no effect.** Codex and OpenCode apply an effort only when the live selected model advertises exactly that level. A valid setting the model doesn't advertise is ignored rather than replaced. Empty uses the CLI default.
 

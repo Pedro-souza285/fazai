@@ -41,44 +41,57 @@ type openCodeLaunchSpec struct {
 	args    []string
 	env     []string
 	cwd     string
+	model   string
 	effort  string
 	cleanup func() error
 }
 
 type openCodeProcessFunc func(context.Context, tools.Cmd) (tools.CmdResult, error)
 
+// openCodeCatalogResolver has listModels' exact shape. Production passes listModels itself;
+// package tests inject an in-memory answer while still exercising the launch selection rules.
+type openCodeCatalogResolver func(context.Context, core.AgentKind, catalogDeps) ([]core.ModelInfo, error)
+
 // prepareOpenCodeLaunch prepares OpenCode's isolated configuration, login copy and memory-backed
-// directory tree. It runs only short CLI metadata/auth commands while preparing; the returned spec
-// is for `opencode acp` and no ACP server is started here. Stored credentials are exported from the
+// directory tree. It synchronously resolves the positive vision catalog before credentials are
+// copied, then runs only short CLI metadata/auth commands while preparing; the returned spec is
+// for `opencode acp` and no ACP server is started here. Stored credentials are exported from the
 // user's SQLite login database and imported into a private tmpfs database over bounded in-memory
 // pipes. Environment credentials are never consulted or copied.
 func prepareOpenCodeLaunch(ctx context.Context, opts Options) (*openCodeLaunchSpec, error) {
 	return prepareOpenCodeLaunchWithProcess(ctx, opts, tools.RunProcess)
 }
 
-func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run openCodeProcessFunc) (spec *openCodeLaunchSpec, retErr error) {
+func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run openCodeProcessFunc) (*openCodeLaunchSpec, error) {
+	return prepareOpenCodeLaunchWithCatalog(ctx, opts, run, listModels)
+}
+
+func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run openCodeProcessFunc, catalog openCodeCatalogResolver) (spec *openCodeLaunchSpec, retErr error) {
 	kind := NormalizeKind(opts.Kind)
 	if kind != core.AgentOpenCode {
 		return nil, fmt.Errorf("agent: %s isn't supported by the OpenCode backend", kind)
 	}
-	// Invalid model shapes are a positively unusable selection, not an auth/process failure:
-	// fall back on the CLI default before any private state or child process exists.
-	var provider, model string
+	// Invalid model shapes are a positively unusable selection, not an auth/process failure.
+	// They are rejected before any catalog query, private state or child process exists.
 	if opts.Model != "" {
 		if !validToken(opts.Model) {
 			return nil, &ModelUnavailableError{Model: opts.Model, Err: errors.New("agent: invalid OpenCode model reference")}
 		}
-		var err error
-		provider, model, err = openCodeModelReference(opts.Model)
-		if err != nil {
+		if _, _, err := openCodeModelReference(opts.Model); err != nil {
 			return nil, &ModelUnavailableError{Model: opts.Model, Err: err}
 		}
+	}
+	if opts.OpenCodeFallbackFrom != "" && opts.Model != "" {
+		return nil, fmt.Errorf("agent: OpenCodeFallbackFrom requires an empty model selection")
 	}
 	if err := opts.validate(); err != nil {
 		return nil, err
 	}
 	if run == nil {
 		return nil, fmt.Errorf("agent: no OpenCode process runner")
+	}
+	if catalog == nil {
+		return nil, fmt.Errorf("agent: no OpenCode model catalog resolver")
 	}
 
 	// Resolve executables before any private working directory exists, so a relative executable
@@ -104,6 +117,24 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 	if baseEnv == nil {
 		baseEnv = os.Environ()
 	}
+	baseEnv = append([]string{}, baseEnv...)
+
+	// The launch catalog is the same bounded positive-vision ListModels query used by the
+	// picker, with this launch's already resolved executable and unsanitized base environment.
+	// Selection happens before the session credential database is located, copied or imported:
+	// a catalog with no vision model causes no auth import at all.
+	catalogModels, err := catalog(ctx, core.AgentOpenCode, catalogDeps{opencodeExe: opencodeExe, env: baseEnv})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	selection, err := selectOpenCodeLaunchModel(opts.Model, opts.OpenCodeFallbackFrom, catalogModels)
+	if err != nil {
+		return nil, err
+	}
+
 	sourceDB, err := openCodeSessionSourceDB(baseEnv)
 	if err != nil {
 		return nil, err
@@ -203,19 +234,19 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 		}
 		return writeOpenCodeConfig(importConfigPath, importConfig)
 	}
-	seedResult, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], provider, prepareImport)
+	seedResult, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], selection.provider, prepareImport)
 	if err != nil {
 		if seedResult.exportStage {
-			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], provider, opts.Model, seedResult, err)
+			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], selection.provider, opts.Model, seedResult, err)
 		}
 		return nil, err
 	}
 	if err := verifyOpenCodePrivateDB(privateDB); err != nil {
 		return nil, err
 	}
-	// The session config is written only after credential resolution: provider.use keeps the requested
+	// The session config is written only after credential resolution: provider.use keeps the selected
 	// provider while integration.use names the integration that actually supplies its credential.
-	sessionConfig, err := openCodeSessionConfig(mcpExe, dirs["cwd"], opts.Socket, opts.SessionCapability, provider, seedResult.integrationID, model, systemPromptWithSuffix(opts.PromptSuffix))
+	sessionConfig, err := openCodeSessionConfig(mcpExe, dirs["cwd"], opts.Socket, opts.SessionCapability, selection.provider, seedResult.integrationID, selection.base, systemPromptWithSuffix(opts.PromptSuffix))
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +260,7 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 		args:    []string{"acp", "--log-level", "none"},
 		env:     sessionEnv,
 		cwd:     dirs["cwd"],
+		model:   selection.full,
 		effort:  opts.Effort,
 		cleanup: cleanup,
 	}, nil
@@ -257,6 +289,83 @@ func openCodeSessionSourceDB(base []string) (string, error) {
 		return "", fmt.Errorf("agent: OpenCode login database is not a regular file")
 	}
 	return abs, nil
+}
+
+const openCodeNoVisionModelMessage = "No OpenCode model with image input is available"
+
+type openCodeLaunchModelSelection struct {
+	full     string
+	provider string
+	base     string
+}
+
+func openCodeNoVisionModelError() error {
+	return errors.New(openCodeNoVisionModelMessage)
+}
+
+func openCodeCatalogModelReference(id string) (provider, base string, err error) {
+	if !validToken(id) {
+		return "", "", errors.New("agent: OpenCode model catalog returned an invalid model")
+	}
+	provider, base, err = openCodeModelReference(id)
+	if err != nil || base != id {
+		return "", "", errors.New("agent: OpenCode model catalog returned an invalid model")
+	}
+	return provider, base, nil
+}
+
+// selectOpenCodeLaunchModel chooses the actual model before any credential import or ACP process.
+// An explicit request is accepted only when its base (without #variant) is positively present in
+// the vision catalog. An empty request uses the shared catalog default order; the controller's
+// fallback marker excludes the complete rejected base, never just one variant.
+func selectOpenCodeLaunchModel(requested, fallbackFrom string, catalog []core.ModelInfo) (openCodeLaunchModelSelection, error) {
+	rejectedBase := ""
+	if fallbackFrom != "" {
+		if requested != "" {
+			return openCodeLaunchModelSelection{}, fmt.Errorf("agent: OpenCodeFallbackFrom requires an empty model selection")
+		}
+		// The fallback marker is the original rejected reference, and malformed originals are
+		// precisely why some fallbacks exist. Such a reference cannot equal a valid catalog base,
+		// so it excludes nothing rather than disabling the safe fallback path.
+		if validToken(fallbackFrom) {
+			if _, base, err := openCodeModelReference(fallbackFrom); err == nil {
+				rejectedBase = base
+			}
+		}
+	}
+
+	models := orderedOpenCodeVisionModels(catalog)
+	if len(models) == 0 {
+		return openCodeLaunchModelSelection{}, openCodeNoVisionModelError()
+	}
+	if requested != "" {
+		if !validToken(requested) {
+			return openCodeLaunchModelSelection{}, &ModelUnavailableError{Model: requested, Err: errors.New("agent: invalid OpenCode model reference")}
+		}
+		provider, base, err := openCodeModelReference(requested)
+		if err != nil {
+			return openCodeLaunchModelSelection{}, &ModelUnavailableError{Model: requested, Err: err}
+		}
+		for _, info := range models {
+			if info.ID != base {
+				continue
+			}
+			return openCodeLaunchModelSelection{full: requested, provider: provider, base: base}, nil
+		}
+		return openCodeLaunchModelSelection{}, &ModelUnavailableError{Model: requested, Err: errors.New("agent: OpenCode model is not in the image-capable catalog")}
+	}
+
+	for _, info := range models {
+		provider, base, err := openCodeCatalogModelReference(info.ID)
+		if err != nil {
+			return openCodeLaunchModelSelection{}, err
+		}
+		if rejectedBase != "" && base == rejectedBase {
+			continue
+		}
+		return openCodeLaunchModelSelection{full: info.ID, provider: provider, base: base}, nil
+	}
+	return openCodeLaunchModelSelection{}, openCodeNoVisionModelError()
 }
 
 // openCodeModelReference converts the settings model to OpenCode's provider/model base form.

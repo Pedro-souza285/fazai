@@ -26,6 +26,9 @@ const (
 	catalogMaxMetadataSize = 32 << 20
 	catalogMemoryPrefix    = "fazai-catalog-"
 	modelsDevAPIURL        = "https://models.dev/api.json"
+	// openCodeProvenVisionModel is the exact OpenCode selection proven end-to-end for image
+	// input. It is only a preference within the positive vision catalog, never a synthesized entry.
+	openCodeProvenVisionModel = "opencode-go/muse-ember-1.1"
 )
 
 // openCodeMinPolicyVersion is the first release enforcing every policy action used below
@@ -256,7 +259,7 @@ func listOpenCodeModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo
 	if err != nil {
 		return nil, err
 	}
-	return intersectOpenCodeModels(ids, metadata), nil
+	return orderedOpenCodeVisionModels(intersectOpenCodeModels(ids, metadata)), nil
 }
 
 // prepareOpenCodeIsolation builds the only configuration and state tree the query may see:
@@ -656,6 +659,29 @@ func fetchOpenCodeMetadata(ctx context.Context, deps catalogDeps) (map[string]op
 		return nil, openCodeMetadataUnavailable("response is missing or empty")
 	}
 	return metadata, nil
+}
+
+// orderedOpenCodeVisionModels is the single default ordering shared by the picker catalog and
+// OpenCode launch selection. The proven Muse model leads only when the positive catalog already
+// contains it; every other entry keeps its catalog order. The first resulting entry is fazai's
+// default, and all other Default metadata is cleared so exactly one entry is marked.
+func orderedOpenCodeVisionModels(models []core.ModelInfo) []core.ModelInfo {
+	out := append([]core.ModelInfo(nil), models...)
+	preferred := -1
+	for i, model := range out {
+		if model.ID == openCodeProvenVisionModel {
+			preferred = i
+			break
+		}
+	}
+	if preferred > 0 {
+		copy(out[1:preferred+1], out[:preferred])
+		out[0] = models[preferred]
+	}
+	for i := range out {
+		out[i].Default = i == 0
+	}
+	return out
 }
 
 func intersectOpenCodeModels(ids []openCodeID, metadata map[string]openCodeProviderMetadata) []core.ModelInfo {

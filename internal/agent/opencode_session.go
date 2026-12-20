@@ -149,6 +149,11 @@ func (s *OpenCode) Model() string { return s.model }
 func (s *OpenCode) Effort() string { return s.effort }
 
 func (s *OpenCode) initialize(ctx context.Context, spec *openCodeLaunchSpec, opts Options) error {
+	selectedProvider, selectedBase, selectedVariant, err := verifiedOpenCodeSpecModelParts(spec, opts)
+	if err != nil {
+		return err
+	}
+
 	var init openCodeInitializeResult
 	if err := s.acpCall(ctx, openCodeACPInitializeTimeout, "initialize", map[string]any{
 		"protocolVersion":    1,
@@ -182,11 +187,7 @@ func (s *OpenCode) initialize(ctx context.Context, spec *openCodeLaunchSpec, opt
 	s.selection = selection
 	s.hasSelection = true
 
-	requestedProvider, requestedBase, requestedVariant, err := openCodeSessionModelParts(opts.Model)
-	if err != nil {
-		return openCodeModelUnavailable(opts.Model)
-	}
-	selection, err = s.configureOpenCodeSession(ctx, created.SessionID, selection, requestedProvider, requestedBase, requestedVariant, spec.effort, opts.Model)
+	selection, err = s.configureOpenCodeSession(ctx, created.SessionID, selection, selectedProvider, selectedBase, selectedVariant, spec.effort, opts.Model)
 	if err != nil {
 		return err
 	}
@@ -209,16 +210,42 @@ func (s *OpenCode) initialize(ctx context.Context, spec *openCodeLaunchSpec, opt
 	return nil
 }
 
+// verifiedOpenCodeSpecModelParts proves the internal prepare/initialize handoff before any ACP
+// frame is sent. Production preparation always selects a complete vision-catalog model; an empty,
+// malformed, user-request-contradicting or fallback-repeating spec is therefore a bug in the fake
+// or preparer and fails closed as an ordinary error.
+func verifiedOpenCodeSpecModelParts(spec *openCodeLaunchSpec, opts Options) (provider, base, variant string, err error) {
+	if spec == nil || spec.model == "" {
+		return "", "", "", errors.New("agent: OpenCode launch has no selected model")
+	}
+	if !validToken(spec.model) {
+		return "", "", "", errors.New("agent: OpenCode launch model selection is invalid")
+	}
+	provider, base, variant, err = openCodeSessionModelParts(spec.model)
+	if err != nil {
+		return "", "", "", errors.New("agent: OpenCode launch model selection is invalid")
+	}
+	if opts.Model != "" && spec.model != opts.Model {
+		return "", "", "", errors.New("agent: OpenCode launch model contradicts the requested model")
+	}
+	if opts.OpenCodeFallbackFrom != "" && validToken(opts.OpenCodeFallbackFrom) {
+		if _, rejectedBase, rejectErr := openCodeModelReference(opts.OpenCodeFallbackFrom); rejectErr == nil && base == rejectedBase {
+			return "", "", "", errors.New("agent: OpenCode launch model retries the rejected model")
+		}
+	}
+	return provider, base, variant, nil
+}
+
 // configureOpenCodeSession selects model, then effort through the exact v2.5 ACP configOptions
 // surface. The isolated catalog must already have exactly one visible mode and fazai current;
 // because that invariant is verified before selection, no mode-switch path is needed here.
-// An unsupported effort is ignored; an absent or positively rejected model is typed for the
-// controller's safe default retry.
+// An unsupported effort is ignored. An absent or positively rejected explicit model is typed
+// for the controller's safe fallback; catalog-selected defaults keep the same diagnostic ordinary.
 func (s *OpenCode) configureOpenCodeSession(ctx context.Context, sessionID string, selection openCodeSelection, requestedProvider, modelBase, modelVariant, configuredEffort, requestedModel string) (openCodeSelection, error) {
 	var err error
 	if modelBase != "" {
 		if !selection.models[modelBase] {
-			return selection, openCodeModelUnavailable(requestedModel)
+			return selection, openCodeStartupModelUnavailable(requestedModel)
 		}
 		if selection.model != modelBase {
 			selection, err = s.setOpenCodeConfig(ctx, sessionID, selection, "model", modelBase, requestedProvider, requestedModel)
@@ -240,7 +267,7 @@ func (s *OpenCode) configureOpenCodeSession(ctx context.Context, sessionID strin
 	if err := verifyOpenCodeSelectionIsolation(selection); err != nil {
 		return selection, s.protocolError("agent: OpenCode session isolation invalid")
 	}
-	if selection.mode != "fazai" || (modelBase != "" && selection.model != modelBase) {
+	if selection.mode != "fazai" || selection.model != modelBase {
 		return selection, s.protocolError("agent: OpenCode selection verification failed")
 	}
 	if effort != "" && selection.efforts[effort] && selection.effort != effort {
@@ -262,7 +289,7 @@ func (s *OpenCode) setOpenCodeConfig(ctx context.Context, sessionID string, sele
 	s.configFlight = nil
 	if err != nil {
 		if id == "model" && isOpenCodeInvalidModelError(err, requestedProvider, value) {
-			return selection, openCodeModelUnavailable(requestedModel)
+			return selection, openCodeStartupModelUnavailable(requestedModel)
 		}
 		return selection, err
 	}
@@ -283,6 +310,15 @@ func (s *OpenCode) setOpenCodeConfig(ctx context.Context, sessionID string, sele
 
 func openCodeModelUnavailable(model string) error {
 	return &ModelUnavailableError{Model: model, Err: errors.New("agent: OpenCode model isn't available")}
+}
+
+// openCodeStartupModelUnavailable types only the user's explicit request. A catalog-selected
+// default or fallback base has no user request to retry safely, so the same diagnostic stays ordinary.
+func openCodeStartupModelUnavailable(requestedModel string) error {
+	if requestedModel != "" {
+		return openCodeModelUnavailable(requestedModel)
+	}
+	return errors.New("agent: OpenCode model isn't available")
 }
 
 // openCodeSessionModelParts reuses the launch package's one model-reference validation path,

@@ -29,10 +29,16 @@ type Options struct {
 	MCPExecutable     string
 	Socket            string
 	SessionCapability string
-	// Model and Effort are optional; empty keeps the CLI default. Effort is one of low, medium,
-	// high, xhigh, max.
+	// Model and Effort are optional. For Claude and Codex an empty Model keeps the CLI default;
+	// for OpenCode it selects the first positive-vision catalog model in fazai's shared default
+	// order. Effort is one of low, medium, high, xhigh, max.
 	Model  string
 	Effort string
+	// OpenCodeFallbackFrom is the complete original OpenCode model reference rejected before any
+	// model effect. Only the controller sets it, and only together with an empty Model after that
+	// typed rejection: OpenCode then chooses the first different vision-capable catalog base rather
+	// than retrying the rejected base or variant. Other backends ignore it.
+	OpenCodeFallbackFrom string
 	// PromptSuffix is appended verbatim to the shared system prompt, after one blank line.
 	PromptSuffix string
 	// Continuity is the conversation so far as text only, replayed into the first user message of
