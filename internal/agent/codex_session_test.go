@@ -137,10 +137,10 @@ func fakeCodexEmitStartupRemoteControl(scenario string) {
 	}
 }
 
-// fakeCodexConfigHasDeprecatedMultiAgent inspects the generated TOML rather than merely
+// fakeCodexConfigHasFeatureKey inspects the generated TOML rather than merely
 // substring-matching: multi_agent_v2 and multi_agent_mode are distinct keys and must not
 // trip the 0.167.1 deprecation path.
-func fakeCodexConfigHasDeprecatedMultiAgent(content string) bool {
+func fakeCodexConfigHasFeatureKey(content, want string) bool {
 	inFeatures := false
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
@@ -155,14 +155,54 @@ func fakeCodexConfigHasDeprecatedMultiAgent(content string) bool {
 			continue
 		}
 		key, _, ok := strings.Cut(line, "=")
-		if ok && strings.TrimSpace(key) == "multi_agent" {
+		if ok && strings.TrimSpace(key) == want {
 			return true
 		}
 	}
 	return false
 }
 
-func fakeCodexEmit01671InitializeNotifications() {
+func fakeCodexConfigHasDeprecatedMultiAgent(content string) bool {
+	return fakeCodexConfigHasFeatureKey(content, "multi_agent")
+}
+
+func fakeCodexConfigDeprecatedAliases(content string) []string {
+	var out []string
+	for _, alias := range codexDeprecatedFeatureAliases {
+		if fakeCodexConfigHasFeatureKey(content, alias) {
+			out = append(out, alias)
+		}
+	}
+	return out
+}
+
+func fakeCodexConfigDropFeatureKeys(content string, drop ...string) string {
+	dropKeys := map[string]bool{}
+	for _, key := range drop {
+		dropKeys[key] = true
+	}
+	inFeatures := false
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			inFeatures = trimmed == "[features]"
+			out = append(out, line)
+			continue
+		}
+		if inFeatures {
+			key, _, ok := strings.Cut(trimmed, "=")
+			if ok && dropKeys[strings.TrimSpace(key)] {
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+func fakeCodexReadHomeConfig() string {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
 		os.Exit(2)
@@ -171,12 +211,25 @@ func fakeCodexEmit01671InitializeNotifications() {
 	if err != nil {
 		os.Exit(2)
 	}
-	if fakeCodexConfigHasDeprecatedMultiAgent(string(raw)) {
+	return string(raw)
+}
+
+func fakeCodexEmit01671InitializeNotifications() {
+	if fakeCodexConfigHasDeprecatedMultiAgent(fakeCodexReadHomeConfig()) {
 		fakeCodexNotify("configWarning", map[string]any{"summary": fakeCodex01671DeprecationWarning})
 	}
 	params := fakeCodexRemoteControlParams("disabled")
 	delete(params, "credential")
 	fakeCodexNotify("remoteControl/status/changed", params)
+}
+
+func fakeCodexEmit01671DeprecationNotices() {
+	for _, alias := range fakeCodexConfigDeprecatedAliases(fakeCodexReadHomeConfig()) {
+		fakeCodexNotify("deprecationNotice", map[string]any{
+			"summary": "`[features]." + alias + "` is deprecated",
+			"feature": alias,
+		})
+	}
 }
 
 func fakeCodexModelEntry(name string, isDefault bool, modalities, efforts []string) map[string]any {
@@ -433,6 +486,9 @@ func fakeCodexHandleThreadStart(scenario, cwd string, params map[string]any) map
 	}
 	if scenario != "nonotifications" {
 		fakeCodexNotify("thread/started", map[string]any{"thread": thread})
+		if scenario == "v01671" {
+			fakeCodexEmit01671DeprecationNotices()
+		}
 		statusType := "idle"
 		if scenario == "badstatusnote" {
 			statusType = "systemError"
@@ -546,6 +602,9 @@ func runFakeCodex(scenario string) {
 					case "initialize":
 						if scenario == "unknownnote" {
 							fakeCodexNotify("turn/started", map[string]any{"threadId": fakeCodexThreadID, "turn": map[string]any{"id": "turn-1", "items": []any{}, "status": "inProgress"}, "payload": fakeCodexRemoteData})
+						}
+						if scenario == "warningnote" {
+							fakeCodexNotify("warning", map[string]any{"summary": fakeCodexRemoteData})
 						}
 						if scenario == "unknownsafenote" {
 							fakeCodexNotify("vendorProbe/status/changed", map[string]any{"payload": fakeCodexRemoteData})
@@ -1011,33 +1070,37 @@ func TestNewCodex01671StartupAcceptsSafeMetadataAndExactInventory(t *testing.T) 
 	requireFakeCodexCleanup(t, rec)
 }
 
-func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
+func newCodexWithAddedFeature(t *testing.T, scenario, feature string) (*CodexSession, string, error) {
+	t.Helper()
 	fixture := newCodexTestFixture(t)
-	exe, rec := newFakeCodex(t, "v01671")
+	exe, rec := newFakeCodex(t, scenario)
 	opts := fixture.options()
 	opts.Executable = exe
 	startProc := func(ctx context.Context, launch rpcLaunch) (*rpcProcess, error) {
 		codexHome := envValue(launch.env, "CODEX_HOME")
 		if codexHome == "" {
 			_ = launch.cleanup()
-			return nil, fmt.Errorf("inject deprecated multi_agent: launch has no CODEX_HOME")
+			return nil, fmt.Errorf("inject deprecated feature: launch has no CODEX_HOME")
 		}
 		configPath := filepath.Join(codexHome, "config.toml")
 		raw, err := os.ReadFile(configPath)
 		if err != nil {
 			_ = launch.cleanup()
-			return nil, fmt.Errorf("inject deprecated multi_agent: %w", err)
+			return nil, fmt.Errorf("inject deprecated feature: %w", err)
 		}
-		if !fakeCodexConfigHasDeprecatedMultiAgent(string(raw)) {
+		content := fakeCodexConfigDropFeatureKeys(string(raw), codexDeprecatedFeatureAliases...)
+		if !fakeCodexConfigHasFeatureKey(content, feature) {
 			const header = "[features]\n"
-			if !strings.Contains(string(raw), header) {
+			if !strings.Contains(content, header) {
 				_ = launch.cleanup()
-				return nil, fmt.Errorf("inject deprecated multi_agent: generated config has no features table")
+				return nil, fmt.Errorf("inject deprecated feature: generated config has no features table")
 			}
-			updated := strings.Replace(string(raw), header, header+"multi_agent = false\n", 1)
-			if err := os.WriteFile(configPath, []byte(updated), 0o600); err != nil {
+			content = strings.Replace(content, header, header+feature+" = false\n", 1)
+		}
+		if content != string(raw) {
+			if err := os.WriteFile(configPath, []byte(content), 0o600); err != nil {
 				_ = launch.cleanup()
-				return nil, fmt.Errorf("inject deprecated multi_agent: %w", err)
+				return nil, fmt.Errorf("inject deprecated feature: %w", err)
 			}
 		}
 		return startRPCProcess(ctx, launch)
@@ -1046,10 +1109,15 @@ func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
 	if sess != nil {
 		t.Cleanup(func() { _ = sess.Close() })
 	}
+	return sess, rec, err
+}
+
+func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
+	sess, rec, err := newCodexWithAddedFeature(t, "v01671", "multi_agent")
 	if err == nil || sess != nil {
 		t.Fatalf("NewCodex = %v, %v; want configWarning rejection", sess, err)
 	}
-	if strings.Contains(err.Error(), "inject deprecated multi_agent") {
+	if strings.Contains(err.Error(), "inject deprecated feature") {
 		t.Fatalf("test could not prepare deprecated config: %v", err)
 	}
 	if !strings.Contains(err.Error(), "unexpected startup notification: configWarning") {
@@ -1068,6 +1136,35 @@ func TestNewCodex01671ConfigWarningFailsClosed(t *testing.T) {
 		}
 	}
 	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodex01671DeprecationNoticesFailClosed(t *testing.T) {
+	for _, alias := range codexDeprecatedFeatureAliases {
+		t.Run(alias, func(t *testing.T) {
+			sess, rec, err := newCodexWithAddedFeature(t, "v01671", alias)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want deprecationNotice rejection", sess, err)
+			}
+			if strings.Contains(err.Error(), "inject deprecated feature") {
+				t.Fatalf("test could not prepare deprecated config: %v", err)
+			}
+			if !strings.Contains(err.Error(), "unexpected startup notification: deprecationNotice") {
+				t.Fatalf("error = %q, want the visible bounded deprecationNotice method", err.Error())
+			}
+			for _, leaked := range []string{
+				alias,
+				"is deprecated",
+				fakeCodexRemoteData,
+				testCapability,
+				testCodexAuthToken,
+			} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("deprecationNotice payload or secret leaked in error %q", err.Error())
+				}
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
 }
 
 func TestFakeCodexConfigHasDeprecatedMultiAgent(t *testing.T) {
@@ -1092,12 +1189,31 @@ func TestFakeCodexConfigHasDeprecatedMultiAgent(t *testing.T) {
 	}
 }
 
+func TestFakeCodexConfigDropFeatureKeys(t *testing.T) {
+	content := "web_search = \"disabled\"\n" +
+		"[features]\n" +
+		"web_search = false\n" +
+		"  codex_hooks   = false\n" +
+		"multi_agent_v2 = false\n" +
+		"[agents]\n" +
+		"web_search = false\n"
+	want := "web_search = \"disabled\"\n" +
+		"[features]\n" +
+		"multi_agent_v2 = false\n" +
+		"[agents]\n" +
+		"web_search = false\n"
+	if got := fakeCodexConfigDropFeatureKeys(content, "web_search", "codex_hooks"); got != want {
+		t.Fatalf("fakeCodexConfigDropFeatureKeys = %q, want %q", got, want)
+	}
+}
+
 func TestNewCodexUnknownStartupNotificationDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		scenario string
 		method   string
 	}{
 		{"unknownnote", "turn/started"},
+		{"warningnote", "warning"},
 		{"unknownsafenote", "vendorProbe/status/changed"},
 	} {
 		t.Run("safe token "+tc.scenario, func(t *testing.T) {
