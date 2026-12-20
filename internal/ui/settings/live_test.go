@@ -77,8 +77,13 @@ func TestLiveSettings(t *testing.T) {
 	if len(ctl.requests) != 1 || ctl.requests[0] != core.AgentClaude {
 		t.Fatalf("opening requested models %v, want once for Claude", ctl.requests)
 	}
-	applyModels(p, core.AgentClaude, "", claudeModels()...)
 	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
+	applyModels(p, core.AgentClaude, "", claudeModels()...)
+	w.Settle()
+
+	// The returned models are not hidden behind a collapsed scroll viewport: the default
+	// model and a complete named option are visible before any scrolling.
+	requirePickerViewportShowsOption(t, w, p)
 
 	// ---- hydrated, nothing written ----
 	if ctl.updates != 0 || len(log.got) != 0 {
@@ -131,9 +136,16 @@ func TestLiveSettings(t *testing.T) {
 	}
 
 	scrollIntoView(t, w, p, &segment(t, p.effort, "high").Button)
+	agentChoice := &segment(t, p.agent, string(core.AgentClaude)).Button
+	optionRow := p.picker.rows[0]
+	requireInside(t, p, "agent selector", agentChoice, p.scroll)
+	requireInside(t, p, "default option", p.picker.defaultRow.btn, p.scroll, p.picker.scroll)
+	requireInside(t, p, "named option", optionRow.btn, p.scroll, p.picker.scroll)
 	c := w.Capture("settings-dark")
 	requireFill(t, c, "panel margin", panelPoint(p), style.Dark.Panel)
+	requireSegment(t, c, p, p.agent, string(core.AgentClaude), style.Dark)
 	requireSegment(t, c, p, p.effort, "high", style.Dark)
+	requireText(t, c, p, "named model option", optionRow.title, style.Dark.Base)
 	requireButton(t, c, p, "disabled Save", p.save, false) // clean: both disabled
 	requireButton(t, c, p, "disabled Discard", p.discard, false)
 
@@ -262,6 +274,8 @@ func TestLiveSettings(t *testing.T) {
 	if y := boundsIn(t, p, p.save).Y; y != headerY {
 		t.Errorf("header moved from %v to %v with the controls scrolled", headerY, y)
 	}
+	requireInside(t, p, "bottom HUD edge", &segment(t, p.edge, "bottom").Button, p.scroll)
+	requireInside(t, p, "Setup hint", p.setupHint, p.scroll)
 	c = w.Capture("settings-bottom-light")
 	requireSegment(t, c, p, p.edge, "bottom", style.Light)
 	requireText(t, c, p, "Setup hint", p.setupHint, style.Light.Base)
@@ -395,6 +409,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 	w.Settle()
 	requireRequests(t, ctl, core.AgentClaude)
 	requireRowCount(t, p, pickerPageSize)
+	requirePickerViewportShowsOption(t, w, p)
 	if p.picker.rows[0].id != "vision-00" {
 		t.Fatalf("first page starts at %q, want vision-00", p.picker.rows[0].id)
 	}
@@ -848,6 +863,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 		}
 	}
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
+	requirePickerViewportShowsOption(t, w, p)
 	c = w.Capture("settings-picker-narrow-dark")
 	requireText(t, c, p, "narrow picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "narrow picker catalog status", p.picker.catalogStatus, style.Dark.Base)
@@ -1198,6 +1214,49 @@ func boundsIn(t *testing.T, p *Page, w gtk.Widgetter) desktop.Rect {
 	return desktop.Rect{X: float64(b.X()), Y: float64(b.Y()), W: float64(b.Width()), H: float64(b.Height())}
 }
 
+func requirePickerViewportShowsOption(t *testing.T, w *pagetest.Window, p *Page) {
+	t.Helper()
+	if len(p.picker.rows) == 0 {
+		t.Fatal("picker has no model option to show")
+	}
+	if adj := p.picker.scroll.VAdjustment(); adj != nil && adj.Value() != 0 {
+		adj.SetValue(0)
+		w.Settle()
+	}
+	h := p.picker.scroll.Height()
+	if h <= 0 || h > pickerListMaxH {
+		t.Errorf("picker scroll viewport is %d tall, want 1..%d", h, pickerListMaxH)
+	}
+	first := p.picker.rows[0]
+	if strings.TrimSpace(first.title.Text()) == "" {
+		t.Errorf("first model option %q has no visible name", first.id)
+	}
+	requireInside(t, p, "default model row", p.picker.defaultRow.btn, p.picker.scroll)
+	requireInside(t, p, "first named model option", first.btn, p.picker.scroll)
+}
+
+// requireInside fails when w's bounds are outside the page or any clipping viewport, so a
+// pixel probe never reads a clipped-away widget.
+func requireInside(t *testing.T, p *Page, what string, w gtk.Widgetter, clips ...gtk.Widgetter) {
+	t.Helper()
+	b := boundsIn(t, p, w)
+	contains := func(outer desktop.Rect) bool {
+		const eps = 0.5
+		return b.X >= outer.X-eps && b.Y >= outer.Y-eps &&
+			b.X+b.W <= outer.X+outer.W+eps && b.Y+b.H <= outer.Y+outer.H+eps
+	}
+	rb := boundsIn(t, p, p.root)
+	if !contains(rb) {
+		t.Errorf("%s bounds %+v are outside the page %+v", what, b, rb)
+	}
+	for _, clip := range clips {
+		cb := boundsIn(t, p, clip)
+		if !contains(cb) {
+			t.Errorf("%s bounds %+v are outside its visible viewport %+v", what, b, cb)
+		}
+	}
+}
+
 // scrollIntoView scrolls the controls scroller until every target's actual GTK bounds sit
 // inside the visible viewport and the page, with a small margin. It fails the test when a
 // target cannot be brought into view rather than measuring offscreen pixels.
@@ -1215,13 +1274,13 @@ func scrollIntoView(t *testing.T, w *pagetest.Window, p *Page, targets ...gtk.Wi
 			bottom = b.Y + b.H
 		}
 	}
-	const pad = 8.0
+	const pad = float64(style.Space8)
 	viewTop, viewBottom := sb.Y+pad, sb.Y+sb.H-pad
 	delta := 0.0
 	if top < viewTop {
 		delta = top - viewTop
 	}
-	if bottom+delta > viewBottom {
+	if bottom-delta > viewBottom {
 		delta = bottom - viewBottom
 	}
 	if delta != 0 {
