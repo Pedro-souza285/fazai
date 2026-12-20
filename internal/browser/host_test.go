@@ -90,10 +90,14 @@ func hostTestOrigin() string {
 	return "chrome-extension://" + ExtensionID + "/"
 }
 
-func hostTestRun(ctx context.Context, p *hostTestPipe, socket string) <-chan error {
+func hostTestRun(t *testing.T, ctx context.Context, p *hostTestPipe, socket string) <-chan error {
+	t.Helper()
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() {
-		done <- RunHost(ctx, hostTestOrigin(), p.inR, p.outW, socket)
+		defer cancel()
+		done <- RunHost(runCtx, hostTestOrigin(), p.inR, p.outW, socket)
 	}()
 	return done
 }
@@ -122,7 +126,6 @@ func hostTestStartBridge(t *testing.T, b *Bridge) (string, func()) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx) }()
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
@@ -138,6 +141,7 @@ func hostTestStartBridge(t *testing.T, b *Bridge) (string, func()) {
 		})
 	}
 	t.Cleanup(stop)
+	go func() { done <- srv.Serve(ctx) }()
 	return path, stop
 }
 
@@ -240,7 +244,6 @@ func hostTestStartFakeDaemon(t *testing.T, attachErr error) (*hostTestDaemon, st
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -252,6 +255,7 @@ func hostTestStartFakeDaemon(t *testing.T, attachErr error) (*hostTestDaemon, st
 			t.Errorf("fake daemon did not stop")
 		}
 	})
+	go func() { done <- srv.Serve(ctx) }()
 	return d, path
 }
 
@@ -358,7 +362,7 @@ func TestHostFakeExtensionRoundTrip(t *testing.T) {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 
@@ -425,7 +429,7 @@ func TestHostCancelAndStaleReplyKeepSession(t *testing.T) {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 	connection, err := b.Connection()
@@ -496,7 +500,7 @@ func TestHostKeepsLeaseAliveWithBoundedPolls(t *testing.T) {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 
@@ -535,7 +539,7 @@ func hostTestRunInvalidReply(t *testing.T, body []byte) error {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 	if err := ext.sendRaw(body); err != nil {
@@ -618,7 +622,7 @@ func TestHostFramingErrorsAfterReady(t *testing.T) {
 			t.Cleanup(p.close)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			hostDone := hostTestRun(ctx, p, socket)
+			hostDone := hostTestRun(t, ctx, p, socket)
 			ext := &hostTestExtension{t: t, p: p}
 			ext.mustHello()
 			if err := ext.writeRaw(tc.data); err != nil {
@@ -646,7 +650,7 @@ func TestHostRejectsExpiredDeadlineBeforeForwarding(t *testing.T) {
 	p := newHostTestPipe()
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 
@@ -770,7 +774,7 @@ func TestHostRejectsInvalidDaemonMessages(t *testing.T) {
 			t.Cleanup(p.close)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			hostDone := hostTestRun(ctx, p, socket)
+			hostDone := hostTestRun(t, ctx, p, socket)
 			ext := &hostTestExtension{t: t, p: p}
 			ext.mustHello()
 			d.polls <- tc.msg
@@ -797,7 +801,7 @@ func TestHostAttachFailureClosesSession(t *testing.T) {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	if err := ext.send(map[string]any{"type": "hello", "version": 1}); err != nil {
 		t.Fatalf("send hello: %v", err)
@@ -822,7 +826,7 @@ func TestHostDaemonLossAndStaleSession(t *testing.T) {
 		t.Cleanup(p.close)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		hostDone := hostTestRun(ctx, p, socket)
+		hostDone := hostTestRun(t, ctx, p, socket)
 		ext := &hostTestExtension{t: t, p: p}
 		ext.mustHello()
 		stop()
@@ -847,7 +851,7 @@ func TestHostDaemonLossAndStaleSession(t *testing.T) {
 		t.Cleanup(p.close)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		hostDone := hostTestRun(ctx, p, socket)
+		hostDone := hostTestRun(t, ctx, p, socket)
 		ext := &hostTestExtension{t: t, p: p}
 		ext.mustHello()
 		token, err := b.Connection()
@@ -872,7 +876,7 @@ func TestHostDaemonLossAndStaleSession(t *testing.T) {
 		t.Cleanup(p.close)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		hostDone := hostTestRun(ctx, p, socket)
+		hostDone := hostTestRun(t, ctx, p, socket)
 		ext := &hostTestExtension{t: t, p: p}
 		ext.mustHello()
 		if err := b.Close(); err != nil {
@@ -950,6 +954,7 @@ func TestHostCancellationClosesBlockingStdio(t *testing.T) {
 		reader := newHostTestBlockingReader()
 		writer := newHostTestCloseWriter()
 		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 		done := make(chan error, 1)
 		go func() {
 			done <- RunHost(ctx, hostTestOrigin(), reader, writer, "/nonexistent.sock")
@@ -976,6 +981,7 @@ func TestHostCancellationClosesBlockingStdio(t *testing.T) {
 		goodHello := framingTestRawFrame([]byte(`{"type":"hello","version":1}`))
 		writer := newHostTestBlockingWriter()
 		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
 		done := make(chan error, 1)
 		go func() {
 			done <- RunHost(ctx, hostTestOrigin(), io.NopCloser(bytes.NewReader(goodHello)), writer, socket)
@@ -1061,6 +1067,7 @@ func TestHostCancelWhilePollOutputBackpressured(t *testing.T) {
 	t.Cleanup(p.close)
 	out := newHostTestBackpressureWriter(p.outW)
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() {
 		done <- RunHost(ctx, hostTestOrigin(), p.inR, out, socket)
@@ -1094,10 +1101,12 @@ func TestHostCancelWhilePollOutputBackpressured(t *testing.T) {
 
 func TestHostNonClosableFiniteStreams(t *testing.T) {
 	goodHello := framingTestRawFrame([]byte(`{"type":"hello","version":1}`))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	var out bytes.Buffer
 	go func() {
-		done <- RunHost(context.Background(), hostTestOrigin(), bytes.NewReader(goodHello), &out, filepath.Join(t.TempDir(), "none.sock"))
+		done <- RunHost(ctx, hostTestOrigin(), bytes.NewReader(goodHello), &out, filepath.Join(t.TempDir(), "none.sock"))
 	}()
 	err := hostTestWait(t, done, time.Second)
 	if err == nil || !strings.Contains(err.Error(), "connect to fazai daemon") {
@@ -1119,7 +1128,7 @@ func TestHostCleanEOFDetachesThroughFreshConnection(t *testing.T) {
 	t.Cleanup(p.close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	hostDone := hostTestRun(ctx, p, socket)
+	hostDone := hostTestRun(t, ctx, p, socket)
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 	if err := p.inW.Close(); err != nil {
@@ -1185,6 +1194,145 @@ func TestHostPollResultDelayCheck(t *testing.T) {
 	}
 }
 
+func TestHostWriteHelperTimesOutBlockedPipe(t *testing.T) {
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	closed := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- hostWriteFrame(context.Background(), pw, func() {
+			closed <- struct{}{}
+			_ = pw.Close()
+		}, Message{Type: messageTypeReady, Version: ProtocolVersion}, start.Add(25*time.Millisecond))
+	}()
+	err := hostTestWait(t, done, time.Second)
+	if !errors.Is(err, errHostWriteTimeout) {
+		t.Fatalf("hostWriteFrame error = %v, want errHostWriteTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bounded write took %v", elapsed)
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("closeOut was not called on write timeout")
+	}
+	if _, err := pw.Write([]byte("x")); err == nil {
+		t.Fatal("pipe writer remained open after write timeout")
+	}
+}
+
+func TestHostWriteHelperTimesOutPartialFrame(t *testing.T) {
+	pr, pw := io.Pipe()
+	partial := make(chan []byte, 1)
+	readerDone := make(chan struct{})
+	stopRead := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopRead)
+			_ = pr.Close()
+			_ = pw.Close()
+			select {
+			case <-readerDone:
+			case <-time.After(time.Second):
+			}
+		})
+	}
+	t.Cleanup(stop)
+	go func() {
+		defer close(readerDone)
+		buf := make([]byte, 6)
+		n, err := io.ReadFull(pr, buf)
+		if err != nil {
+			return
+		}
+		partial <- buf[:n]
+		<-stopRead
+	}()
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		done <- hostWriteFrame(context.Background(), pw, func() { _ = pw.Close() },
+			Message{Type: messageTypeReady, Version: ProtocolVersion}, start.Add(40*time.Millisecond))
+	}()
+	first := hostTestWaitChannel(t, partial, "partial native frame bytes")
+	if len(first) != 6 {
+		t.Fatalf("partial read length = %d, want 6", len(first))
+	}
+	err := hostTestWait(t, done, time.Second)
+	if !errors.Is(err, errHostWriteTimeout) {
+		t.Fatalf("hostWriteFrame error = %v, want errHostWriteTimeout", err)
+	}
+	full := framingTestRawFrame([]byte(`{"type":"ready","version":1}`))
+	if len(first) >= len(full) {
+		t.Fatalf("partial read %d bytes is not a partial frame of %d bytes", len(first), len(full))
+	}
+	stop()
+}
+
+func TestHostWriteHelperDeadlineAlreadyPassed(t *testing.T) {
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	closeCalled := false
+	err := hostWriteFrame(context.Background(), pw, func() {
+		closeCalled = true
+		_ = pw.Close()
+	}, Message{Type: messageTypeReady, Version: ProtocolVersion}, time.Now().Add(-time.Millisecond))
+	if !errors.Is(err, errHostWriteTimeout) {
+		t.Fatalf("hostWriteFrame error = %v, want errHostWriteTimeout", err)
+	}
+	if !closeCalled {
+		t.Fatal("closeOut was not called for an expired deadline")
+	}
+}
+
+func TestHostWriteHelperSuccess(t *testing.T) {
+	var out bytes.Buffer
+	closeCalled := false
+	err := hostWriteFrame(context.Background(), &out, func() { closeCalled = true },
+		Message{Type: messageTypeReady, Version: ProtocolVersion}, time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatalf("hostWriteFrame: %v", err)
+	}
+	if closeCalled {
+		t.Fatal("closeOut was called on a successful write")
+	}
+	raw, err := readNativeFrame(&out, maxNativeOutbound)
+	if err != nil {
+		t.Fatalf("read written frame: %v", err)
+	}
+	if string(raw) != `{"type":"ready","version":1}` {
+		t.Fatalf("written frame = %s", raw)
+	}
+}
+
+func TestHostWriteHelperPollCutoff(t *testing.T) {
+	start := time.Unix(1000, 0)
+	leaseCutoff := start.Add(defaultLease)
+	callAfterLease := &Message{Type: messageTypeCall, ID: "call-1", DeadlineMS: start.Add(defaultLease + time.Second).UnixMilli()}
+	if got := hostPollWriteDeadline(start, callAfterLease); !got.Equal(leaseCutoff) {
+		t.Fatalf("call after lease cutoff = %v, want %v", got, leaseCutoff)
+	}
+	commandDeadline := start.Add(2 * time.Second)
+	callBeforeLease := &Message{Type: messageTypeCall, ID: "call-2", DeadlineMS: commandDeadline.UnixMilli()}
+	if got := hostPollWriteDeadline(start, callBeforeLease); !got.Equal(commandDeadline) {
+		t.Fatalf("call before lease cutoff = %v, want %v", got, commandDeadline)
+	}
+	cancel := &Message{Type: messageTypeCancel, ID: "call-3"}
+	if got := hostPollWriteDeadline(start, cancel); !got.Equal(leaseCutoff) {
+		t.Fatalf("cancel cutoff = %v, want %v", got, leaseCutoff)
+	}
+}
+
 func TestHostIPCCallTimeoutClosesBlockedConnection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stall.sock")
 	listener, err := net.Listen("unix", path)
@@ -1192,7 +1340,21 @@ func TestHostIPCCallTimeoutClosesBlockedConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	accepted := make(chan net.Conn, 1)
+	acceptDone := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		select {
+		case <-acceptDone:
+		case <-time.After(time.Second):
+		}
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
 	go func() {
+		defer close(acceptDone)
 		conn, err := listener.Accept()
 		if err == nil {
 			accepted <- conn
@@ -1200,15 +1362,11 @@ func TestHostIPCCallTimeoutClosesBlockedConnection(t *testing.T) {
 	}()
 	client, err := ipc.Dial(context.Background(), path)
 	if err != nil {
-		_ = listener.Close()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = client.Close() })
 	serverConn := hostTestWaitChannel(t, accepted, "stalled server accept")
-	t.Cleanup(func() {
-		_ = serverConn.Close()
-		_ = listener.Close()
-		_ = client.Close()
-	})
+	t.Cleanup(func() { _ = serverConn.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()

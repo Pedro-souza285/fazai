@@ -23,7 +23,10 @@ const (
 	staleReplyErrorText  = "unknown or stale browser command reply"
 )
 
-var errHostHelloTimeout = errors.New("timed out waiting for extension hello")
+var (
+	errHostHelloTimeout = errors.New("timed out waiting for extension hello")
+	errHostWriteTimeout = errors.New("browser host: native write deadline exceeded")
+)
 
 // RunHost runs the native messaging host for one Chromium native messaging connection.
 // It authenticates the exact extension origin, waits for the extension hello, attaches to the
@@ -191,7 +194,8 @@ func RunHost(ctx context.Context, origin string, in io.Reader, out io.Writer, so
 	token = attachedResult.Token
 	attached = true
 
-	if err := writeNativeFrame(out, Message{Type: messageTypeReady, Version: ProtocolVersion}, maxNativeOutbound); err != nil {
+	readyDeadline := time.Now().Add(hostHandshakeTimeout)
+	if err := hostWriteFrame(sessionCtx, out, closeStdio, Message{Type: messageTypeReady, Version: ProtocolVersion}, readyDeadline); err != nil {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -202,7 +206,7 @@ func RunHost(ctx context.Context, origin string, in io.Reader, out io.Writer, so
 	pollStarted = true
 	go func() {
 		defer close(pollDone)
-		if err := runHostPollLoop(sessionCtx, client, token, out); err != nil {
+		if err := runHostPollLoop(sessionCtx, client, token, out, closeStdio); err != nil {
 			select {
 			case pollErr <- err:
 			default:
@@ -276,6 +280,60 @@ func hostDetach(socket, token string) {
 	}
 	defer client.Close()
 	_ = hostIPCCall(ctx, client, ipcDetachMethod, DetachParams{Token: token}, nil)
+}
+
+// hostWriteFrame writes one native frame with an absolute deadline. If the deadline or ctx ends
+// first, closeOut closes a closable stream so a blocked write cannot complete a partial frame
+// after the session or command deadline. The error is fatal to the session: never retry it.
+func hostWriteFrame(ctx context.Context, out io.Writer, closeOut func(), message any, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	closeOutput := func() {
+		if closeOut != nil {
+			closeOut()
+			return
+		}
+		if closer, ok := out.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	if !time.Now().Before(deadline) {
+		closeOutput()
+		return errHostWriteTimeout
+	}
+	writeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	stop := context.AfterFunc(writeCtx, closeOutput)
+	err := writeNativeFrame(out, message, maxNativeOutbound)
+	stopped := stop()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if !stopped || writeCtx.Err() != nil {
+			return fmt.Errorf("%w: %v", errHostWriteTimeout, err)
+		}
+		return err
+	}
+	if !stopped || writeCtx.Err() != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errHostWriteTimeout
+	}
+	return nil
+}
+
+func hostPollWriteDeadline(pollStarted time.Time, msg *Message) time.Time {
+	cutoff := pollStarted.Add(defaultLease)
+	if msg.Type == messageTypeCall {
+		commandDeadline := time.UnixMilli(msg.DeadlineMS)
+		if commandDeadline.Before(cutoff) {
+			cutoff = commandDeadline
+		}
+	}
+	return cutoff
 }
 
 // decodeStrictNative decodes exactly one JSON value into out, rejecting unknown fields and
@@ -354,7 +412,7 @@ func handleNativeReply(ctx context.Context, client *ipc.Client, token string, ra
 	return nil
 }
 
-func runHostPollLoop(ctx context.Context, client *ipc.Client, token string, out io.Writer) error {
+func runHostPollLoop(ctx context.Context, client *ipc.Client, token string, out io.Writer, closeOutput func()) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
@@ -392,7 +450,8 @@ func runHostPollLoop(ctx context.Context, client *ipc.Client, token string, out 
 			}
 			continue
 		}
-		if err := writeNativeFrame(out, msg, maxNativeOutbound); err != nil {
+		deadline := hostPollWriteDeadline(pollStarted, msg)
+		if err := hostWriteFrame(ctx, out, closeOutput, msg, deadline); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
