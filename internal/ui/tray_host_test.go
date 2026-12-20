@@ -71,7 +71,11 @@ func (s *trayRunnerSpy) run(ctx context.Context, initial tray.Snapshot, changes 
 			if !ok {
 				return s.runErr
 			}
-			s.updates <- next
+			select {
+			case s.updates <- next:
+			case <-ctx.Done():
+				return s.runErr
+			}
 		}
 	}
 }
@@ -138,27 +142,19 @@ func nextTrayUpdate(t *testing.T, s *trayRunnerSpy) tray.Snapshot {
 	}
 }
 
-func assertNoTrayUpdate(t *testing.T, s *trayRunnerSpy) {
-	t.Helper()
-	select {
-	case next := <-s.updates:
-		t.Fatalf("unexpected tray snapshot update: %+v", next)
-	case <-time.After(75 * time.Millisecond):
-	}
-}
-
 // trayTestCtl keeps the current state and settings mutable after activation. The action
 // dispatcher must read those at execution time, not trust the menu snapshot that generated
 // the callback.
 type trayTestCtl struct {
 	*testController
 
-	mu        sync.Mutex
-	state     core.State
-	settings  core.Settings
-	calls     []string
-	updates   []core.Settings
-	updateErr error
+	mu          sync.Mutex
+	state       core.State
+	settings    core.Settings
+	calls       []string
+	updates     []core.Settings
+	updateErr   error
+	statusReads int
 }
 
 func newTrayTestCtl(st core.Status) *trayTestCtl {
@@ -186,12 +182,29 @@ func (c *trayTestCtl) Resume()          { c.record("resume") }
 func (c *trayTestCtl) NewConversation() { c.record("new-conversation") }
 
 func (c *trayTestCtl) Status() core.Status {
+	c.mu.Lock()
+	c.statusReads++
+	c.mu.Unlock()
 	st := c.testController.Status()
 	c.mu.Lock()
 	st.State = c.state
 	st.Settings = c.settings
 	c.mu.Unlock()
 	return st
+}
+
+func (c *trayTestCtl) statusReadCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.statusReads
+}
+
+// storeSettings changes the controller's memory image without publishing, so a test can
+// control the exact local-save and EvSettings echo ordering.
+func (c *trayTestCtl) storeSettings(s core.Settings) {
+	c.mu.Lock()
+	c.settings = s
+	c.mu.Unlock()
 }
 
 func (c *trayTestCtl) Settings() core.Settings {
@@ -262,8 +275,8 @@ type trayAppRun struct {
 	err error
 }
 
-func startTrayAppRun(app *App, ctl core.Controller) *trayAppRun {
-	ctx, cancel := context.WithCancel(context.Background())
+func startTrayAppRun(t *testing.T, app *App, ctl core.Controller) *trayAppRun {
+	ctx, cancel := context.WithCancel(t.Context())
 	run := &trayAppRun{cancel: cancel, done: make(chan struct{})}
 	go func() {
 		run.finish(app.Run(ctx, ctl))
@@ -308,30 +321,32 @@ type trayRig struct {
 // wrapTrayActivation gives the manual loop the same activation boundary as runGTKLoop:
 // the tray starts only after activation has fully succeeded, with Quit marshaled back
 // onto the loop. Production uses gtkApp.Quit; this helper uses the fake loop's quit.
-func wrapTrayActivation(r *windowRig) {
+func wrapTrayActivation(r *windowRig, run trayRunFunc) {
 	base := r.app.runLoop
 	r.app.runLoop = func(ctx context.Context, onActivate func(makeHUD hudFactory) error, onShutdown func()) error {
 		return base(ctx, func(makeHUD hudFactory) error {
 			if err := onActivate(makeHUD); err != nil {
 				return err
 			}
-			r.app.startTray(func() { r.app.dispatch.ScheduleDirect(r.loop.quit) })
+			r.app.startTray(func() { r.app.dispatch.ScheduleDirect(r.loop.quit) }, run)
 			return nil
 		}, onShutdown)
 	}
 }
 
-func startTrayRig(t *testing.T, st core.Status, runner *trayRunnerSpy) (*trayRig, func() error) {
+func startTrayRig(t *testing.T, st core.Status, runner *trayRunnerSpy, configure ...func(*trayTestCtl)) (*trayRig, func() error) {
 	t.Helper()
 	if runner == nil {
 		runner = newTrayRunnerSpy()
 	}
 	wr := newWindowRig(t, st)
 	ctl := newTrayTestCtl(st)
-	wr.app.trayRun = runner.run
-	wrapTrayActivation(wr)
+	for _, fn := range configure {
+		fn(ctl)
+	}
+	wrapTrayActivation(wr, runner.run)
 
-	run := startTrayAppRun(wr.app, ctl)
+	run := startTrayAppRun(t, wr.app, ctl)
 	r := &trayRig{windowRig: wr, ctl: ctl, runner: runner, run: run}
 	stop := func() error { return run.stop() }
 	t.Cleanup(func() { _ = stop() })
@@ -388,6 +403,24 @@ func TestTraySeedsSnapshotAndStopCancelsAndJoins(t *testing.T) {
 	}
 }
 
+func TestTraySeedIsRawStatusAndEarlyActivationEventFollows(t *testing.T) {
+	r, stop := startTrayRig(t, idleStatus(), nil, func(ctl *trayTestCtl) {
+		ctl.onAfterSub = func(c *testController) {
+			c.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateThinking})
+		}
+	})
+
+	if got := r.runner.initialSnapshot(); got != (tray.Snapshot{State: core.StateIdle}) {
+		t.Fatalf("raw activation snapshot = %+v, want idle", got)
+	}
+	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateThinking}) {
+		t.Fatalf("early activation event snapshot = %+v, want thinking", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}
+
 func TestTrayQuitActionExitsRunCleanly(t *testing.T) {
 	r, _ := startTrayRig(t, idleStatus(), nil)
 
@@ -421,10 +454,19 @@ func TestTrayCoalescesPendingStateChangesToLatest(t *testing.T) {
 		t.Fatalf("first released snapshot = %+v, want only the latest acting state", got)
 	}
 
+	// Per-frame events are ordered before this state sentinel. If either one produced a
+	// snapshot, it would arrive first; the next update must therefore be Paused itself.
+	reads := r.ctl.statusReadCount()
 	r.ctl.Publish(core.Event{Kind: core.EvLevel, Conversation: "c1", Turn: 1, Level: 0.8})
 	r.ctl.Publish(core.Event{Kind: core.EvPartial, Conversation: "c1", Turn: 1, Text: "open"})
-	r.loop.flush(t)
-	assertNoTrayUpdate(t, runner)
+	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StatePaused})
+	waitHUDState(t, r, core.StatePaused)
+	if got = nextTrayUpdate(t, runner); got.State != core.StatePaused || got.Yolo {
+		t.Fatalf("snapshot after per-frame events and state sentinel = %+v, want paused", got)
+	}
+	if got := r.ctl.statusReadCount(); got != reads {
+		t.Fatalf("Status reads across unrelated events = %d, want unchanged %d", got, reads)
+	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
 	}
@@ -442,10 +484,10 @@ func TestTrayFollowsOnlyEffectiveYoloChanges(t *testing.T) {
 		t.Fatalf("Yolo-on snapshot = %+v, want idle+yolo", got)
 	}
 
-	// A duplicate signal and an unrelated successful save both reread the same effective
-	// Yolo value, so settingsSync must not emit redundant tray updates.
+	// A duplicate signal and an unrelated successful save are ordered before the disabling
+	// save. If either emitted a redundant snapshot, it would arrive before this sentinel;
+	// the next update must be the one effective Yolo-off change.
 	r.ctl.Publish(core.Event{Kind: core.EvSettings})
-	assertNoTrayUpdate(t, r.runner)
 	unrelated := on
 	unrelated.Model = "claude-sonnet-4-7"
 	unrelated.Effort = "high"
@@ -453,7 +495,6 @@ func TestTrayFollowsOnlyEffectiveYoloChanges(t *testing.T) {
 	if err := r.ctl.UpdateSettings(unrelated); err != nil {
 		t.Fatalf("unrelated save: %v", err)
 	}
-	assertNoTrayUpdate(t, r.runner)
 
 	off := unrelated
 	off.Approvals = core.ApproveConsequential
@@ -462,6 +503,35 @@ func TestTrayFollowsOnlyEffectiveYoloChanges(t *testing.T) {
 	}
 	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle}) {
 		t.Fatalf("Yolo-off snapshot = %+v, want idle with Yolo off", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}
+
+func TestTrayLocalSettingsApplyAndEchoPublishOnce(t *testing.T) {
+	r, stop := startTrayRig(t, idleStatus(), nil)
+	r.showWindow(t)
+	w := r.wins.only(t)
+
+	on := r.ctl.Settings()
+	on.Approvals = core.ApproveYolo
+	r.ctl.storeSettings(on)
+	r.onMain(t, func() { w.hooks.applied(on) })
+	r.ctl.Publish(core.Event{Kind: core.EvSettings})
+	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
+		t.Fatalf("first snapshot after save echo = %+v, want idle+yolo", got)
+	}
+
+	// The echo is ordered before this sentinel. A duplicate publication from the local
+	// apply plus its echo would arrive before the sentinel and fail this equality.
+	off := on
+	off.Approvals = core.ApproveConsequential
+	if err := r.ctl.UpdateSettings(off); err != nil {
+		t.Fatalf("disable Yolo: %v", err)
+	}
+	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle}) {
+		t.Fatalf("sentinel snapshot after local apply and echo = %+v, want idle with Yolo off", got)
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
@@ -508,9 +578,7 @@ func TestTrayTypeOpenAndNewConversationActions(t *testing.T) {
 	r.runner.invoke(t, tray.Open)
 	waitCondition(t, 3*time.Second, func() bool { return r.wins.builds() == 1 })
 	w := r.wins.only(t)
-	if got := w.callsOf("present"); got != 1 {
-		t.Fatalf("window presents after Open = %d, want 1", got)
-	}
+	waitCondition(t, 3*time.Second, func() bool { return w.callsOf("present") == 1 })
 
 	r.runner.invoke(t, tray.NewConversation)
 	r.loop.flush(t)
@@ -597,10 +665,30 @@ func TestTrayDisabledAndInvalidActionsAreInert(t *testing.T) {
 func TestTrayStaleActionRechecksLatestControllerState(t *testing.T) {
 	r, stop := startTrayRig(t, idleStatus(), nil)
 
-	// The menu snapshot seeded as idle, but the controller moved on before the queued
-	// callback reached the GTK loop. Execution must recheck the controller, not the menu.
-	r.ctl.setState(core.StateThinking)
+	// Hold the fake GTK loop while Talk is enabled and enqueue its callback. Only after
+	// that enqueue does the controller become busy; when the loop resumes, execution must
+	// recheck this latest state instead of the state that generated the menu callback.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	r.loop.schedule(func() {
+		close(entered)
+		<-release
+	})
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the main-loop blocker")
+	}
+
 	r.runner.invoke(t, tray.Talk)
+	if n := pendingLen(r.app.dispatch); n != 1 {
+		t.Fatalf("dispatcher entries after enqueue = %d, want the one Talk callback", n)
+	}
+	r.ctl.setState(core.StateThinking)
+	unblock()
 	r.loop.flush(t)
 	if got := r.ctl.callLog(); len(got) != 0 {
 		t.Fatalf("stale Talk changed the controller: %v, want no calls", got)
@@ -611,7 +699,10 @@ func TestTrayStaleActionRechecksLatestControllerState(t *testing.T) {
 }
 
 func TestTrayToggleYoloPreservesFieldsAndTurnsOffConsequential(t *testing.T) {
-	st := idleStatus()
+	r, stop := startTrayRig(t, idleStatus(), nil)
+
+	// These fields change after the tray seed. The toggle must reread the controller's
+	// current settings and preserve them rather than writing back the activation image.
 	base := core.DefaultSettings()
 	base.Approvals = core.ApproveEverything
 	base.Model = "provider/model"
@@ -622,8 +713,8 @@ func TestTrayToggleYoloPreservesFieldsAndTurnsOffConsequential(t *testing.T) {
 	base.ShowOverlay = false
 	base.HUDEdge = "bottom"
 	base.SpeakReplies = true
-	st.Settings = base
-	r, stop := startTrayRig(t, st, nil)
+	r.ctl.storeSettings(base)
+	r.ctl.Publish(core.Event{Kind: core.EvSettings})
 
 	r.runner.invoke(t, tray.ToggleYolo)
 	r.loop.flush(t)
@@ -674,7 +765,6 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	if len(updates) != 1 || updates[0].Approvals != core.ApproveYolo {
 		t.Fatalf("refused update attempts = %+v, want one Yolo-on attempt", updates)
 	}
-	assertNoTrayUpdate(t, r.runner)
 	if got := r.ctl.Settings(); got.Approvals != core.ApproveConsequential {
 		t.Fatalf("settings after refusal = %+v, want consequential preserved", got)
 	}
@@ -690,8 +780,29 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	if len(updates) != 2 || updates[1].Approvals != core.ApproveYolo {
 		t.Fatalf("update attempts after refusal = %+v, want a second Yolo-on attempt", updates)
 	}
-	if got := nextTrayUpdate(t, r.runner); !got.Yolo {
-		t.Fatalf("snapshot after later success = %+v, want Yolo checked", got)
+	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateIdle, Yolo: true}) {
+		t.Fatalf("snapshot after later success = %+v, want idle with Yolo checked", got)
+	}
+	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateThinking})
+	if got := nextTrayUpdate(t, r.runner); got != (tray.Snapshot{State: core.StateThinking, Yolo: true}) {
+		t.Fatalf("state sentinel after refusal and success = %+v, want thinking with Yolo checked", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}
+
+func TestTrayCallbacksFromEndedRunnerAreInert(t *testing.T) {
+	runner := newTrayRunnerSpy()
+	runner.exitImmediately = true
+	r, stop := startTrayRig(t, idleStatus(), runner)
+	waitCondition(t, 3*time.Second, runner.isExited)
+
+	r.runner.invoke(t, tray.Talk)
+	r.runner.invoke(t, tray.ToggleYolo)
+	r.loop.flush(t)
+	if got := r.ctl.callLog(); len(got) != 0 {
+		t.Fatalf("callbacks from an ended runner changed the controller: %v, want none", got)
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
