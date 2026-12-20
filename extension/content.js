@@ -13,6 +13,8 @@
   const PAGE_TEXT_MAX_NODES = 3000;
   const MAX_TITLE_CHARS = 200;
   const MAX_ERROR_CHARS = 200;
+  const UNKNOWN_EFFECT_ERROR = "Browser action outcome unknown; check before retrying";
+  const MAX_LINK_ANCESTORS = 100;
   const MAX_KEY_CHARS = 32;
   const MAX_SELECTOR_CHARS = 512;
   const MAX_WAIT_TIMEOUT_MS = 30000;
@@ -163,12 +165,11 @@
     return ["a", "area"].includes(tagName(element)) && typeof element.hasAttribute === "function" && element.hasAttribute("href");
   }
 
-  function assertSafeLink(element) {
-    if (!isLink(element)) return;
-    if (element.hasAttribute("download")) fail("download links are not supported");
+  function assertSafeLinkTarget(link) {
+    if (link.hasAttribute("download")) fail("download links are not supported");
     let href;
     try {
-      href = element.href;
+      href = link.href;
     } catch (_) {
       fail("link destination must be http or https");
     }
@@ -184,21 +185,25 @@
     }
   }
 
+  function assertSafeLink(element) {
+    let node = element;
+    for (let depth = 0; node && depth < MAX_LINK_ANCESTORS; depth += 1) {
+      if (node.nodeType === 1 && isLink(node)) assertSafeLinkTarget(node);
+      node = node.parentElement;
+    }
+  }
+
   function validRuntimeId(value) {
     return typeof value === "string" && value.length > 0 && value.trim() === value;
   }
 
   function resolveRuntimeId(env) {
-    if (hasOwn(env, "runtimeId")) return validRuntimeId(env.runtimeId) ? env.runtimeId : "";
-    const chromeFromEnv = env.chrome;
-    if (chromeFromEnv && chromeFromEnv.runtime && validRuntimeId(chromeFromEnv.runtime.id)) {
-      return chromeFromEnv.runtime.id;
+    let candidate;
+    if (hasOwn(env, "runtimeId")) candidate = env.runtimeId;
+    else if (typeof globalThis !== "undefined" && globalThis.chrome && globalThis.chrome.runtime) {
+      candidate = globalThis.chrome.runtime.id;
     }
-    const chromeGlobal = typeof globalThis !== "undefined" ? globalThis.chrome : null;
-    if (chromeGlobal && chromeGlobal.runtime && validRuntimeId(chromeGlobal.runtime.id)) {
-      return chromeGlobal.runtime.id;
-    }
-    return "";
+    return validRuntimeId(candidate) ? candidate : "";
   }
 
   function keyActivation(element, key) {
@@ -306,11 +311,11 @@
 
     function assertLive(operation, deadline) {
       if (operation.cancelled) {
-        if (operation.effectDispatched) fail("Browser action outcome unknown");
+        if (operation.effectDispatched) fail(UNKNOWN_EFFECT_ERROR);
         fail("Canceled");
       }
       if (now() >= deadline) {
-        if (operation.effectDispatched) fail("Browser action outcome unknown");
+        if (operation.effectDispatched) fail(UNKNOWN_EFFECT_ERROR);
         fail("Command deadline exceeded");
       }
     }
@@ -318,7 +323,12 @@
     function performEffect(operation, deadline, effect) {
       assertLive(operation, deadline);
       operation.effectDispatched = true;
-      return effect();
+      try {
+        return effect();
+      } catch (error) {
+        if (operation.cancelled || now() >= deadline) fail(UNKNOWN_EFFECT_ERROR);
+        throw error;
+      }
     }
 
     function dispatchEffect(element, event, operation, deadline) {

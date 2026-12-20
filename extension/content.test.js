@@ -628,7 +628,7 @@ function snapshotTarget(handler, id = "snap") {
   return { snapshotID: snapshot.result.snapshot_id, ref: refs[0], refs, text: snapshot.result.text };
 }
 
-const OUTCOME_UNKNOWN = "Browser action outcome unknown";
+const OUTCOME_UNKNOWN = "Browser action outcome unknown; check before retrying";
 
 function expectOutcomeUnknown(response) {
   assert.equal(response.error, OUTCOME_UNKNOWN);
@@ -1614,14 +1614,14 @@ test("unsafe link destinations and downloads are refused before focus or key dis
   const focusDownloadClick = callSync(changedHandler, command("click-focus-download", "click", {
     snapshot_id: changedSnapshot.snapshotID, ref: focusDownloadRef,
   }));
-  assert.match(focusDownloadClick.error, /download/u);
+  assert.match(focusDownloadClick.error, /changed since snapshot|download/u);
   assert.equal(focusDownload._focusCalls, 1);
   assert.equal(focusDownload._clickCount, 0);
 
   const keyDownloadPress = callSync(changedHandler, command("press-key-download", "press", {
     snapshot_id: changedSnapshot.snapshotID, ref: keyDownloadRef, key: "Enter",
   }));
-  assert.match(keyDownloadPress.error, /download/u);
+  assert.match(keyDownloadPress.error, /changed since snapshot|download/u);
   assert.equal(keyDownload._focusCalls, 1);
   assert.equal(keyDownloadKeys, 1);
   assert.equal(keyDownloadKeyups, 0);
@@ -1641,6 +1641,82 @@ test("unsafe link destinations and downloads are refused before focus or key dis
   assert.equal(hrefKey._focusCalls, 1);
   assert.equal(hrefKeydowns, 1);
   assert.equal(hrefKey._clickCount, 0);
+});
+
+test("link safety guards focusable children nested in unsafe or download links", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const jsAnchor = element(document, "a", { href: "javascript:alert(1)" });
+  const jsWrapper = element(document, "span", {});
+  const jsChild = element(document, "button", { "aria-label": "Nested JS child" }, "Run JS");
+  jsWrapper.appendChild(jsChild);
+  jsAnchor.appendChild(jsWrapper);
+  const downloadAnchor = element(document, "a", { href: "https://fixture.test/file", download: "" });
+  const downloadChild = element(document, "span", { tabindex: "0", "aria-label": "Nested download child" }, "Download");
+  downloadAnchor.appendChild(downloadChild);
+  const safeAnchor = element(document, "a", { href: "/safe" });
+  const safeChild = element(document, "button", { "aria-label": "Nested safe child" }, "Safe");
+  safeAnchor.appendChild(safeChild);
+  body.appendChild(jsAnchor);
+  body.appendChild(downloadAnchor);
+  body.appendChild(safeAnchor);
+  let jsKeydowns = 0;
+  jsChild.addEventListener("keydown", () => { jsKeydowns += 1; });
+  let downloadKeydowns = 0;
+  let downloadKeyups = 0;
+  downloadChild.addEventListener("keydown", () => { downloadKeydowns += 1; });
+  downloadChild.addEventListener("keyup", () => { downloadKeyups += 1; });
+
+  const { handler } = makeHandler(fixture);
+  const snapshot = snapshotTarget(handler);
+  function refFor(label) {
+    const line = snapshot.text.split("\n").find((item) => item.includes(`"${label}"`));
+    assert.ok(line, `missing snapshot line for ${label}`);
+    const match = /@e[1-9]\d*/u.exec(line);
+    assert.ok(match, `missing ref for ${label}`);
+    return match[0];
+  }
+  const jsRef = refFor("Nested JS child");
+  const downloadRef = refFor("Nested download child");
+  const safeRef = refFor("Nested safe child");
+
+  const jsClick = callSync(handler, command("nested-js-click", "click", {
+    snapshot_id: snapshot.snapshotID, ref: jsRef,
+  }));
+  assert.match(jsClick.error, /link destination/u);
+  assert.equal(jsChild._focusCalls, 0);
+  assert.equal(jsChild._clickCount, 0);
+
+  const jsPress = callSync(handler, command("nested-js-press", "press", {
+    snapshot_id: snapshot.snapshotID, ref: jsRef, key: "Enter",
+  }));
+  assert.match(jsPress.error, /link destination/u);
+  assert.equal(jsChild._focusCalls, 0);
+  assert.equal(jsKeydowns, 0);
+  assert.equal(jsChild._clickCount, 0);
+
+  const downloadClick = callSync(handler, command("nested-download-click", "click", {
+    snapshot_id: snapshot.snapshotID, ref: downloadRef,
+  }));
+  assert.match(downloadClick.error, /download/u);
+  assert.equal(downloadChild._focusCalls, 0);
+  assert.equal(downloadChild._clickCount, 0);
+
+  const downloadPress = callSync(handler, command("nested-download-press", "press", {
+    snapshot_id: snapshot.snapshotID, ref: downloadRef, key: "Enter",
+  }));
+  assert.match(downloadPress.error, /download/u);
+  assert.equal(downloadChild._focusCalls, 0);
+  assert.equal(downloadKeydowns, 0);
+  assert.equal(downloadKeyups, 0);
+  assert.equal(downloadChild._clickCount, 0);
+
+  const safeClick = callSync(handler, command("nested-safe-click", "click", {
+    snapshot_id: snapshot.snapshotID, ref: safeRef,
+  }));
+  assert.ok(safeClick.result.text.includes("Clicked"));
+  assert.equal(safeChild._focusCalls, 1);
+  assert.equal(safeChild._clickCount, 1);
 });
 
 test("pre-effect cancellation and deadlines stay unchanged without dispatching effects", () => {
@@ -1849,6 +1925,91 @@ test("post-effect cancellation and deadlines report outcome unknown and stop fur
   assert.ok(completed.result.text.includes("Clicked"));
   assert.equal(doneButton._focusCalls, 1);
   assert.equal(doneButton._clickCount, 1);
+});
+
+test("effect exceptions check cancellation and deadline before propagating", () => {
+  const fixture = createFixture();
+  const button = element(fixture.document, "button", {}, "Throw cancel");
+  fixture.body.appendChild(button);
+  const cancelCase = makeHandler(fixture);
+  const cancelSnapshot = snapshotTarget(cancelCase.handler);
+  button.focus = () => {
+    sendCancel(cancelCase.handler, "throw-cancel");
+    throw new Error("focus failed");
+  };
+  const canceled = callSync(cancelCase.handler, command("throw-cancel", "click", {
+    snapshot_id: cancelSnapshot.snapshotID, ref: cancelSnapshot.ref,
+  }));
+  expectOutcomeUnknown(canceled);
+  assert.equal(button._clickCount, 0);
+
+  const deadlineFixture = createFixture();
+  const deadlineButton = element(deadlineFixture.document, "button", {}, "Throw deadline");
+  deadlineFixture.body.appendChild(deadlineButton);
+  const deadlineCase = makeHandler(deadlineFixture);
+  const deadlineSnapshot = snapshotTarget(deadlineCase.handler);
+  deadlineButton.focus = () => {
+    deadlineCase.clock.now = 2000;
+    throw new Error("focus failed");
+  };
+  const expired = callSync(deadlineCase.handler, command("throw-deadline", "click", {
+    snapshot_id: deadlineSnapshot.snapshotID, ref: deadlineSnapshot.ref,
+  }, 2000));
+  expectOutcomeUnknown(expired);
+  assert.equal(deadlineButton._clickCount, 0);
+});
+
+test("unlabeled contenteditable fill keeps a stable name and rejects stale replacement", () => {
+  const fixture = createFixture();
+  const { document, body } = fixture;
+  const editable = element(document, "div", { contenteditable: "true" }, "draft");
+  body.appendChild(editable);
+  const order = [];
+  let inputEvent = null;
+  editable.addEventListener("focus", () => order.push("focus"));
+  editable.addEventListener("input", (event) => {
+    order.push("input");
+    inputEvent = event;
+  });
+  editable.addEventListener("change", () => order.push("change"));
+  const { handler } = makeHandler(fixture);
+  const snapshot = snapshotTarget(handler);
+
+  const filled = callSync(handler, command("unlabeled-fill", "fill", {
+    snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "new notes",
+  }));
+  assert.ok(filled.result, JSON.stringify(filled));
+  assert.ok(filled.result.text.includes("Filled"));
+  assert.equal(editable.textContent, "new notes");
+  assert.deepEqual(order, ["focus", "input", "change"]);
+  assert.equal(inputEvent.inputType, "insertText");
+  assert.equal(inputEvent.data, "new notes");
+  assert.equal(editable._focusCalls, 1);
+
+  editable.remove();
+  let replacementChanges = 0;
+  const replacement = element(document, "div", { contenteditable: "true" }, "draft");
+  replacement.addEventListener("change", () => { replacementChanges += 1; });
+  body.appendChild(replacement);
+  const stale = callSync(handler, command("unlabeled-stale", "fill", {
+    snapshot_id: snapshot.snapshotID, ref: snapshot.ref, text: "stale",
+  }));
+  assert.match(stale.error, /element is detached/u);
+  assert.equal(replacement.textContent, "draft");
+  assert.equal(replacementChanges, 0);
+
+  const fresh = snapshotTarget(handler, "fresh-snapshot");
+  assert.notEqual(fresh.ref, snapshot.ref);
+  const replacementOrder = [];
+  replacement.addEventListener("input", () => replacementOrder.push("input"));
+  replacement.addEventListener("change", () => replacementOrder.push("change"));
+  const freshFill = callSync(handler, command("unlabeled-fresh-fill", "fill", {
+    snapshot_id: fresh.snapshotID, ref: fresh.ref, text: "fresh notes",
+  }));
+  assert.ok(freshFill.result.text.includes("Filled"));
+  assert.equal(replacement.textContent, "fresh notes");
+  assert.deepEqual(replacementOrder, ["input", "change"]);
+  assert.equal(replacementChanges, 1);
 });
 
 test("contenteditable fill dispatches change after revalidation and stops on target changes or cancellation", () => {
