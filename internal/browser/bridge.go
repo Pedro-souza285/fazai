@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -28,8 +29,9 @@ const (
 )
 
 var (
-	errDisconnected = errors.New("Browser extension is not connected")
-	errClosed       = errors.New("browser bridge is closed")
+	errDisconnected  = errors.New("Browser extension is not connected")
+	errClosed        = errors.New("browser bridge is closed")
+	errUnknownAction = errors.New("Browser action outcome unknown; check the page before retrying")
 )
 
 type callState uint8
@@ -41,8 +43,9 @@ const (
 )
 
 type callResult struct {
-	result json.RawMessage
-	err    error
+	result    json.RawMessage
+	err       error
+	delivered bool
 }
 
 type browserCall struct {
@@ -53,6 +56,7 @@ type browserCall struct {
 	ctx      context.Context
 
 	state           callState
+	delivered       bool
 	done            bool
 	cancelRequested bool
 	cancelDue       time.Time
@@ -189,15 +193,15 @@ func (b *Bridge) Call(ctx context.Context, connection, method string, args json.
 	select {
 	case out := <-call.result:
 		if err := contextErrNow(callCtx, deadline); err != nil {
-			return nil, err
+			return nil, actionCancelError(method, out.delivered, err)
 		}
 		if out.err != nil {
 			return nil, out.err
 		}
 		return out.result, nil
 	case <-callCtx.Done():
-		b.cancelCall(sess, call)
-		return nil, callCtx.Err()
+		delivered := b.cancelCall(sess, call)
+		return nil, actionCancelError(method, delivered, callCtx.Err())
 	}
 }
 
@@ -239,6 +243,16 @@ func contextErrNow(ctx context.Context, deadline time.Time) error {
 	return nil
 }
 
+func actionCancelError(method string, delivered bool, cause error) error {
+	if !delivered {
+		return cause
+	}
+	if !browserMethods[method] {
+		return cause
+	}
+	return fmt.Errorf("%w: %w", errUnknownAction, cause)
+}
+
 func jsonNumber(n uint64) string { return strconv.FormatUint(n, 10) }
 
 func sameToken(a, b string) bool {
@@ -261,6 +275,7 @@ func completeCallLocked(call *browserCall, out callResult) {
 	}
 	call.done = true
 	call.state = callFinished
+	out.delivered = call.delivered
 	call.result <- out
 }
 
@@ -423,6 +438,7 @@ func (b *Bridge) nextMessageLocked(sess *session) *Message {
 			continue
 		}
 		call.state = callDelivered
+		call.delivered = true
 		sess.active = call
 		// Delivery starts a terminal-reply deadline that the session monitor must observe even
 		// when no later bridge operation happens to wake it.
@@ -499,21 +515,22 @@ func removeString(values []string, want string) []string {
 	return values
 }
 
-func (b *Bridge) cancelCall(sess *session, call *browserCall) {
+func (b *Bridge) cancelCall(sess *session, call *browserCall) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	delivered := call.delivered
 	if call.done {
-		return
+		return delivered
 	}
 	if call.state == callQueued {
 		removeQueuedLocked(sess, call)
 		call.state = callFinished
 		call.done = true
 		signalLocked(sess)
-		return
+		return delivered
 	}
 	if call.state != callDelivered {
-		return
+		return delivered
 	}
 	call.done = true
 	if !call.cancelRequested {
@@ -522,11 +539,12 @@ func (b *Bridge) cancelCall(sess *session, call *browserCall) {
 		if len(sess.cancels) >= b.maxCancels {
 			// A bridge that cannot transmit cancellation can no longer prove effects are serialized.
 			b.dropSessionLocked(sess, errDisconnected)
-			return
+			return delivered
 		}
 		sess.cancels = append(sess.cancels, call.id)
 	}
 	signalLocked(sess)
+	return delivered
 }
 
 func removeQueuedLocked(sess *session, call *browserCall) {

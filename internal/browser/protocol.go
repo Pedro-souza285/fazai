@@ -62,19 +62,21 @@ type Message struct {
 	Version    int             `json:"version,omitempty"`
 }
 
-var browserMethods = map[string]struct{}{
-	"tabs":       {},
-	"activate":   {},
-	"open":       {},
-	"close":      {},
-	"navigate":   {},
-	"snapshot":   {},
-	"click":      {},
-	"fill":       {},
-	"select":     {},
-	"press":      {},
-	"scroll":     {},
-	"text":       {},
-	"screenshot": {},
-	"wait":       {},
+// browserMethods allowlists the protocol methods. The value is true when the method mutates
+// browser or page state.
+var browserMethods = map[string]bool{
+	"tabs":       false,
+	"activate":   true,
+	"open":       true,
+	"close":      true,
+	"navigate":   true,
+	"snapshot":   false,
+	"click":      true,
+	"fill":       true,
+	"select":     true,
+	"press":      true,
+	"scroll":     true,
+	"text":       false,
+	"screenshot": false,
+	"wait":       false,
 }

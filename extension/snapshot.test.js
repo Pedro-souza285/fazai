@@ -241,6 +241,10 @@ function refsIn(text) {
   return Array.from(text.matchAll(/@e\d+/g), (match) => match[0]);
 }
 
+function lineContaining(text, needle) {
+  return text.split("\n").find((line) => line.includes(needle)) || "";
+}
+
 test("refs are stable across snapshots and snapshot ids are unique", () => {
   const { document, body } = makeDocument();
   const button = element(document, "button", {}, "Sign in");
@@ -275,6 +279,103 @@ test("interactive entries appear before context with role, label and state", () 
   assert.ok(result.text.includes("[checked]"));
   assert.ok(result.text.includes("[collapsed]"));
   assert.ok(result.text.includes('heading "Network settings"'));
+});
+
+test("regression: anchors and areas show resolved effective hrefs with intact refs", () => {
+  const { document, body } = makeDocument();
+  const link = element(document, "a", { href: "docs?q=1" }, "Docs");
+  const area = element(document, "area", { href: "images/map.png", "aria-label": "Image map" });
+  const scriptLink = element(document, "a", { href: "javascript:submitForm()" }, "Run");
+  body.appendChild(link);
+  body.appendChild(area);
+  body.appendChild(scriptLink);
+  const state = createSnapshotState();
+
+  const result = state.snapshot(document);
+
+  assert.match(result.text, /@e1 link "Docs" href="https:\/\/fixture\.test\/docs\?q=1"/u);
+  assert.match(result.text, /@e2 link "Image map" href="https:\/\/fixture\.test\/images\/map\.png"/u);
+  assert.match(result.text, /@e3 link "Run" href="javascript:submitForm\(\)"/u);
+  assert.equal(state.resolve(document, result.snapshot_id, "@e1"), link);
+  assert.equal(state.resolve(document, result.snapshot_id, "@e2"), area);
+  assert.equal(state.resolve(document, result.snapshot_id, "@e3"), scriptLink);
+});
+
+test("regression: link href output is JSON escaped and bounded without losing refs", () => {
+  const { document, body } = makeDocument();
+  const controlHref = "custom:control\nquoted\"end";
+  const controlLink = element(document, "a", { href: "https://fixture.test/control" }, "Control");
+  Object.defineProperty(controlLink, "href", { value: controlHref });
+  const longHref = `https://fixture.test/${"x".repeat(500)}`;
+  const longLink = element(document, "a", { href: longHref }, "Long");
+  body.appendChild(controlLink);
+  body.appendChild(longLink);
+  const state = createSnapshotState();
+
+  const result = state.snapshot(document);
+  const controlLine = lineContaining(result.text, '"Control"');
+  const longLine = lineContaining(result.text, '"Long"');
+  const refs = refsIn(result.text);
+
+  assert.ok(controlLine.includes(`href=${JSON.stringify(controlHref)}`));
+  assert.ok(!controlLine.includes("\n"));
+  assert.ok(longLine.includes('href="https://fixture.test/xxxxxxxx'));
+  assert.ok(longLine.includes("…"));
+  assert.ok(longLine.length < 320);
+  assert.ok(!result.text.includes(longHref));
+  assert.equal(refs.length, 2);
+  assert.equal(state.resolve(document, result.snapshot_id, refs[0]), controlLink);
+  assert.equal(state.resolve(document, result.snapshot_id, refs[1]), longLink);
+});
+
+test("regression: download links are labelled and download mutations require a fresh snapshot", () => {
+  const { document, body } = makeDocument();
+  const link = element(document, "a", { href: "report.pdf", download: "report.pdf" }, "Report");
+  body.appendChild(link);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const [ref] = refsIn(result.text);
+
+  assert.ok(lineContaining(result.text, '"Report"').includes("[download]"));
+  assert.equal(state.resolve(document, result.snapshot_id, ref), link);
+  link.removeAttribute("download");
+  assert.throws(() => state.resolve(document, result.snapshot_id, ref), /changed/u);
+});
+
+test("regression: contenteditable names use ARIA and labels instead of mutable editing text", () => {
+  const { document, body } = makeDocument();
+  body.appendChild(element(document, "span", { id: "edit-hint" }, "Hint label"));
+  const unlabeled = element(document, "div", { contenteditable: "true" }, "draft text");
+  const labelledBy = element(document, "div", {
+    contenteditable: "true", role: "textbox", "aria-labelledby": "edit-hint",
+  }, "dirty draft");
+  const labelled = element(document, "div", {
+    contenteditable: "true", role: "textbox", "aria-label": "Note",
+  }, "dirty label");
+  const titled = element(document, "div", {
+    contenteditable: "true", role: "textbox", title: "Title label",
+  }, "dirty title");
+  const placeholder = element(document, "div", {
+    contenteditable: "true", role: "textbox", placeholder: "Write here",
+  }, "dirty placeholder");
+  for (const node of [unlabeled, labelledBy, labelled, titled, placeholder]) body.appendChild(node);
+  const state = createSnapshotState();
+  const result = state.snapshot(document);
+  const lines = result.text.split("\n");
+
+  assert.ok(lines.some((line) => line.includes('@e1 clickable ""')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e2 textbox "Hint label"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e3 textbox "Note"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e4 textbox "Title label"')), result.text);
+  assert.ok(lines.some((line) => line.includes('@e5 textbox "Write here"')), result.text);
+  for (const value of ["draft text", "dirty draft", "dirty label", "dirty title", "dirty placeholder"]) {
+    assert.ok(!result.text.includes(value), value);
+  }
+
+  for (const child of [...unlabeled.childNodes]) unlabeled.removeChild(child);
+  unlabeled.appendChild(document.createTextNode("edited value"));
+  assert.equal(state.resolve(document, result.snapshot_id, "@e1"), unlabeled);
+  assert.ok(globalThis.fazaiSnapshot.visibleText(unlabeled, 100).includes("edited value"));
 });
 
 test("stale snapshot ids and invalidate reject resolution", () => {

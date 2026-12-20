@@ -37,6 +37,8 @@ The command prints each manifest path it wrote, including paths written before a
 
 It also writes the wrapper `~/.config/fazai/browser-host`. The manifests point to that wrapper, which runs the resolved absolute path of the `fazai` binary with `browser-host` and forwards the browser's arguments. Re-running the command is safe: it replaces the files atomically. If you move or reinstall `fazai`, run `fazai browser install` again so the wrapper points at the new path.
 
+If you start Chrome or Chromium with a custom `--user-data-dir`, it may look for native messaging hosts under that profile directory instead of the per-user config directory above. In that case, copy the installed `com.fazai.browser.json` manifest into `<user-data-dir>/NativeMessagingHosts/` and keep its `path` pointing at the installed absolute wrapper path. fazai never edits a browser profile; copy the manifest yourself.
+
 Each host manifest uses the name `com.fazai.browser`, type `stdio`, the wrapper path, and the extension origin `chrome-extension://ffjknmdagadmjdipnkiijkgplmoianch/`. That ID comes from the public `key` in `manifest.json`, so an unpacked extension keeps the same ID wherever its folder is loaded from. You do not run `fazai browser-host` yourself; the browser starts it through the wrapper.
 
 ### 2. Load the extension
@@ -50,7 +52,7 @@ Test files (`*.test.js`) sit next to the runtime files in a checkout, are ignore
 
 Open the extensions page (`chrome://extensions` in Chrome, Chromium and Helium; `brave://extensions` in Brave), turn on **Developer mode**, press **Load unpacked** and choose the folder above. Select the folder itself, not a file or its parent.
 
-If any `http` or `https` tabs were already open before the extension was loaded or reloaded, reload those tabs. The content scripts that read and act on a page are injected when the page loads, so tabs that were already open do not have them until reloaded.
+`http` or `https` tabs that were already open before the extension was loaded do not have to be reloaded. When a read-only page request (a snapshot, text read or selector wait) finds no content-script receiver, the extension injects its own `snapshot.js` followed by `content.js` into the top frame and retries that read-only request once. For a click, fill, select, key press or scroll, the extension does not inject scripts or retry after a missing receiver; the error asks for a fresh snapshot. Take that snapshot and use its new refs before trying the effect again.
 
 ### 3. Start and check the connection
 
@@ -66,20 +68,27 @@ The extension reconnects by itself:
 
 - If the browser is open before the daemon starts, the extension keeps retrying with a capped delay and connects once the daemon answers.
 - If the daemon restarts or the connection drops mid-conversation, the tools report that the extension is not connected and fazai falls back to desktop tools for that turn. When the extension reconnects, the browser tools work again in the same conversation.
-- If you reload the extension or load an updated copy, reload the open tabs too so their content scripts are fresh.
+- If you reload the extension or load an updated copy, it reconnects; open `http` and `https` tabs still do not require a mandatory reload.
 - To switch which profile is connected, close the connected browser or disable the extension there; a waiting profile connects after the old session ends.
 
-Commands are not retried across a lost connection: a cancelled or disconnected action is never sent twice.
+Commands are not retried across a lost connection: a cancelled or disconnected action is never sent twice. Once a changing action has been delivered, cancellation or a deadline can leave its effect unknown. If it cannot be confirmed, the tools report the distinct failure “Browser action outcome unknown”; check the current browser or page state before retrying.
 
 ## Permissions and limits
 
 The extension requests:
 
 - `tabs` and `nativeMessaging` to list and control tabs and talk to the native host.
-- `<all_urls>` host permission. Chrome only allows `captureVisibleTab` (the tab screenshot used by `browser_screenshot`) with `<all_urls>` or a user gesture's `activeTab`; fazai takes screenshots on its own, so it needs `<all_urls>`.
-- Content scripts (`snapshot.js`, then `content.js`) declared for `http://*/*` and `https://*/*` only, in the top frame (`all_frames: false`) and isolated from the page's own scripts.
+- `scripting` to inject the extension's own `snapshot.js` followed by `content.js` on demand when an existing `http` or `https` page has no content-script receiver.
+- `<all_urls>` host permission. Chrome only allows `captureVisibleTab` (the tab screenshot used by `browser_screenshot`) with `<all_urls>` or a user gesture's `activeTab`; fazai takes screenshots on its own, so it needs `<all_urls>`. The host permission also covers the extension's own content scripts.
+- Content scripts (`snapshot.js`, then `content.js`) declared for `http://*/*` and `https://*/*` only, in the top frame (`all_frames: false`) and isolated from the page's own scripts. On-demand injection uses those same two files, in the same order and top frame only.
 
-A tab screenshot shows whatever is visible in the active tab, just as you see it; the extension does not read password field values, cookies, site storage APIs, history or private browser internals. Browser-level tab actions (listing, activating, closing, opening and navigating normal tabs, including the new tab page) work across the browser's normal tabs. Page content operations (snapshots, text, clicks, filling, selecting, key presses, scrolling, selector waits and screenshots) run only on ordinary `http` and `https` top-frame pages; privileged and browser-internal pages (such as `chrome://`, extension pages, `view-source:` and local file URLs) are refused. There is no arbitrary script execution or network fetching, and no page-supplied code is evaluated. The native host only accepts the exact extension origin `chrome-extension://ffjknmdagadmjdipnkiijkgplmoianch/` and forwards protocol messages between the daemon and the extension.
+A tab screenshot shows whatever is visible in the active tab, just as you see it; the extension does not read password field values, cookies, site storage APIs, history or private browser internals.
+
+`browser_tabs` lists only tabs in normal browser windows whose current URL is `http` or `https`. Each listed URL omits the query string, fragment and embedded credentials. `browser_activate`, `browser_close` and `browser_navigate` refuse a target tab whose current (source) URL is not `http` or `https`; `browser_navigate` also requires an `http` or `https` destination. `browser_open` accepts either an `http` or an `https` URL. Browser-internal pages such as the new tab page therefore do not appear in the tab inventory and cannot be activated, closed or navigated through these tools.
+
+Page content operations (snapshots, text, clicks, filling, selecting, key presses, scrolling, selector waits and screenshots) run only on ordinary `http` and `https` top-frame pages; privileged and browser-internal pages (such as `chrome://`, extension pages, `view-source:` and local file URLs) are refused. There is no arbitrary script execution or network fetching, and no page-supplied code is evaluated. The native host only accepts the exact extension origin `chrome-extension://ffjknmdagadmjdipnkiijkgplmoianch/` and forwards protocol messages between the daemon and the extension.
+
+For anchor (`<a>`) and area (`<area>`) elements, a snapshot adds `href="<url>"` with the element's effective href: the full resolved URL after applying the document base URL, including any query or fragment. Hrefs over 240 code points are truncated with “…”, and a `download` attribute is marked as `[download]`. For an anchor or area with an `href` attribute, `browser_click` and `browser_press` refuse it when its effective href is not `http` or `https` or when it has a `download` attribute. The same refusal applies to a focusable descendant inside an anchor whose effective href is not `http` or `https` or that has a `download` attribute.
 
 Page limits to know:
 

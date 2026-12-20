@@ -100,6 +100,42 @@ class Scheduler {
   }
 }
 
+function installBrowserTimers(t, scheduler) {
+  const previous = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  };
+  globalThis.setTimeout = function setTimeout(callback, delay) {
+    if (this !== globalThis) throw new TypeError('Illegal invocation');
+    return scheduler.setTimeout(callback, delay);
+  };
+  globalThis.clearTimeout = function clearTimeout(id) {
+    if (this !== globalThis) throw new TypeError('Illegal invocation');
+    return scheduler.clearTimeout(id);
+  };
+  t.after(() => {
+    globalThis.setTimeout = previous.setTimeout;
+    globalThis.clearTimeout = previous.clearTimeout;
+  });
+}
+
+function makeRuntimeChrome() {
+  const chrome = new FakeChrome();
+  chrome.runtime.onStartup = new FakeEvent();
+  chrome.runtime.onInstalled = new FakeEvent();
+  return chrome;
+}
+
+function installGlobalChrome(t, chrome) {
+  const hadChrome = Object.hasOwn(globalThis, 'chrome');
+  const previous = globalThis.chrome;
+  globalThis.chrome = chrome;
+  t.after(() => {
+    if (hadChrome) globalThis.chrome = previous;
+    else delete globalThis.chrome;
+  });
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -375,6 +411,122 @@ test('cancel terminal error wins over a later dispatch failure', async (t) => {
   await flush();
   assert.deepEqual(replies(port), [
     { type: 'reply', id: 'cancel-failure', error: 'Browser request was canceled' },
+  ]);
+});
+
+test('cancel after a dispatched effect reports unknown outcome instead of late success', async (t) => {
+  const operation = deferred();
+  const effects = [];
+  const markResults = [];
+  let markEffectDispatched;
+  const dispatch = (chromeApi, method, args, context) => {
+    markEffectDispatched = context.markEffectDispatched;
+    if (typeof markEffectDispatched === 'function') markResults.push(markEffectDispatched());
+    effects.push(method);
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'cancel-effect', 'click', { snapshot_id: 'snap', ref: '@e1' }));
+  assert.equal(typeof markEffectDispatched, 'function');
+  assert.deepEqual(markResults, [true]);
+  assert.deepEqual(effects, ['click']);
+  port.onMessage.emit({ type: 'cancel', id: 'cancel-effect' });
+
+  assert.equal(replies(port).length, 0);
+  assert.equal(transport.pendingCount, 1);
+
+  operation.resolve({ text: 'clicked' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'cancel-effect', error: 'Browser action outcome unknown; check before retrying' },
+  ]);
+  assert.equal(transport.pendingCount, 0);
+});
+
+test('deadline after a dispatched effect reports unknown outcome instead of the effect failure', async (t) => {
+  const operation = deferred();
+  const effects = [];
+  const markResults = [];
+  let signal;
+  const dispatch = (chromeApi, method, args, context) => {
+    signal = context.signal;
+    if (typeof context.markEffectDispatched === 'function') markResults.push(context.markEffectDispatched());
+    effects.push(method);
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'deadline-effect', 'fill', { snapshot_id: 'snap', ref: '@e1', text: 'x' }, 100));
+  assert.deepEqual(markResults, [true]);
+  scheduler.advance(100);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(effects, ['fill']);
+  assert.equal(replies(port).length, 0);
+
+  operation.reject(new Error('effect acknowledgment failed'));
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'deadline-effect', error: 'Browser action outcome unknown; check before retrying' },
+  ]);
+  assert.equal(transport.pendingCount, 0);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('effect marked after cancellation still reports unknown outcome', async (t) => {
+  const operation = deferred();
+  let markEffectDispatched;
+  const dispatch = (chromeApi, method, args, context) => {
+    markEffectDispatched = context.markEffectDispatched;
+    return operation.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'cancel-before-effect', 'open', { url: 'https://example.test/' }));
+  assert.equal(typeof markEffectDispatched, 'function');
+  port.onMessage.emit({ type: 'cancel', id: 'cancel-before-effect' });
+  assert.equal(markEffectDispatched(), true);
+
+  operation.resolve({ text: 'opened' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'cancel-before-effect', error: 'Browser action outcome unknown; check before retrying' },
+  ]);
+});
+
+test('stale effect callbacks cannot mark the current request', async (t) => {
+  const first = deferred();
+  const second = deferred();
+  const markers = new Map();
+  const dispatch = (chromeApi, method, args, context) => {
+    markers.set(context.id, context.markEffectDispatched);
+    return context.id === 'stale-first' ? first.promise : second.promise;
+  };
+  const { chrome, scheduler, transport } = makeHarness({ dispatch });
+  t.after(() => transport.stop());
+  const port = handshake(transport, chrome);
+
+  port.onMessage.emit(callMessage(scheduler, 'stale-first'));
+  first.resolve({ text: 'first' });
+  await flush();
+
+  port.onMessage.emit(callMessage(scheduler, 'stale-second'));
+  port.onMessage.emit({ type: 'cancel', id: 'stale-second' });
+  const staleMarker = markers.get('stale-first');
+  assert.equal(typeof staleMarker, 'function');
+  assert.equal(staleMarker(), false);
+
+  second.resolve({ text: 'second' });
+  await flush();
+  assert.deepEqual(replies(port), [
+    { type: 'reply', id: 'stale-first', result: { text: 'first' } },
+    { type: 'reply', id: 'stale-second', error: 'Browser request was canceled' },
   ]);
 });
 
@@ -667,4 +819,135 @@ test('oversized call envelopes are rejected before dispatch', (t) => {
   assert.deepEqual(replies(port), [
     { type: 'reply', id: 'too-large', error: 'Browser call is too large' },
   ]);
+});
+
+test('default timers bind native setTimeout and clearTimeout to globalThis', (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const chrome = new FakeChrome();
+  const transport = createNativeTransport({
+    chrome,
+    dispatch: async () => ({ text: 'ok' }),
+    now: () => scheduler.current,
+    initialReconnectDelayMs: 100,
+    readyTimeoutMs: 300,
+  });
+  t.after(() => transport.stop());
+
+  transport.start();
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  chrome.ports[0].onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(transport.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+  scheduler.advance(300);
+  assert.equal(chrome.ports[0].disconnects, 0);
+
+  chrome.ports[0].onDisconnect.emit();
+  assert.equal(transport.ready, false);
+  assert.equal(scheduler.timers.size, 1);
+  scheduler.advance(99);
+  assert.equal(chrome.ports.length, 1);
+  scheduler.advance(1);
+  assert.equal(chrome.ports.length, 2);
+  assert.deepEqual(chrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  transport.stop();
+  assert.equal(chrome.ports[1].disconnects, 1);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('worker module registers lifecycle listeners synchronously and connects once', async (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const chrome = makeRuntimeChrome();
+  installGlobalChrome(t, chrome);
+
+  const workerModule = await import('./worker.js?case=top-level-lifecycle');
+
+  assert.equal(chrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(chrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.hostNames, [HOST_NAME]);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  const worker = workerModule.startWorker(chrome);
+  t.after(() => worker.stop());
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+
+  chrome.runtime.onInstalled.emit({ reason: 'install' });
+  chrome.runtime.onStartup.emit();
+  assert.equal(workerModule.startWorker(chrome), worker);
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  const port = chrome.ports[0];
+  port.onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(worker.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+
+  port.onDisconnect.emit();
+  assert.equal(worker.ready, false);
+  assert.equal(scheduler.timers.size, 1);
+  scheduler.advance(249);
+  assert.equal(chrome.ports.length, 1);
+  scheduler.advance(1);
+  assert.equal(chrome.ports.length, 2);
+  assert.deepEqual(chrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  chrome.ports[1].onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(worker.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('fresh worker evaluation registers listeners and startup events wake one connection', async (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const firstChrome = makeRuntimeChrome();
+  installGlobalChrome(t, firstChrome);
+
+  const firstModule = await import('./worker.js?case=restart-first');
+  assert.equal(firstChrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(firstChrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(firstChrome.ports.length, 1);
+  assert.deepEqual(firstChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  const firstWorker = firstModule.startWorker(firstChrome);
+  t.after(() => firstWorker.stop());
+  assert.equal(firstChrome.ports.length, 1);
+  firstWorker.stop();
+  assert.equal(scheduler.timers.size, 0);
+
+  const secondChrome = makeRuntimeChrome();
+  globalThis.chrome = secondChrome;
+  const secondModule = await import('./worker.js?case=restart-second');
+  assert.equal(secondChrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(secondChrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(secondChrome.ports.length, 1);
+  assert.deepEqual(secondChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  const secondWorker = secondModule.startWorker(secondChrome);
+  t.after(() => secondWorker.stop());
+
+  assert.notEqual(secondWorker, firstWorker);
+  assert.equal(secondChrome.ports.length, 1);
+  assert.deepEqual(secondChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+
+  secondWorker.stop();
+  assert.equal(secondChrome.ports[0].disconnects, 1);
+  assert.equal(secondChrome.ports.length, 1);
+
+  secondChrome.runtime.onStartup.emit();
+  assert.equal(secondChrome.ports.length, 2);
+  assert.deepEqual(secondChrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  secondChrome.runtime.onInstalled.emit({ reason: 'update' });
+  assert.equal(secondChrome.ports.length, 2);
+  assert.equal(scheduler.timers.size, 1);
 });

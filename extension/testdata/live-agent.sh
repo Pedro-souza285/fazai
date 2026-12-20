@@ -292,6 +292,10 @@ while IFS= read -r var; do
     AGENT_BROWSER_*) unset "$var" ;;
   esac
 done < <(compgen -e)
+AGENT_BROWSER_SOCKET_DIR="$RUN_DIR/ab"
+mkdir -p "$AGENT_BROWSER_SOCKET_DIR"
+chmod 700 "$AGENT_BROWSER_SOCKET_DIR"
+export AGENT_BROWSER_SOCKET_DIR
 NS_SUFFIX="${RUN_DIR##*/}"
 NS_SUFFIX="${NS_SUFFIX//./-}"
 export AGENT_BROWSER_NAMESPACE="p2-web-$NS_SUFFIX"
@@ -681,6 +685,7 @@ printf '  fixture_log=%s\n' "$HTTP_LOG"
 printf '  agent_browser_log=%s\n' "$AGENT_BROWSER_LOG"
 printf '  agent_browser_namespace=%s\n' "$AGENT_BROWSER_NAMESPACE"
 printf '  agent_browser_config=%s\n' "$AGENT_BROWSER_CONFIG"
+printf '  agent_browser_socket_dir=%s\n' "$AGENT_BROWSER_SOCKET_DIR"
 printf '  browser_tools=%s\n' "$BROWSER_TOOLS_LOG"
 printf '  install_log=%s\n' "$INSTALL_LOG"
 printf '  ctl_log=%s\n' "$CTL_LOG"

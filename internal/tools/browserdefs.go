@@ -141,7 +141,9 @@ func browserURLArg() argSpec {
 func browserTabsDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
 		name: "browser_tabs",
-		desc: "List the tabs in the connected browser profile: numeric tab and window ids, title, URL and which tab is active.",
+		desc: "List the http(s) tabs in normal windows of the connected browser profile: numeric tab and " +
+			"window ids, title, URL and which tab is active. Non-http(s) tabs are omitted, and listed " +
+			"URLs omit query strings, fragments and embedded credentials.",
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
 			return prepareBrowserCall(r, bridge, browserRequest{
 				name:    "browser_tabs",
@@ -156,8 +158,9 @@ func browserTabsDef(bridge *browser.Bridge) *toolDef {
 
 func browserActivateDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
-		name:    "browser_activate",
-		desc:    "Make an existing browser tab active by its numeric tab id (from browser_tabs).",
+		name: "browser_activate",
+		desc: "Make an existing browser tab active by its numeric tab id (from browser_tabs). " +
+			"The tab's current (source) URL must be http:// or https://.",
 		args:    withBrowserMeta(browserTabIDArg()),
 		mutates: true,
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
@@ -197,8 +200,9 @@ func browserOpenDef(bridge *browser.Bridge) *toolDef {
 
 func browserCloseDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
-		name:    "browser_close",
-		desc:    "Close a browser tab by its numeric tab id. This can discard the tab's page state.",
+		name: "browser_close",
+		desc: "Close a browser tab by its numeric tab id. The tab's current (source) URL must be " +
+			"http:// or https://. This can discard the tab's page state.",
 		args:    withBrowserMeta(browserTabIDArg()),
 		mutates: true,
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
@@ -216,8 +220,10 @@ func browserCloseDef(bridge *browser.Bridge) *toolDef {
 
 func browserNavigateDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
-		name:    "browser_navigate",
-		desc:    "Navigate an existing browser tab (by its numeric tab id) to an http:// or https:// URL. The tab id must be explicit from browser_tabs.",
+		name: "browser_navigate",
+		desc: "Navigate an existing browser tab (by its numeric tab id) to an http:// or https:// URL. " +
+			"The tab id must be explicit from browser_tabs, and the tab's current (source) URL must " +
+			"also be http:// or https://.",
 		args:    withBrowserMeta(browserTabIDArg(), browserURLArg()),
 		mutates: true,
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
@@ -241,8 +247,9 @@ func browserSnapshotDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
 		name: "browser_snapshot",
 		desc: "Read the active browser tab as a bounded accessibility-style tree of visible elements " +
-			"with a snapshot id, stable @eN refs and useful page context. Refs act only on the " +
-			"snapshot they came from; take a fresh snapshot after the page changes.",
+			"with a snapshot id, stable @eN refs and useful page context. Anchor and area entries " +
+			"include their effective href and mark download links. Refs act only on the snapshot " +
+			"they came from; take a fresh snapshot after the page changes.",
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
 			return prepareBrowserCall(r, bridge, browserRequest{
 				name:    "browser_snapshot",
@@ -259,7 +266,10 @@ func browserClickDef(bridge *browser.Bridge) *toolDef {
 	return &toolDef{
 		name: "browser_click",
 		desc: "Click an element in the active browser tab by snapshot_id and ref from browser_snapshot. " +
-			"Stale, detached, hidden or disabled targets are rejected.",
+			"Stale, detached, hidden or disabled targets are rejected. For an anchor or area with an " +
+			"href attribute, the click is refused when the effective href is not http(s) or the element " +
+			"has a download attribute. The same refusal applies to a focusable descendant inside " +
+			"such an anchor.",
 		args:    withBrowserMeta(browserSnapshotIDArg(), browserRefArg(true)),
 		mutates: true,
 		prepare: func(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
@@ -348,7 +358,10 @@ func browserPressDef(bridge *browser.Bridge) *toolDef {
 			"Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, " +
 			"PageDown). Needs snapshot_id and ref from browser_snapshot. Tab and printable characters " +
 			"are not supported, and some keys are refused on targets where the default is unsafe. " +
-			"Pressing Enter in a form or send box can submit: set consequential and detail when it does.",
+			"For an anchor or area with an href attribute, the press is refused when the effective " +
+			"href is not http(s) or the element has a download attribute. The same refusal applies " +
+			"to a focusable descendant inside such an anchor. Pressing Enter in a form or send box " +
+			"can submit: set consequential and detail when it does.",
 		args: withBrowserMeta(
 			browserSnapshotIDArg(),
 			browserRefArg(true),
