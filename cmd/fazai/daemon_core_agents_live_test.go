@@ -2480,6 +2480,9 @@ func TestRetainedLiveLifecycleError(t *testing.T) {
 
 func TestLiveWatchLifecycleDistinguishesDeadCleanup(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("secure lifecycle regression watch fixture: %v", err)
+	}
 	watch, err := newLiveCwdWatchRules(dir, "fazai-native-test.marker", verifyLiveMemoryNil)
 	if err != nil {
 		t.Fatalf("attach lifecycle regression watch: %v", err)
@@ -2578,6 +2581,9 @@ func TestRemoveVerifiedLiveMarkerGuards(t *testing.T) {
 
 func TestLiveCwdWatchRealCreateThenDeleteEvidence(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("secure real inotify watch fixture: %v", err)
+	}
 	marker := "fazai-native-test.marker"
 	w, err := newLiveCwdWatchRules(dir, marker, verifyLiveMemoryNil)
 	if err != nil {
