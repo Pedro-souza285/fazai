@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { dispatch } from './commands.js';
 
 const NO_RECEIVER = 'Could not establish connection. Receiving end does not exist.';
+const UNKNOWN_OUTCOME = 'Browser action outcome unknown; check before retrying';
 
 function emitter() {
   const listeners = new Set();
@@ -498,7 +499,7 @@ test('ref action rejects after active tab or URL changes', async () => {
   }, context(connection)), /stale|URL/);
 });
 
-test('content cancellation awaits terminal settlement and returns the validated result', async () => {
+test('content cancellation awaits terminal settlement and reports an unknown outcome', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
   const connection = {};
   await snapshot(chrome, connection);
@@ -528,8 +529,10 @@ test('content cancellation awaits terminal settlement and returns the validated 
   assert.equal(cancel.options.frameId, 0);
   assert.equal(cancel.message.id, chrome.state.sent[0].message.id);
   contentReply.resolve({ result: { text: 'effect finished' } });
-  const result = await operation;
-  assert.deepEqual(result, { text: 'effect finished' });
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, UNKNOWN_OUTCOME);
+    return true;
+  });
   assert.equal(dispatches, 1);
 });
 
@@ -553,7 +556,7 @@ test('cancelled content effect with an error or failed reply reports an unknown 
   controller.abort();
   contentReply.resolve({ error: 'Canceled' });
   await assert.rejects(operation, (error) => {
-    assert.equal(error.message, 'Browser action outcome unknown');
+    assert.equal(error.message, UNKNOWN_OUTCOME);
     return true;
   });
 
@@ -579,13 +582,13 @@ test('cancelled content effect with an error or failed reply reports an unknown 
   secondController.abort();
   failed.reject(new Error('The message port closed before a response was received.'));
   await assert.rejects(second, (error) => {
-    assert.equal(error.message, 'Browser action outcome unknown');
+    assert.equal(error.message, UNKNOWN_OUTCOME);
     return true;
   });
   assert.equal(sends, 1);
 });
 
-test('tab mutation awaits terminal settlement and returns the validated result after cancellation', async () => {
+test('tab mutation awaits terminal settlement and reports unknown after cancellation', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://start.test/')] });
   let applyMutation;
   chrome.tabs.update = () => new Promise((resolve) => {
@@ -610,9 +613,10 @@ test('tab mutation awaits terminal settlement and returns the validated result a
   await tick();
   assert.equal(state(), 'pending');
   applyMutation();
-  const result = await operation;
-  assert.equal(result.text, 'Navigated tab 10');
-  assert.equal(result.url, 'https://example.test/');
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, UNKNOWN_OUTCOME);
+    return true;
+  });
   assert.equal(chrome.state.tabs[0].url, 'https://example.test/');
   assert.equal(dispatches, 1);
 });
@@ -845,8 +849,10 @@ test('content request IDs are namespaced per connection and cancel repeats the f
   assert.equal(cancel.tabID, 10);
   assert.equal(cancel.message.id, forwarded.message.id);
   reply.resolve({ result: { text: 'clicked' } });
-  const result = await operation;
-  assert.deepEqual(result, { text: 'clicked' });
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, UNKNOWN_OUTCOME);
+    return true;
+  });
   assert.equal(
     chrome.state.sent.filter((entry) => entry.message.type === 'fazai-cancel').length,
     1,
@@ -965,7 +971,7 @@ test('cancelled tab mutation awaits rejection and reports an unknown outcome', a
   assert.equal(state(), 'pending');
   rejectMutation(new Error('boomed'));
   await assert.rejects(operation, (error) => {
-    assert.equal(error.message, 'Browser action outcome unknown');
+    assert.equal(error.message, UNKNOWN_OUTCOME);
     return true;
   });
 });
@@ -993,7 +999,7 @@ test('cancellation after window focus prevents tab activation and reports an unk
   assert.equal(state(), 'pending');
   finishFocus(clone(chrome.state.windows[0]));
   await assert.rejects(operation, (error) => {
-    assert.equal(error.message, 'Browser action outcome unknown');
+    assert.equal(error.message, UNKNOWN_OUTCOME);
     return true;
   });
   assert.equal(tabUpdates, 0);
@@ -1308,13 +1314,13 @@ test('cancelled open and close effects await settlement and report unknown on fa
     assert.equal(state(), 'pending', operation);
     rejectMutation(new Error('failed'));
     await assert.rejects(pending, (error) => {
-      assert.equal(error.message, 'Browser action outcome unknown');
+      assert.equal(error.message, UNKNOWN_OUTCOME);
       return true;
     });
   }
 });
 
-test('post-dispatch deadline returns the validated result or unknown, never Deadline exceeded', async () => {
+test('post-dispatch deadline reports unknown, never validated success or Deadline exceeded', async () => {
   const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
   let resolveUpdate;
   chrome.tabs.update = () => new Promise((resolve) => { resolveUpdate = resolve; });
@@ -1327,12 +1333,16 @@ test('post-dispatch deadline returns the validated result or unknown, never Dead
     deadlineMs: Date.now() + 40,
     markEffectDispatched: () => {},
   });
+  const settled = observe(pending);
   await tick();
   assert.equal(typeof resolveUpdate, 'function');
   await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(settled(), 'pending');
   resolveUpdate(clone(chrome.state.tabs[0]));
-  const result = await pending;
-  assert.equal(result.url, 'https://next.test/');
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.message, UNKNOWN_OUTCOME);
+    return true;
+  });
 
   const failing = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
   let rejectUpdate;
@@ -1351,7 +1361,7 @@ test('post-dispatch deadline returns the validated result or unknown, never Dead
   await new Promise((resolve) => setTimeout(resolve, 60));
   rejectUpdate(new Error('failed'));
   await assert.rejects(failed, (error) => {
-    assert.equal(error.message, 'Browser action outcome unknown');
+    assert.equal(error.message, UNKNOWN_OUTCOME);
     return true;
   });
 });
@@ -1384,6 +1394,7 @@ test('snapshot injects top-frame isolated content scripts once on exact no-recei
   assert.deepEqual(chrome.state.injections[0], {
     target: { tabId: 10, frameIds: [0] },
     files: ['snapshot.js', 'content.js'],
+    world: 'ISOLATED',
   });
   const forwarded = chrome.state.sent.filter((entry) => entry.message.type === 'fazai');
   assert.equal(forwarded.length, 2);
@@ -1412,6 +1423,7 @@ test('text injects once on exact no-receiver and retries once', async () => {
   assert.deepEqual(chrome.state.injections[0], {
     target: { tabId: 10, frameIds: [0] },
     files: ['snapshot.js', 'content.js'],
+    world: 'ISOLATED',
   });
 });
 
@@ -1441,6 +1453,7 @@ test('selector wait probe injects once on exact no-receiver and retries once', a
   assert.deepEqual(chrome.state.injections[0], {
     target: { tabId: 10, frameIds: [0] },
     files: ['snapshot.js', 'content.js'],
+    world: 'ISOLATED',
   });
 });
 
@@ -1678,4 +1691,119 @@ test('effect commands never inject or retry after no-receiver or other send erro
   assert.equal(otherSends, 1);
   assert.equal(otherDispatches, 1);
   assert.equal(chrome.state.injections.length, 0);
+});
+
+test('read-only cancellation retains the original message even on a non-no-receiver send error', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const reply = deferred();
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    return reply.promise;
+  };
+  const controller = new AbortController();
+  const operation = dispatch(chrome, 'text', {}, context({}, controller.signal));
+  const state = observe(operation);
+  await tick();
+  controller.abort();
+  reply.reject(new Error('The message port closed before a response was received.'));
+  await assert.rejects(operation, (error) => {
+    assert.equal(error.message, 'Cancelled');
+    return true;
+  });
+  assert.equal(state(), 'rejected');
+  assert.equal(chrome.state.injections.length, 0);
+});
+
+test('effect mark callback returning false refuses dispatch while undefined permits it', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  let mutations = 0;
+  chrome.windows.update = async () => { mutations += 1; };
+  chrome.tabs.update = async () => { mutations += 1; };
+  chrome.tabs.remove = async () => { mutations += 1; };
+  chrome.tabs.create = async () => { mutations += 1; };
+  await assert.rejects(dispatch(chrome, 'navigate', {
+    tab_id: 10,
+    url: 'https://next.test/',
+  }, context({}, undefined, { markEffectDispatched: () => false })), /stale/);
+  assert.equal(mutations, 0);
+
+  const contentChrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const connection = {};
+  await snapshot(contentChrome, connection);
+  const sentBefore = contentChrome.state.sent.length;
+  await assert.rejects(dispatch(contentChrome, 'click', {
+    snapshot_id: 'snap-1',
+    ref: '@e1',
+  }, {
+    ...context(connection, undefined, { markEffectDispatched: () => false }),
+    id: 'stale-content-mark',
+  }), /stale/);
+  assert.equal(contentChrome.state.sent.length, sentBefore);
+  assert.equal(contentChrome.state.injections.length, 0);
+
+  const undefinedMark = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const navigated = await dispatch(undefinedMark, 'navigate', {
+    tab_id: 10,
+    url: 'https://next.test/',
+  }, context({}, undefined, { markEffectDispatched: undefined }));
+  assert.equal(navigated.url, 'https://next.test/');
+  assert.equal(undefinedMark.state.tabs[0].url, 'https://next.test/');
+});
+
+test('tab operations reject a mismatched tab id before any effect', async () => {
+  for (const operation of ['activate', 'close', 'navigate']) {
+    const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+    const originalGet = chrome.tabs.get.bind(chrome.tabs);
+    chrome.tabs.get = async () => ({ ...(await originalGet(10)), id: 11 });
+    let mutations = 0;
+    let dispatches = 0;
+    chrome.windows.update = async () => { mutations += 1; };
+    chrome.tabs.update = async () => { mutations += 1; };
+    chrome.tabs.remove = async () => { mutations += 1; };
+    const args = operation === 'navigate'
+      ? { tab_id: 10, url: 'https://next.test/' }
+      : { tab_id: 10 };
+    await assert.rejects(dispatch(chrome, operation, args, context({}, undefined, {
+      markEffectDispatched: () => { dispatches += 1; },
+    })), /unavailable/);
+    assert.equal(mutations, 0, operation);
+    assert.equal(dispatches, 0, operation);
+  }
+});
+
+test('no-receiver effect returns fresh snapshot without injection; the next snapshot injects', async () => {
+  const chrome = makeChrome({ tabs: [tab(10, 'https://example.test/')] });
+  const connection = {};
+  await snapshot(chrome, connection);
+  let sends = 0;
+  chrome.state.onSendMessage = (entry) => {
+    if (entry.message.type === 'fazai-cancel') {
+      return Promise.resolve(undefined);
+    }
+    sends += 1;
+    if (sends <= 2) {
+      return Promise.reject(new Error(NO_RECEIVER));
+    }
+    return Promise.resolve({
+      result: { text: 'fresh tree', snapshot_id: 'snap-2', url: 'https://example.test/' },
+    });
+  };
+  await assert.rejects(dispatch(chrome, 'click', {
+    snapshot_id: 'snap-1',
+    ref: '@e1',
+  }, context(connection)), /fresh snapshot/);
+  assert.equal(sends, 1);
+  assert.equal(chrome.state.injections.length, 0);
+
+  const fresh = await dispatch(chrome, 'snapshot', {}, context(connection));
+  assert.equal(fresh.snapshot_id, 'snap-2');
+  assert.equal(sends, 3);
+  assert.equal(chrome.state.injections.length, 1);
+  assert.deepEqual(chrome.state.injections[0], {
+    target: { tabId: 10, frameIds: [0] },
+    files: ['snapshot.js', 'content.js'],
+    world: 'ISOLATED',
+  });
 });

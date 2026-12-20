@@ -20,7 +20,7 @@ const EFFECT_CONTENT_METHODS = new Set(['click', 'fill', 'select', 'press', 'scr
 const READ_ONLY_CONTENT_METHODS = new Set(['snapshot', 'text', 'wait']);
 const INJECTED_CONTENT_FILES = Object.freeze(['snapshot.js', 'content.js']);
 const NO_RECEIVER_MESSAGE = 'Could not establish connection. Receiving end does not exist.';
-const UNKNOWN_EFFECT_MESSAGE = 'Browser action outcome unknown';
+const UNKNOWN_EFFECT_MESSAGE = 'Browser action outcome unknown; check before retrying';
 const MAX_SNAPSHOTS_PER_CONNECTION = 32;
 const MAX_TEXT_CHARS = 32000;
 const MAX_ERROR_CHARS = 240;
@@ -157,6 +157,9 @@ function stopReason(control) {
 function checkControl(control) {
   const reason = stopReason(control);
   if (reason) {
+    if (control.effectDispatched) {
+      throw unknownEffectError();
+    }
     throw controlErrorFor(reason);
   }
 }
@@ -170,7 +173,10 @@ function markEffectDispatched(control) {
     return;
   }
   if (control.markEffectDispatched) {
-    control.markEffectDispatched();
+    const accepted = control.markEffectDispatched();
+    if (accepted === false) {
+      throw new Error('Browser action scope is stale');
+    }
   }
   control.effectDispatched = true;
 }
@@ -180,47 +186,19 @@ function remainingMs(control) {
 }
 
 async function chromeCall(control, description, thunk, effect = false) {
+  checkControl(control);
   if (effect) {
-    if (control.effectDispatched && stopReason(control)) {
-      throw unknownEffectError();
-    }
-    checkControl(control);
     markEffectDispatched(control);
-  } else {
-    checkControl(control);
   }
   let value;
   try {
     value = await thunk();
   } catch (error) {
-    if (effect) {
-      if (stopReason(control)) {
-        throw unknownEffectError();
-      }
-      throw new Error(`${description} failed: ${conciseError(error)}`);
-    }
-    const reason = stopReason(control);
-    if (reason) {
-      throw controlErrorFor(reason);
-    }
+    checkControl(control);
     throw new Error(`${description} failed: ${conciseError(error)}`);
-  }
-  if (effect) {
-    return value;
   }
   checkControl(control);
   return value;
-}
-
-async function awaitAfterEffect(promise, control) {
-  try {
-    return await promise;
-  } catch (error) {
-    if (control.effectDispatched && (error instanceof ControlError || stopReason(control))) {
-      throw unknownEffectError();
-    }
-    throw error;
-  }
 }
 
 function raceControl(promise, control) {
@@ -301,36 +279,8 @@ function requiredTabID(value) {
   return value;
 }
 
-function requiredHTTPURL(value, name) {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_URL_CHARS || value !== value.trim()) {
-    throw new Error(`${name} must be an http(s) URL`);
-  }
-  let parsed;
-  try {
-    parsed = new URL(value);
-  } catch {
-    throw new Error(`${name} must be an http(s) URL`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${name} must be an http(s) URL`);
-  }
-  return parsed.href;
-}
-
-function isHTTPTarget(url) {
-  if (typeof url !== 'string' || url.length > MAX_URL_CHARS) {
-    return false;
-  }
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-function sanitizedListedURL(url) {
-  if (typeof url !== 'string' || url.length > MAX_URL_CHARS) {
+function parseHTTPURL(url) {
+  if (typeof url !== 'string' || url.length === 0 || url.length > MAX_URL_CHARS) {
     return null;
   }
   let parsed;
@@ -339,7 +289,30 @@ function sanitizedListedURL(url) {
   } catch {
     return null;
   }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  return parsed;
+}
+
+function requiredHTTPURL(value, name) {
+  if (typeof value !== 'string' || value !== value.trim()) {
+    throw new Error(`${name} must be an http(s) URL`);
+  }
+  const parsed = parseHTTPURL(value);
+  if (!parsed) {
+    throw new Error(`${name} must be an http(s) URL`);
+  }
+  return parsed.href;
+}
+
+function isHTTPTarget(url) {
+  return parseHTTPURL(url) !== null;
+}
+
+function sanitizedListedURL(url) {
+  const parsed = parseHTTPURL(url);
+  if (!parsed || !parsed.host) {
     return null;
   }
   parsed.username = '';
@@ -394,7 +367,7 @@ async function resolveActiveTab(chrome, control) {
 
 async function resolveTab(chrome, tabID, control) {
   const tab = await chromeCall(control, 'Chrome tab lookup', () => chrome.tabs.get(tabID));
-  if (!validTab(tab)) {
+  if (!validTab(tab) || tab.id !== tabID) {
     throw new Error('Target tab is unavailable');
   }
   const win = await chromeCall(control, 'Chrome window lookup', () => chrome.windows.get(tab.windowId));
@@ -496,38 +469,16 @@ async function activateTab(chrome, tabID, control) {
     () => chrome.windows.update(tab.windowId, { focused: true }),
     true,
   );
-  if (stopReason(control)) {
-    throw unknownEffectError();
-  }
-  await awaitAfterEffect(requireSameTab(chrome, tab, control), control);
-  if (stopReason(control)) {
-    throw unknownEffectError();
-  }
-  const updated = await chromeCall(
+  await requireSameTab(chrome, tab, control);
+  await chromeCall(
     control,
     'Chrome tab activation',
     () => chrome.tabs.update(tabID, { active: true }),
     true,
   );
-  if (stopReason(control)) {
-    if (validTab(updated) && updated.id === tabID && updated.windowId === tab.windowId && updated.active === true) {
-      return { text: `Activated tab ${tabID}`, tab_id: tabID, window_id: tab.windowId };
-    }
-    throw unknownEffectError();
-  }
-  let current;
-  try {
-    current = await resolveTab(chrome, tabID, control);
-  } catch (error) {
-    if (control.effectDispatched && (error instanceof ControlError || stopReason(control))) {
-      throw unknownEffectError();
-    }
-    throw error;
-  }
+  const current = await resolveTab(chrome, tabID, control);
+  checkControl(control);
   if (!current.active) {
-    if (control.effectDispatched && stopReason(control)) {
-      throw unknownEffectError();
-    }
     throw new Error('Target tab did not become active');
   }
   return { text: `Activated tab ${tabID}`, tab_id: tabID, window_id: tab.windowId };
@@ -541,10 +492,8 @@ async function openTab(chrome, url, control) {
     () => chrome.tabs.create({ windowId: win.id, url, active: true }),
     true,
   );
+  checkControl(control);
   if (!validTab(tab)) {
-    if (stopReason(control)) {
-      throw unknownEffectError();
-    }
     throw new Error('Chrome did not return the opened tab');
   }
   return {
@@ -560,6 +509,7 @@ async function closeTab(chrome, tabID, control) {
   requireHTTPPage(tab);
   await requireSameTab(chrome, tab, control);
   await chromeCall(control, 'Chrome tab close', () => chrome.tabs.remove(tabID), true);
+  checkControl(control);
   return { text: `Closed tab ${tabID}`, tab_id: tabID };
 }
 
@@ -568,6 +518,7 @@ async function navigateTab(chrome, tabID, url, control) {
   requireHTTPPage(tab);
   await requireSameTab(chrome, tab, control);
   await chromeCall(control, 'Chrome tab navigation', () => chrome.tabs.update(tabID, { url }), true);
+  checkControl(control);
   return { text: `Navigated tab ${tabID}`, tab_id: tabID, url };
 }
 
@@ -767,6 +718,7 @@ async function injectContentScripts(chrome, tab, requireActive, control) {
       () => chrome.scripting.executeScript({
         target: { tabId: tab.id, frameIds: [0] },
         files: [...INJECTED_CONTENT_FILES],
+        world: 'ISOLATED',
       }),
     );
   } catch (error) {
@@ -807,61 +759,28 @@ async function forwardContent(chrome, tab, method, args, control, requireActive)
   };
   checkControl(control);
   const isEffect = EFFECT_CONTENT_METHODS.has(method);
-  let outcome;
   if (isEffect) {
     markEffectDispatched(control);
-    outcome = await attemptContentSend(chrome, tab, message, control, requestID);
-  } else {
-    let attempts = 0;
-    for (;;) {
-      if (attempts > 0) {
-        checkControl(control);
-      }
-      outcome = await attemptContentSend(chrome, tab, message, control, requestID);
-      attempts += 1;
-      if (outcome.ok) {
-        break;
-      }
-      if (isNoReceiverError(outcome.error)
-          && READ_ONLY_CONTENT_METHODS.has(method)
-          && !control.injectionAttempted) {
-        const reason = stopReason(control);
-        if (reason) {
-          throw controlErrorFor(reason);
-        }
-        await injectContentScripts(chrome, tab, requireActive, control);
-        continue;
-      }
-      break;
-    }
   }
-  if (isEffect) {
-    if (!outcome.ok) {
-      if (stopReason(control)) {
-        throw unknownEffectError();
-      }
-      throw contentMessageFailure(outcome.error, isNoReceiverError(outcome.error));
-    }
-    let result;
-    try {
-      result = validateContentReply(outcome.response, method);
-    } catch (error) {
-      if (stopReason(control)) {
-        throw unknownEffectError();
-      }
-      throw error;
-    }
-    return result;
+  let outcome = await attemptContentSend(chrome, tab, message, control, requestID);
+  checkControl(control);
+  if (!outcome.ok
+      && !isEffect
+      && isNoReceiverError(outcome.error)
+      && READ_ONLY_CONTENT_METHODS.has(method)
+      && !control.injectionAttempted) {
+    await injectContentScripts(chrome, tab, requireActive, control);
+    checkControl(control);
+    outcome = await attemptContentSend(chrome, tab, message, control, requestID);
+    checkControl(control);
   }
   if (!outcome.ok) {
-    const reason = stopReason(control);
-    if (reason && isNoReceiverError(outcome.error)) {
-      throw controlErrorFor(reason);
-    }
     throw contentMessageFailure(outcome.error, isNoReceiverError(outcome.error));
   }
-  checkControl(control);
   const result = validateContentReply(outcome.response, method);
+  if (isEffect) {
+    return result;
+  }
   if (method === 'snapshot') {
     if (result.url !== tab.url) {
       throw new Error('Snapshot URL does not match the active tab');
