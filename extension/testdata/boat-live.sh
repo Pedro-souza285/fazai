@@ -41,6 +41,50 @@ if [[ -z ${FAZAI_BOAT_BOUND:-} ]]; then
 fi
 
 kids=()
+declare -A kid_start=()
+
+proc_fields() { # pid; sets p_state, p_pgrp, p_start from /proc/pid/stat
+	local s rest
+	local -a f
+	[[ -r /proc/$1/stat ]] || return 1
+	s=$(<"/proc/$1/stat") || return 1
+	rest=${s##*) }
+	read -r -a f <<<"$rest"
+	((${#f[@]} >= 20)) || return 1
+	p_state=${f[0]}
+	p_pgrp=${f[2]}
+	p_start=${f[19]}
+}
+
+track_pid() { # pid just started; remember its starttime for ownership checks
+	local pid=$1 st=""
+	if proc_fields "$pid"; then st=$p_start; fi
+	kid_start[$pid]=$st
+	kids+=("$pid")
+}
+
+kid_alive() { # pid; true while the tracked process is still that live process
+	local pid=$1 want=${kid_start[$pid]:-}
+	[[ -n $want ]] || return 1
+	proc_fields "$pid" || return 1
+	[[ $p_start == "$want" && $p_state != Z ]] || return 1
+	return 0
+}
+
+signal_kid() { # signal, pid; signal only a tracked, still-owned process/group
+	local sig=$1 pid=$2 want=${kid_start[$pid]:-}
+	[[ -n $want ]] || return 0
+	proc_fields "$pid" || return 0
+	[[ $p_start == "$want" ]] || return 0
+	if [[ $p_pgrp == "$pid" ]]; then
+		# Only signal a group whose leader is still our tracked process; never
+		# fall back to a raw PID/group after it has been reaped or its PID reused.
+		kill -s "$sig" -- "-$pid" 2>/dev/null || true
+	else
+		kill -s "$sig" "$pid" 2>/dev/null || true
+	fi
+}
+
 drop_kid() { # pid already waited for
 	local p keep=()
 	if ((${#kids[@]})); then
@@ -49,39 +93,41 @@ drop_kid() { # pid already waited for
 		done
 	fi
 	kids=("${keep[@]}")
+	unset "kid_start[$1]" 2>/dev/null || true
 }
 
 kill_kids() {
 	((${#kids[@]})) || return 0
 	local p i alive
 	for p in "${kids[@]}"; do
-		kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+		signal_kid TERM "$p"
 	done
 	# Give timeout(1) up to its --kill-after grace to terminate a managed group
 	# before escalating to SIGKILL here.
 	for ((i = 0; i < 110; i++)); do
 		alive=0
 		for p in "${kids[@]}"; do
-			if kill -0 "$p" 2>/dev/null; then alive=1; fi
+			if kid_alive "$p"; then alive=1; fi
 		done
 		((alive)) || break
 		sleep 0.2
 	done
 	for p in "${kids[@]}"; do
-		kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+		signal_kid KILL "$p"
 	done
 	wait "${kids[@]}" 2>/dev/null || true # reap, so nothing outlives the script
 	kids=()
+	kid_start=()
 }
 
 stop_kid() { # pid, reaps it and removes it from kids
 	local p=$1 i
-	kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+	signal_kid TERM "$p"
 	for ((i = 0; i < 25; i++)); do
-		if ! kill -0 "$p" 2>/dev/null; then break; fi
+		if ! kid_alive "$p"; then break; fi
 		sleep 0.2
 	done
-	kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+	signal_kid KILL "$p"
 	wait "$p" 2>/dev/null || true
 	drop_kid "$p"
 }
@@ -141,7 +187,7 @@ if [[ ${FAZAI_BOAT_INNER:-} == 1 ]]; then
 	setsid timeout --signal=TERM --kill-after=10s 600s go build -o "$binary" ./cmd/fazai \
 		>"$work/build.log" 2>&1 &
 	build_pid=$!
-	kids+=("$build_pid")
+	track_pid "$build_pid"
 	wait "$build_pid" || build_status=$?
 	drop_kid "$build_pid"
 	if ((build_status != 0)); then
@@ -207,13 +253,13 @@ EOF
 		WLR_LIBINPUT_NO_DEVICES=1 "$work/sway" --config "$work/sway.conf" \
 		>"$work/sway.log" 2>&1 &
 	sway_pid=$!
-	kids+=("$sway_pid")
+	track_pid "$sway_pid"
 
 	sway_display=""
 	sway_ipc=""
 	sway_deadline=$((SECONDS + 30))
 	while ((SECONDS < sway_deadline)); do
-		if ! kill -0 "$sway_pid" 2>/dev/null; then
+		if ! kid_alive "$sway_pid"; then
 			die "headless sway exited during startup"
 		fi
 		if [[ -z $sway_display ]] && first_socket 'wayland-*'; then
@@ -256,14 +302,14 @@ EOF
 			LANG=C.UTF-8 WAYLAND_DISPLAY="$sway_display" LIBGL_ALWAYS_SOFTWARE=1 \
 			niri -c "$work/niri.kdl" >"$work/niri.log" 2>&1 &
 		niri_pid=$!
-		kids+=("$niri_pid")
+		track_pid "$niri_pid"
 
 		niri_sock=""
 		niri_display=""
 		niri_ready=0
 		niri_deadline=$((SECONDS + 25))
 		while ((SECONDS < niri_deadline)); do
-			if ! kill -0 "$niri_pid" 2>/dev/null; then break; fi
+			if ! kid_alive "$niri_pid"; then break; fi
 			if [[ -z $niri_sock ]]; then
 				for f in "$run"/niri.*.sock; do
 					if [[ -S $f ]]; then niri_sock=$f; break; fi
@@ -288,7 +334,7 @@ EOF
 			wayland_display=$niri_display
 			echo "boat-live: nested niri ready display=$wayland_display niri_socket=$niri_socket in $((SECONDS - t_niri))s"
 		else
-			if kill -0 "$niri_pid" 2>/dev/null; then
+			if kid_alive "$niri_pid"; then
 				reason="no niri sockets within 25s"
 				stop_kid "$niri_pid"
 			else
@@ -328,7 +374,7 @@ EOF
 		go test -v -count=1 -timeout 6m -run '^TestLiveBrowserExtensionBridge$' ./internal/browser \
 		>"$log" 2>&1 &
 	test_pid=$!
-	kids+=("$test_pid")
+	track_pid "$test_pid"
 	wait "$test_pid" || status=$?
 	drop_kid "$test_pid"
 	echo "boat-live: TestLiveBrowserExtensionBridge exited $status after $((SECONDS - t_test))s"
@@ -339,10 +385,10 @@ EOF
 	if ! grep -q '^--- PASS: TestLiveBrowserExtensionBridge ' "$log"; then
 		die "TestLiveBrowserExtensionBridge did not run and pass (missing test or skipped)"
 	fi
-	if ! kill -0 "$sway_pid" 2>/dev/null; then
+	if ! kid_alive "$sway_pid"; then
 		die "headless sway died during the test"
 	fi
-	if [[ -n $niri_socket ]] && ! kill -0 "$niri_pid" 2>/dev/null; then
+	if [[ -n $niri_socket ]] && ! kid_alive "$niri_pid"; then
 		die "nested niri died during the test"
 	fi
 	cat "$log" # the test's own -v output, once
@@ -369,7 +415,7 @@ trap 'exit 143' TERM INT
 run_tracked() { # run command tracked in kids; returns its status
 	"$@" &
 	local pid=$! st=0
-	kids+=("$pid")
+	track_pid "$pid"
 	wait "$pid" || st=$?
 	drop_kid "$pid"
 	return "$st"
@@ -416,7 +462,7 @@ run_tracked setsid timeout --signal=TERM --kill-after=20s 1140s \
 	"${docker[@]}" run --rm -i --init --name "$cname" \
 	--shm-size=1g -v "$dir:/src" -v "$HOME/.fz-go:/fz-go" -w /src \
 	--user "$(id -u):$(id -g)" -e HOME=/tmp -e FAZAI_CI_CONTAINER=1 \
-	-e GOPATH=/fz-go -e GOCACHE=/fz-go/cache -e GOFLAGS=-buildvcs=false \
+	-e GOPATH=/fz-go -e GOCACHE=/fz-go/cache -e "GOFLAGS=-trimpath -buildvcs=false" \
 	-e FAZAI_REMOTE_LIVE=1 -e FAZAI_BOAT_INNER=1 -e FAZAI_BOAT_BOUND=1 \
 	-e FAZAI_LIVE_CONTAINER=1 \
 	"$image" bash /src/extension/testdata/boat-live.sh || status=$?
