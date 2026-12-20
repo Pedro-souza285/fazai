@@ -28,6 +28,7 @@ type trayRunnerSpy struct {
 	mu        sync.Mutex
 	initial   tray.Snapshot
 	act       func(tray.Action)
+	ctx       context.Context
 	cancelled bool
 }
 
@@ -43,6 +44,7 @@ func (s *trayRunnerSpy) run(ctx context.Context, initial tray.Snapshot, changes 
 	s.mu.Lock()
 	s.initial = initial
 	s.act = act
+	s.ctx = ctx
 	s.mu.Unlock()
 	close(s.started)
 
@@ -120,6 +122,13 @@ func (s *trayRunnerSpy) sawCancel() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cancelled
+}
+
+func (s *trayRunnerSpy) contextCanceled() bool {
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	return ctx != nil && ctx.Err() != nil
 }
 
 func (s *trayRunnerSpy) isExited() bool {
@@ -797,6 +806,7 @@ func TestTrayCallbacksFromEndedRunnerAreInert(t *testing.T) {
 	runner.exitImmediately = true
 	r, stop := startTrayRig(t, idleStatus(), runner)
 	waitCondition(t, 3*time.Second, runner.isExited)
+	waitCondition(t, 3*time.Second, runner.contextCanceled)
 
 	r.runner.invoke(t, tray.Talk)
 	r.runner.invoke(t, tray.ToggleYolo)
@@ -843,6 +853,17 @@ func TestTrayRunnerFailureLogsMeaningfullyAndAbsentHostIsSilent(t *testing.T) {
 			runner.exitImmediately = true
 			runner.runErr = tc.runErr
 			_, stop := startTrayRig(t, idleStatus(), runner)
+
+			// Let the host observe the ended runner before shutdown. Stopping first would
+			// cancel the context ahead of that observation and the failure log would be
+			// correctly treated as shutdown noise, making this test race itself.
+			if tc.want {
+				waitCondition(t, 3*time.Second, func() bool {
+					return strings.Contains(out.String(), "menu export failed")
+				})
+			} else {
+				waitCondition(t, 3*time.Second, runner.contextCanceled)
+			}
 			if err := stop(); err != nil {
 				t.Fatalf("Run error: %v", err)
 			}
