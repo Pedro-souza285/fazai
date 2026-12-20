@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 const (
@@ -844,6 +846,17 @@ func startOpenCodeFakeWithProcessStarter(t *testing.T, scenario string, mutate f
 	logPath := filepath.Join(t.TempDir(), "acp.log")
 	cleanups := &atomic.Int32{}
 	prepare := func(_ context.Context, launchOpts Options) (*openCodeLaunchSpec, error) {
+		// Startup fakes use the same launch selection function as production with an explicit
+		// in-memory approved catalog. provider/missing is present here so ACP-only race tests can
+		// have the fake server contradict that catalog after process startup.
+		choice, err := selectOpenCodeLaunchModel(launchOpts.Model, launchOpts.OpenCodeFallbackFrom, []core.ModelInfo{
+			{ID: "provider/good", Name: "Good"},
+			{ID: "provider/other", Name: "Other"},
+			{ID: "provider/missing", Name: "Missing"},
+		})
+		if err != nil {
+			return nil, err
+		}
 		spec := &openCodeLaunchSpec{
 			exe:  self,
 			args: []string{"-test.run=^TestOpenCodeACPChild$"},
@@ -856,6 +869,7 @@ func startOpenCodeFakeWithProcessStarter(t *testing.T, scenario string, mutate f
 				openCodeACPLogEnv + "=" + logPath,
 			},
 			cwd:    cwd,
+			model:  choice.full,
 			effort: launchOpts.Effort,
 			cleanup: func() error {
 				cleanups.Add(1)
@@ -1218,15 +1232,14 @@ func TestOpenCodeFakePreResponseTargetConfigUpdateAccepted(t *testing.T) {
 	closeOpenCodeFake(t, started)
 }
 
-func TestOpenCodeFakeNoChangeDefaultSelection(t *testing.T) {
+func TestOpenCodeFakeDefaultSelectionOverridesCLICurrent(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		scenario    string
-		wantEffort  string
-		wantMethods []string
+		name       string
+		scenario   string
+		wantEffort string
 	}{
-		{"default model and no requested effort", "happy", "default", []string{"initialize", "session/new"}},
-		{"model without effort variants", "no-effort-option", "", []string{"initialize", "session/new"}},
+		{"default model and no requested effort", "happy", "default"},
+		{"model without effort variants", "no-effort-option", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := startOpenCodeFake(t, tc.scenario, func(o *Options) {
@@ -1236,19 +1249,19 @@ func TestOpenCodeFakeNoChangeDefaultSelection(t *testing.T) {
 			if started.err != nil {
 				t.Fatalf("newOpenCode: %v", started.err)
 			}
-			if started.session.model != "provider/other" || started.session.effort != tc.wantEffort || started.session.mode != "fazai" {
+			if started.session.model != "provider/good" || started.session.effort != tc.wantEffort || started.session.mode != "fazai" {
 				t.Fatalf("selection model=%q effort=%q mode=%q", started.session.model, started.session.effort, started.session.mode)
 			}
-			methods := openCodeMethods(readOpenCodeACPLog(t, started.logPath))
-			if fmt.Sprint(methods) != fmt.Sprint(tc.wantMethods) {
-				t.Fatalf("methods = %v, want %v", methods, tc.wantMethods)
+			requests := openCodeSetRequests(t, readOpenCodeACPLog(t, started.logPath))
+			if len(requests) != 1 || requests[0] != (openCodeSetRequest{id: "model", value: "provider/good"}) {
+				t.Fatalf("default selection did not override arbitrary CLI current: %+v", requests)
 			}
 			closeOpenCodeFake(t, started)
 		})
 	}
 }
 
-func TestOpenCodeFakeDefaultModelEffortSelectionPreservesCurrentModel(t *testing.T) {
+func TestOpenCodeFakeDefaultModelEffortSelectionUsesCatalogModel(t *testing.T) {
 	started := startOpenCodeFake(t, "happy", func(o *Options) {
 		o.Model = ""
 		o.Effort = "medium"
@@ -1256,14 +1269,73 @@ func TestOpenCodeFakeDefaultModelEffortSelectionPreservesCurrentModel(t *testing
 	if started.err != nil {
 		t.Fatalf("newOpenCode: %v", started.err)
 	}
-	if started.session.model != "provider/other" || started.session.effort != "medium" {
+	if started.session.model != "provider/good" || started.session.effort != "medium" {
 		t.Fatalf("selection model=%q effort=%q", started.session.model, started.session.effort)
 	}
 	requests := openCodeSetRequests(t, readOpenCodeACPLog(t, started.logPath))
-	if len(requests) != 1 || requests[0] != (openCodeSetRequest{id: "effort", value: "medium"}) {
+	if len(requests) != 2 || requests[0] != (openCodeSetRequest{id: "model", value: "provider/good"}) ||
+		requests[1] != (openCodeSetRequest{id: "effort", value: "medium"}) {
 		t.Fatalf("selection requests = %+v", requests)
 	}
 	closeOpenCodeFake(t, started)
+}
+
+func TestOpenCodeFakeDefaultSelectedACPModelFailureStaysOrdinary(t *testing.T) {
+	var initCalls atomic.Int32
+	started := startOpenCodeFake(t, "model-error", func(o *Options) {
+		o.Model = ""
+		o.OnInit = func(Init) error { initCalls.Add(1); return nil }
+	})
+	if started.err == nil {
+		closeOpenCodeFake(t, started)
+		t.Fatal("default catalog model rejection accepted")
+	}
+	if errors.Is(started.err, ErrModelUnavailable) {
+		t.Fatalf("catalog-selected default typed for user-model fallback: %v", started.err)
+	}
+	if !strings.Contains(started.err.Error(), "OpenCode model isn't available") {
+		t.Fatalf("err = %v, want ordinary model diagnostic", started.err)
+	}
+	if initCalls.Load() != 0 {
+		t.Fatal("OnInit ran after default model rejection")
+	}
+	if got := started.cleanups.Load(); got != 1 {
+		t.Fatalf("cleanup ran %d times", got)
+	}
+}
+
+func TestOpenCodeFakeRejectsEmptyOrContradictorySpecModel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*openCodeLaunchSpec)
+		want   string
+	}{
+		{name: "empty", mutate: func(spec *openCodeLaunchSpec) { spec.model = "" }, want: "no selected model"},
+		{name: "contradicts explicit request", mutate: func(spec *openCodeLaunchSpec) { spec.model = "provider/other" }, want: "contradicts the requested model"},
+		{name: "malformed", mutate: func(spec *openCodeLaunchSpec) { spec.model = "provider" }, want: "selection is invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var initCalls atomic.Int32
+			started := startOpenCodeFakePrepared(t, "happy", func(o *Options) {
+				o.OnInit = func(Init) error { initCalls.Add(1); return nil }
+			}, tc.mutate)
+			if started.err == nil || !strings.Contains(started.err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", started.err, tc.want)
+			}
+			if errors.Is(started.err, ErrModelUnavailable) {
+				t.Fatalf("internal spec violation typed as model fallback: %v", started.err)
+			}
+			if initCalls.Load() != 0 {
+				t.Fatal("OnInit ran for invalid launch spec")
+			}
+			if frames := readOpenCodeACPLog(t, started.logPath); len(frames) != 0 {
+				t.Fatalf("ACP frames sent for invalid launch spec: %+v", frames)
+			}
+			if got := started.cleanups.Load(); got != 1 {
+				t.Fatalf("cleanup ran %d times", got)
+			}
+		})
+	}
 }
 
 func TestOpenCodeFakeContradictorySetResponsesFailClosed(t *testing.T) {

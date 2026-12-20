@@ -778,7 +778,7 @@ func TestListModelsOpenCodeDispatchIntersectsMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []core.ModelInfo{
-		{ID: "other/vision", Name: "Other Vision"},
+		{ID: "other/vision", Name: "Other Vision", Default: true},
 		{ID: "providera/attach", Name: "Provider A Attachment"},
 		{ID: "providera/cap-array", Name: "Provider A Capability Array"},
 		{ID: "providera/cap-object", Name: "Provider A Capability Object"},
@@ -816,6 +816,40 @@ func TestListModelsOpenCodeDispatchIntersectsMetadata(t *testing.T) {
 		assertOpenCodeEnv(t, rec, "")
 	}
 	assertPrivateRootRemoved(t, recs[0])
+}
+
+func TestOrderedOpenCodeVisionModelsPrefersProvenMuseAndMarksOneDefault(t *testing.T) {
+	input := []core.ModelInfo{
+		{ID: "z-provider/vision", Name: "Z Vision", Default: true},
+		{ID: openCodeProvenVisionModel, Name: "Muse"},
+		{ID: "a-provider/vision", Name: "A Vision", Default: true},
+	}
+	got := orderedOpenCodeVisionModels(input)
+	want := []core.ModelInfo{
+		{ID: openCodeProvenVisionModel, Name: "Muse", Default: true},
+		{ID: "z-provider/vision", Name: "Z Vision"},
+		{ID: "a-provider/vision", Name: "A Vision"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordered models = %#v, want %#v", got, want)
+	}
+	defaults := 0
+	for _, model := range got {
+		if model.Default {
+			defaults++
+		}
+	}
+	if defaults != 1 {
+		t.Fatalf("Default entries = %d, want exactly 1", defaults)
+	}
+	if input[0].ID != "z-provider/vision" || input[1].ID != openCodeProvenVisionModel || !input[0].Default {
+		t.Errorf("input catalog was mutated: %#v", input)
+	}
+
+	withoutMuse := orderedOpenCodeVisionModels([]core.ModelInfo{{ID: "z/vision", Default: true}, {ID: "a/vision"}})
+	if !reflect.DeepEqual(withoutMuse, []core.ModelInfo{{ID: "z/vision", Default: true}, {ID: "a/vision"}}) {
+		t.Errorf("ordering without Muse = %#v, want original order with only the first Default", withoutMuse)
+	}
 }
 
 func TestListModelsOpenCodeSourceDBOverride(t *testing.T) {

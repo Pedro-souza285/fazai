@@ -244,6 +244,35 @@ func (f *openCodeTestFixture) options() Options {
 	}
 }
 
+// openCodeTestCatalog is the fake-only catalog resolver for launch preparation. Its default
+// deliberately lists the proven Muse after another vision model so production ordering logic must
+// move it first; no test resolver performs process or network I/O.
+func openCodeTestCatalog(t *testing.T, ids ...string) openCodeCatalogResolver {
+	t.Helper()
+	if len(ids) == 0 {
+		ids = []string{"anthropic/claude-sonnet-4-5", openCodeProvenVisionModel}
+	}
+	return func(ctx context.Context, kind core.AgentKind, deps catalogDeps) ([]core.ModelInfo, error) {
+		if kind != core.AgentOpenCode {
+			t.Errorf("catalog kind = %q, want %q", kind, core.AgentOpenCode)
+		}
+		if deps.opencodeExe == "" {
+			t.Error("catalog resolver did not receive the resolved OpenCode executable")
+		}
+		if deps.env == nil {
+			t.Error("catalog resolver received nil env, losing an explicit empty base environment")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		models := make([]core.ModelInfo, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, core.ModelInfo{ID: id, Name: id})
+		}
+		return models, nil
+	}
+}
+
 type openCodeRecordedCall struct {
 	argv      []string
 	env       []string
@@ -577,7 +606,7 @@ func TestPrepareOpenCodeLaunchSuccess(t *testing.T) {
 	// would add a fifth call and fail the call-count assertion below.
 	state.sourceDB = f.sourceDB
 	state.sourceListPayload = testOpenCodeSourceOtherUsable
-	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), state.run(t))
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), state.run(t), openCodeTestCatalog(t))
 	if err != nil {
 		t.Fatalf("prepareOpenCodeLaunch: %v", err)
 	}
@@ -1066,65 +1095,382 @@ func TestOpenCodeSessionConfigAuthorizationMatrix(t *testing.T) {
 	}
 }
 
-func TestPrepareOpenCodeLaunchWithoutSelectedProvider(t *testing.T) {
+func TestPrepareOpenCodeLaunchEmptyModelSelectsCatalogDefault(t *testing.T) {
 	f := newOpenCodeTestFixture(t)
 	state := newOpenCodeRunnerState()
 	state.sourceDB = f.sourceDB
-	state.sourceListPayload = testOpenCodeVisibleSourceList
 	opts := f.options()
 	opts.Model = ""
-	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	catalog := openCodeTestCatalog(t, "anthropic/claude-sonnet-4-5")
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), catalog)
 	if err != nil {
 		t.Fatalf("prepareOpenCodeLaunch with empty model and frozen effort: %v", err)
 	}
 	t.Cleanup(func() { _ = spec.cleanup() })
+	if spec.model != "anthropic/claude-sonnet-4-5" {
+		t.Errorf("spec model = %q, want selected catalog default", spec.model)
+	}
 	if spec.effort != "high" {
 		t.Errorf("effort = %q, want high retained for ACP validation", spec.effort)
 	}
-	wantExport := []string{f.exePath, "auth", "export", "--standalone", "--log-level", "none"}
-	if !reflect.DeepEqual(state.calls[2].argv, wantExport) {
-		t.Errorf("export argv = %#v, want unscoped %#v", state.calls[2].argv, wantExport)
+	if len(state.calls) != 4 {
+		t.Fatalf("calls = %d, want version/export/import/private list", len(state.calls))
+	}
+	wantExport := []string{f.exePath, "auth", "export", "anthropic", "--standalone", "--log-level", "none"}
+	if !reflect.DeepEqual(state.calls[1].argv, wantExport) {
+		t.Errorf("export argv = %#v, want scoped selected provider %#v", state.calls[1].argv, wantExport)
 	}
 	var imported []struct {
+		ID            string `json:"id"`
 		IntegrationID string `json:"integrationID"`
 	}
-	if err := json.Unmarshal(state.calls[3].stdinCopy, &imported); err != nil {
+	if err := json.Unmarshal(state.calls[2].stdinCopy, &imported); err != nil {
 		t.Fatal(err)
 	}
-	if len(imported) != 3 {
-		t.Fatalf("unscoped imported stored credentials = %d, want 3", len(imported))
+	if len(imported) != 2 || imported[0].ID != "cred_oauth" || imported[1].ID != "cred_plan" {
+		t.Fatalf("default-selected import credentials = %#v, want only scoped anthropic key/oauth credentials", imported)
+	}
+	for _, entry := range imported {
+		if entry.IntegrationID != "anthropic" {
+			t.Errorf("default-selected import contains unscoped integration %q", entry.IntegrationID)
+		}
 	}
 	_, cfg, _ := readOpenCodeSessionConfig(t, filepath.Dir(spec.cwd))
-	if cfg.Model != "" {
-		t.Errorf("config model = %q, want empty CLI default", cfg.Model)
+	if cfg.Model != "anthropic/claude-sonnet-4-5" {
+		t.Errorf("config model = %q, want selected catalog default", cfg.Model)
 	}
-	for _, policy := range cfg.Policies {
-		if policy.Action == "provider.use" || policy.Action == "integration.use" {
-			t.Errorf("unscoped config has provider policy %#v", policy)
-		}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "anthropic"); got != "allow" {
+		t.Errorf("selected provider.use = %q, want allow", got)
+	}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "openai"); got != "deny" {
+		t.Errorf("unselected provider.use = %q, want deny", got)
+	}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", "anthropic"); got != "allow" {
+		t.Errorf("selected integration.use = %q, want allow", got)
 	}
 	root := filepath.Dir(spec.cwd)
 	importPolicies := readOpenCodeAuthPolicies(t, filepath.Join(root, "auth-import-config", "opencode.json"))
 	if got := openCodeManagedPolicyForTest(importPolicies, "integration.connect", "anthropic"); got != "allow" {
 		t.Errorf("anthropic import connect = %q, want allow", got)
 	}
-	if got := openCodeManagedPolicyForTest(importPolicies, "integration.connect", "openai"); got != "allow" {
-		t.Errorf("openai import connect = %q, want allow", got)
-	}
-	if got := openCodeManagedPolicyForTest(importPolicies, "integration.connect", "unselected"); got != "deny" {
+	if got := openCodeManagedPolicyForTest(importPolicies, "integration.connect", "openai"); got != "deny" {
 		t.Errorf("unselected import connect = %q, want deny", got)
 	}
 	allows := 0
 	for _, policy := range importPolicies {
 		if policy.Action == "integration.connect" && policy.Effect == "allow" {
 			allows++
-			if policy.Resource != "anthropic" && policy.Resource != "openai" {
+			if policy.Resource != "anthropic" {
 				t.Errorf("unexpected import connect allow resource %q", policy.Resource)
 			}
 		}
 	}
-	if allows != 2 {
-		t.Errorf("import connect allows = %d, want exactly anthropic and openai", allows)
+	if allows != 1 {
+		t.Errorf("import connect allows = %d, want exactly the selected provider integration", allows)
+	}
+}
+
+func TestSelectOpenCodeLaunchModelExplicitVariantAndCatalogMembership(t *testing.T) {
+	catalog := []core.ModelInfo{{ID: "anthropic/claude-sonnet-4-5", Name: "Sonnet"}}
+	selection, err := selectOpenCodeLaunchModel("anthropic/claude-sonnet-4-5#fast", "", catalog)
+	if err != nil {
+		t.Fatalf("explicit catalog base with variant rejected: %v", err)
+	}
+	if selection.full != "anthropic/claude-sonnet-4-5#fast" || selection.provider != "anthropic" || selection.base != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("selection = %+v, want exact full variant plus provider/base", selection)
+	}
+
+	selection, err = selectOpenCodeLaunchModel("anthropic/claude-sonnet-4-5", "", catalog)
+	if err != nil || selection.full != "anthropic/claude-sonnet-4-5" {
+		t.Fatalf("explicit exact catalog selection = %+v, %v", selection, err)
+	}
+
+	_, err = selectOpenCodeLaunchModel("openai/gpt-5#fast", "", catalog)
+	if err == nil {
+		t.Fatal("absent explicit model accepted")
+	}
+	if !errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("absent explicit model err = %v, want ErrModelUnavailable", err)
+	}
+	var unavailable *ModelUnavailableError
+	if !errors.As(err, &unavailable) {
+		t.Fatalf("absent explicit model err = %v, want *ModelUnavailableError", err)
+	}
+	if unavailable.Model != "openai/gpt-5#fast" {
+		t.Errorf("ModelUnavailableError.Model = %q, want original full reference", unavailable.Model)
+	}
+	if !strings.Contains(err.Error(), "is not in the image-capable catalog") {
+		t.Errorf("absent catalog diagnostic = %q, want image-capable catalog wording", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "entitlement") || strings.Contains(err.Error(), "no stored OpenCode login") {
+		t.Errorf("catalog absence diagnostic is ambiguous with provider entitlement: %q", err)
+	}
+}
+
+func TestSelectOpenCodeLaunchModelFallbackContract(t *testing.T) {
+	catalog := []core.ModelInfo{
+		{ID: "one/shared", Name: "shared"},
+		{ID: "two/other", Name: "other"},
+	}
+	for _, tc := range []struct {
+		name     string
+		fallback string
+		want     string
+	}{
+		{name: "no rejected model chooses first", fallback: "", want: "one/shared"},
+		{name: "rejected base excludes every variant", fallback: "one/shared#fast", want: "two/other"},
+		{name: "rejected bare base excludes itself", fallback: "one/shared", want: "two/other"},
+		{name: "different rejected base keeps first candidate", fallback: "two/other#fast", want: "one/shared"},
+		{name: "unknown valid rejected base excludes nothing", fallback: "one/unknown", want: "one/shared"},
+		{name: "malformed shape excludes nothing", fallback: "one", want: "one/shared"},
+		{name: "malformed variant excludes nothing", fallback: "one/shared#x#y", want: "one/shared"},
+		{name: "unsafe provider shape excludes nothing", fallback: "evil*/shared", want: "one/shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection, err := selectOpenCodeLaunchModel("", tc.fallback, catalog)
+			if err != nil {
+				t.Fatalf("fallback selection: %v", err)
+			}
+			if selection.full != tc.want {
+				t.Errorf("fallback selection = %q, want %q", selection.full, tc.want)
+			}
+		})
+	}
+
+	_, err := selectOpenCodeLaunchModel("", "one/shared#fast", catalog[:1])
+	if err == nil || err.Error() != openCodeNoVisionModelMessage {
+		t.Fatalf("all-excluded err = %v, want exact %q", err, openCodeNoVisionModelMessage)
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Errorf("all-excluded ordinary error %v must not match ErrModelUnavailable", err)
+	}
+	_, err = selectOpenCodeLaunchModel("", "", nil)
+	if err == nil || err.Error() != openCodeNoVisionModelMessage {
+		t.Fatalf("empty catalog err = %v, want exact %q", err, openCodeNoVisionModelMessage)
+	}
+	_, err = selectOpenCodeLaunchModel("one/shared", "one/shared", catalog)
+	if err == nil || !strings.Contains(err.Error(), "requires an empty model selection") {
+		t.Fatalf("model/fallback conflict err = %v, want conflict rejection", err)
+	}
+}
+
+func TestPrepareOpenCodeLaunchExplicitVariantKeepsFullSpecModel(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	opts := f.options()
+	opts.Model = "anthropic/claude-sonnet-4-5#fast"
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
+	if err != nil {
+		t.Fatalf("prepareOpenCodeLaunch explicit variant: %v", err)
+	}
+	t.Cleanup(func() { _ = spec.cleanup() })
+	if spec.model != "anthropic/claude-sonnet-4-5#fast" {
+		t.Errorf("spec model = %q, want exact full requested variant", spec.model)
+	}
+	_, cfg, _ := readOpenCodeSessionConfig(t, filepath.Dir(spec.cwd))
+	if cfg.Model != "anthropic/claude-sonnet-4-5" {
+		t.Errorf("config model = %q, want verified catalog base without unverified variant", cfg.Model)
+	}
+}
+
+func TestPrepareOpenCodeLaunchFallbackSelectsDifferentVisionBase(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	opts := f.options()
+	opts.Model = ""
+	opts.OpenCodeFallbackFrom = "anthropic/claude-sonnet-4-5#fast"
+	catalog := openCodeTestCatalog(t, "anthropic/claude-sonnet-4-5", "openai/gpt-5")
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), catalog)
+	if err != nil {
+		t.Fatalf("prepareOpenCodeLaunch fallback: %v", err)
+	}
+	t.Cleanup(func() { _ = spec.cleanup() })
+	if spec.model != "openai/gpt-5" {
+		t.Errorf("fallback spec model = %q, want first different vision base", spec.model)
+	}
+	wantExport := []string{f.exePath, "auth", "export", "openai", "--standalone", "--log-level", "none"}
+	gotExport := []string{"<missing>"}
+	if len(state.calls) >= 2 {
+		gotExport = state.calls[1].argv
+	}
+	if !reflect.DeepEqual(gotExport, wantExport) {
+		t.Fatalf("fallback export argv = %#v, want scoped alternative provider %#v", gotExport, wantExport)
+	}
+}
+
+func TestPrepareOpenCodeLaunchCatalogSelectionFailuresBeforeAnyEffect(t *testing.T) {
+	staticCatalog := func(ids ...string) openCodeCatalogResolver {
+		return func(context.Context, core.AgentKind, catalogDeps) ([]core.ModelInfo, error) {
+			models := make([]core.ModelInfo, 0, len(ids))
+			for _, id := range ids {
+				models = append(models, core.ModelInfo{ID: id, Name: id})
+			}
+			return models, nil
+		}
+	}
+	genericCause := errors.New("catalog backend unavailable")
+	groupCause := errors.Join(errors.New("catalog process failed"), &tools.GroupKillError{Err: errors.New("kill failed")})
+	for _, tc := range []struct {
+		name        string
+		model       string
+		fallback    string
+		catalog     openCodeCatalogResolver
+		want        string
+		exact       bool
+		typedModel  bool
+		typedCheck  func(error) bool
+		ordinaryErr bool
+	}{
+		{
+			name:       "explicit model absent from image catalog",
+			model:      "openai/gpt-5#fast",
+			catalog:    staticCatalog("anthropic/claude-sonnet-4-5"),
+			want:       "is not in the image-capable catalog",
+			typedModel: true,
+		},
+		{
+			name:        "empty positive vision catalog",
+			catalog:     staticCatalog(),
+			want:        openCodeNoVisionModelMessage,
+			exact:       true,
+			ordinaryErr: true,
+		},
+		{
+			name:        "fallback excludes every positive vision base",
+			fallback:    "anthropic/claude-sonnet-4-5#fast",
+			catalog:     staticCatalog("anthropic/claude-sonnet-4-5"),
+			want:        openCodeNoVisionModelMessage,
+			exact:       true,
+			ordinaryErr: true,
+		},
+		{
+			name:    "generic catalog failure preserves identity",
+			catalog: func(context.Context, core.AgentKind, catalogDeps) ([]core.ModelInfo, error) { return nil, genericCause },
+			want:    genericCause.Error(),
+			typedCheck: func(err error) bool {
+				return err == genericCause
+			},
+			ordinaryErr: true,
+		},
+		{
+			name: "catalog cancellation preserves typed identity",
+			catalog: func(context.Context, core.AgentKind, catalogDeps) ([]core.ModelInfo, error) {
+				return nil, errors.Join(context.Canceled, errors.New("catalog canceled"))
+			},
+			want: "catalog canceled",
+			typedCheck: func(err error) bool {
+				return errors.Is(err, context.Canceled)
+			},
+			ordinaryErr: true,
+		},
+		{
+			name:    "catalog group kill preserves typed identity",
+			catalog: func(context.Context, core.AgentKind, catalogDeps) ([]core.ModelInfo, error) { return nil, groupCause },
+			want:    "catalog process failed",
+			typedCheck: func(err error) bool {
+				var killErr *tools.GroupKillError
+				return errors.As(err, &killErr)
+			},
+			ordinaryErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpenCodeTestFixture(t)
+			state := newOpenCodeRunnerState()
+			opts := f.options()
+			opts.Model = tc.model
+			opts.OpenCodeFallbackFrom = tc.fallback
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), tc.catalog)
+			if err == nil {
+				t.Fatal("prepare succeeded, want catalog selection failure")
+			}
+			if tc.exact && err.Error() != tc.want {
+				t.Errorf("err = %q, want exact %q", err, tc.want)
+			}
+			if !tc.exact && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %q, want %q", err, tc.want)
+			}
+			if tc.typedModel && !errors.Is(err, ErrModelUnavailable) {
+				t.Errorf("err = %v, want ErrModelUnavailable", err)
+			}
+			if tc.ordinaryErr && errors.Is(err, ErrModelUnavailable) && !tc.typedModel {
+				t.Errorf("ordinary catalog failure %v must not match ErrModelUnavailable", err)
+			}
+			if tc.typedCheck != nil && !tc.typedCheck(err) {
+				t.Errorf("err = %v, want original catalog error identity", err)
+			}
+			if len(state.calls) != 0 {
+				t.Errorf("process calls = %d, want zero before catalog selection succeeds", len(state.calls))
+			}
+			requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+			if sourceAfter, readErr := os.ReadFile(f.sourceDB); readErr != nil || string(sourceAfter) != "original-login-db-marker" {
+				t.Errorf("catalog failure changed source DB: %q, %v", sourceAfter, readErr)
+			}
+		})
+	}
+}
+
+func TestPrepareOpenCodeLaunchCatalogLateCancelBeforeAnyEffect(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	ctx, cancel := context.WithCancel(context.Background())
+	catalog := func(ctx context.Context, kind core.AgentKind, deps catalogDeps) ([]core.ModelInfo, error) {
+		cancel()
+		return []core.ModelInfo{{ID: "anthropic/claude-sonnet-4-5", Name: "Sonnet"}}, nil
+	}
+	_, err := prepareOpenCodeLaunchWithCatalog(ctx, f.options(), state.run(t), catalog)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context cancellation after catalog response", err)
+	}
+	if len(state.calls) != 0 {
+		t.Errorf("process calls = %d, want zero after late cancellation", len(state.calls))
+	}
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+}
+
+func TestPrepareOpenCodeLaunchCatalogReceivesResolvedExecutableAndExactEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{name: "copied custom env", env: []string{"PATH=/custom-bin", "XDG_RUNTIME_DIR=/ignored"}},
+		{name: "explicit empty env", env: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpenCodeTestFixture(t)
+			state := newOpenCodeRunnerState()
+			stop := errors.New("stop after catalog dependency capture")
+			var gotExe string
+			var gotEnv []string
+			gotKind := core.AgentKind("")
+			catalog := func(ctx context.Context, kind core.AgentKind, deps catalogDeps) ([]core.ModelInfo, error) {
+				gotExe = deps.opencodeExe
+				gotEnv = deps.env
+				gotKind = kind
+				return nil, stop
+			}
+			opts := f.options()
+			opts.Env = tc.env
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), catalog)
+			if err != stop {
+				t.Fatalf("err = %v, want sentinel catalog stop", err)
+			}
+			if gotKind != core.AgentOpenCode {
+				t.Errorf("catalog kind = %q, want %q", gotKind, core.AgentOpenCode)
+			}
+			if gotExe != f.exePath {
+				t.Errorf("catalog executable = %q, want exactly resolved %q", gotExe, f.exePath)
+			}
+			if gotEnv == nil {
+				t.Fatal("catalog env is nil, losing an explicit empty environment")
+			}
+			if !reflect.DeepEqual(gotEnv, tc.env) {
+				t.Errorf("catalog env = %#v, want exact base environment %#v", gotEnv, tc.env)
+			}
+			if len(state.calls) != 0 {
+				t.Errorf("process calls = %d, want zero for sentinel catalog failure", len(state.calls))
+			}
+		})
 	}
 }
 
@@ -1176,16 +1522,19 @@ func testOpenCodeExportWithDuplicate(t *testing.T, payload, id string) string {
 	return string(out)
 }
 
-func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
+func TestPrepareOpenCodeLaunchDefaultMuseRealV25AuthShape(t *testing.T) {
 	f := newOpenCodeTestFixture(t)
 	state := testOpenCodeModellessState(t, f)
 	opts := f.options()
 	opts.Model = ""
-	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 	if err != nil {
-		t.Fatalf("prepareOpenCodeLaunch modelless real v2.5 auth shape: %v", err)
+		t.Fatalf("prepareOpenCodeLaunch default Muse real v2.5 auth shape: %v", err)
 	}
 	t.Cleanup(func() { _ = spec.cleanup() })
+	if spec.model != openCodeProvenVisionModel {
+		t.Errorf("spec model = %q, want proven Muse default %q", spec.model, openCodeProvenVisionModel)
+	}
 
 	if len(state.calls) != 5 {
 		t.Fatalf("calls = %d, want version/source list/export/import/private list", len(state.calls))
@@ -1193,7 +1542,7 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 	for i, want := range [][]string{
 		{f.exePath, "--version"},
 		{f.exePath, "auth", "list", "--format", "json", "--standalone", "--log-level", "none"},
-		{f.exePath, "auth", "export", "--standalone", "--log-level", "none"},
+		{f.exePath, "auth", "export", "opencode", "--standalone", "--log-level", "none"},
 		{f.exePath, "auth", "import", "--standalone", "--log-level", "none"},
 		{f.exePath, "auth", "list", "--format", "json", "--standalone", "--log-level", "none"},
 	} {
@@ -1213,14 +1562,12 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 	if err := json.Unmarshal(state.calls[3].stdinCopy, &imported); err != nil {
 		t.Fatalf("import stdin is not credential JSON: %v", err)
 	}
-	wantIDs := []string{"cred_opencode_suprema", "cred_openai_default", "cred_zai_default", "cred_opencode_default"}
+	wantIDs := []string{"cred_opencode_suprema", "cred_opencode_default"}
 	if len(imported) != len(wantIDs) {
-		t.Fatalf("imported credential count = %d, want visible stored count %d", len(imported), len(wantIDs))
+		t.Fatalf("imported credential count = %d, want scoped Console stored count %d", len(imported), len(wantIDs))
 	}
 	wantActive := map[string]bool{
 		"cred_opencode_suprema": false,
-		"cred_openai_default":   true,
-		"cred_zai_default":      true,
 		"cred_opencode_default": true,
 	}
 	for i, entry := range imported {
@@ -1230,11 +1577,11 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 		if entry.Active != wantActive[entry.ID] {
 			t.Errorf("imported credential %q active = %v, want exported selection preserved", entry.ID, entry.Active)
 		}
-		if entry.ID == "cred_stale_unregistered" || entry.IntegrationID == "retired-provider" {
-			t.Errorf("unregistered stale credential reached import stdin")
+		if entry.IntegrationID != "opencode" {
+			t.Errorf("imported credential %q integration = %q, want scoped Console integration", entry.ID, entry.IntegrationID)
 		}
 	}
-	checkNoSecrets(t, "modelless import stdin", string(state.calls[3].stdinCopy), testOpenCodeStaleKeySecret)
+	checkNoSecrets(t, "default Muse import stdin", string(state.calls[3].stdinCopy), testOpenCodeStaleKeySecret)
 	requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
 	requireZeroed(t, "auth export stdout", state.exportLive)
 	requireZeroed(t, "auth import stdin", state.calls[3].stdinLive)
@@ -1246,16 +1593,28 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 			allowed[policy.Resource] = true
 		}
 	}
-	for _, id := range []string{"openai", "opencode", "zai-coding-plan"} {
-		if !allowed[id] {
-			t.Errorf("visible integration %q has no exact import connect allow", id)
-		}
+	if !allowed["opencode"] {
+		t.Errorf("selected Console integration has no exact import connect allow")
 	}
-	if len(allowed) != 3 {
-		t.Errorf("import connect allow identities = %#v, want exactly openai/opencode/zai-coding-plan", allowed)
+	if len(allowed) != 1 {
+		t.Errorf("import connect allow identities = %#v, want exactly the scoped Console integration", allowed)
 	}
 	if allowed["retired-provider"] {
 		t.Errorf("unregistered stale integration received an import connect allow")
+	}
+
+	_, cfg, _ := readOpenCodeSessionConfig(t, filepath.Dir(spec.cwd))
+	if cfg.Model != openCodeProvenVisionModel {
+		t.Errorf("config model = %q, want proven Muse default %q", cfg.Model, openCodeProvenVisionModel)
+	}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "opencode-go"); got != "allow" {
+		t.Errorf("selected provider.use = %q, want allow", got)
+	}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "provider.use", "opencode"); got != "deny" {
+		t.Errorf("credential integration as provider.use = %q, want deny", got)
+	}
+	if got := openCodeManagedPolicyForTest(cfg.Policies, "integration.use", "opencode"); got != "allow" {
+		t.Errorf("resolved integration.use = %q, want allow", got)
 	}
 
 	var privateList []struct {
@@ -1276,6 +1635,9 @@ func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
 		}
 		if integration.ID == "opencode-go" || integration.ID == "kimi-code-plan-global" || integration.ID == "kimi-code-plan-cn" {
 			t.Errorf("env-only integration %q appeared in the stored-only private auth list", integration.ID)
+		}
+		if integration.ID == "openai" || integration.ID == "zai-coding-plan" || integration.ID == "retired-provider" {
+			t.Errorf("unscoped integration %q appeared in the scoped private auth list", integration.ID)
 		}
 		for _, connection := range integration.Connections {
 			if connection.Type == "env" {
@@ -1349,7 +1711,7 @@ func TestPrepareOpenCodeLaunchOpenCodeGoScopesCredentialIntegration(t *testing.T
 			state.exportPayload = tc.exportPayload
 			opts := f.options()
 			opts.Model = "opencode-go/muse-ember-1.1"
-			spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 			if err != nil {
 				t.Fatalf("prepareOpenCodeLaunch opencode-go: %v", err)
 			}
@@ -1442,7 +1804,7 @@ func TestPrepareOpenCodeLaunchOpenCodeGoEnvOnlyHasNoStoredLoginTyped(t *testing.
 	state.exportPayload = `[{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}]`
 	opts := f.options()
 	opts.Model = "opencode-go/muse-ember-1.1"
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 	if err == nil {
 		t.Fatal("prepare succeeded, want typed missing-credential error")
 	}
@@ -1489,7 +1851,7 @@ func TestPrepareOpenCodeLaunchOpenCodeGoMalformedSourceListStaysOrdinary(t *test
 	state.sourceListPayload = `[{"id":"opencode-go"`
 	opts := f.options()
 	opts.Model = "opencode-go/muse-ember-1.1"
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 	if err == nil || !strings.Contains(err.Error(), "auth list") {
 		t.Fatalf("err = %v, want malformed source auth list failure", err)
 	}
@@ -1514,7 +1876,7 @@ func TestPrepareOpenCodeLaunchOpenCodeGoRejectsUnrelatedExportWithoutFallback(t 
 	state.exportPayload = `[{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}]`
 	opts := f.options()
 	opts.Model = "opencode-go/muse-ember-1.1"
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 	if err == nil || !strings.Contains(err.Error(), "does not match source auth metadata") {
 		t.Fatalf("err = %v, want source/export metadata mismatch", err)
 	}
@@ -1567,7 +1929,7 @@ func TestPrepareOpenCodeLaunchOpenCodeGoSourceListTypedFailures(t *testing.T) {
 			}
 			opts := f.options()
 			opts.Model = "opencode-go/muse-ember-1.1"
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, run)
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, run, openCodeTestCatalog(t))
 			if err == nil {
 				t.Fatal("prepare succeeded, want source list failure")
 			}
@@ -1601,7 +1963,7 @@ func TestPrepareOpenCodeLaunchModellessSourceListFailureDoesNotExport(t *testing
 	state.sourceListResult = &tools.CmdResult{Stdout: stdout, Stderr: stderr, ExitCode: 7}
 	opts := f.options()
 	opts.Model = ""
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 	if err == nil || !strings.Contains(err.Error(), "source auth list failed with exit status 7") {
 		t.Fatalf("err = %v, want source auth list failure", err)
 	}
@@ -1626,13 +1988,13 @@ func TestPrepareOpenCodeLaunchModellessRejectsSourceExportIdentityMismatch(t *te
 		{
 			name: "visible credential missing from export",
 			payload: testOpenCodeExportWithout(t,
-				testOpenCodeExportWithout(t, testOpenCodeModellessExportPayload, "cred_stale_unregistered"), "cred_zai_default"),
+				testOpenCodeModellessExportPayload, "cred_opencode_default"),
 			want: "does not match source auth metadata",
 		},
 		{
 			name: "visible credential duplicated in export",
 			payload: testOpenCodeExportWithDuplicate(t,
-				testOpenCodeExportWithout(t, testOpenCodeModellessExportPayload, "cred_stale_unregistered"), "cred_zai_default"),
+				testOpenCodeModellessExportPayload, "cred_opencode_default"),
 			want: "duplicate credential",
 		},
 	} {
@@ -1642,7 +2004,7 @@ func TestPrepareOpenCodeLaunchModellessRejectsSourceExportIdentityMismatch(t *te
 			state.exportPayload = tc.payload
 			opts := f.options()
 			opts.Model = ""
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
@@ -1698,7 +2060,7 @@ func TestPrepareOpenCodeLaunchLocksBeforeAuthAndReleasesAfterCleanup(t *testing.
 		calls++
 		return baseRun(ctx, c)
 	}
-	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+	spec, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), run, openCodeTestCatalog(t))
 	if err != nil {
 		t.Fatalf("prepareOpenCodeLaunch: %v", err)
 	}
@@ -1847,7 +2209,7 @@ func TestPrepareOpenCodeLaunchFailureCleanupAndSanitizedErrors(t *testing.T) {
 			f := newOpenCodeTestFixture(t)
 			state := newOpenCodeRunnerState()
 			tc.setup(state)
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), state.run(t))
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), state.run(t), openCodeTestCatalog(t))
 			if err == nil {
 				t.Fatalf("prepare succeeded, want failure containing %q", tc.want)
 			}
@@ -1892,7 +2254,7 @@ func TestPrepareOpenCodeLaunchInvalidModelShapeIsTypedUnavailable(t *testing.T) 
 			state := newOpenCodeRunnerState()
 			opts := f.options()
 			opts.Model = tc.model
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 			if err == nil {
 				t.Fatalf("invalid model %q was accepted", tc.model)
 			}
@@ -1995,7 +2357,7 @@ func TestPrepareOpenCodeLaunchAbsentProviderModelIsTypedUnavailable(t *testing.T
 			state.sourceDB = f.sourceDB
 			tc.setup(state)
 			opts := f.options()
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 			if err == nil {
 				t.Fatalf("prepare succeeded, want typed missing-provider error")
 			}
@@ -2059,7 +2421,7 @@ func TestPrepareOpenCodeLaunchCleanupFailureDisablesModelFallback(t *testing.T) 
 	}
 	t.Cleanup(restore)
 
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), run, openCodeTestCatalog(t))
 	if err == nil {
 		t.Fatal("prepare succeeded, want missing-provider error with cleanup failure")
 	}
@@ -2120,7 +2482,7 @@ func TestPrepareOpenCodeLaunchAbsentProviderOrdinaryFailures(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(state)
 			}
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), state.run(t))
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), state.run(t), openCodeTestCatalog(t))
 			if err == nil || err.Error() != "agent: OpenCode auth export failed with exit status 5" {
 				t.Fatalf("err = %v, want original generic export failure", err)
 			}
@@ -2179,7 +2541,7 @@ func TestPrepareOpenCodeLaunchAbsentProviderOrdinaryFailures(t *testing.T) {
 				}
 				return res, err
 			}
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), run, openCodeTestCatalog(t))
 			if err == nil || !strings.Contains(err.Error(), "agent: OpenCode auth export failed with exit status 5") {
 				t.Fatalf("err = %v, want original export failure preserved", err)
 			}
@@ -2248,7 +2610,7 @@ func TestPrepareOpenCodeLaunchAbsentProviderSkipsSourceListOnTypedFailures(t *te
 				}
 				return res, err
 			}
-			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+			_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), run, openCodeTestCatalog(t))
 			if err == nil {
 				t.Fatalf("prepare succeeded, want export failure")
 			}
@@ -2274,27 +2636,6 @@ func TestPrepareOpenCodeLaunchAbsentProviderSkipsSourceListOnTypedFailures(t *te
 	}
 }
 
-func TestPrepareOpenCodeLaunchRejectsUnsafeImportIntegration(t *testing.T) {
-	f := newOpenCodeTestFixture(t)
-	state := newOpenCodeRunnerState()
-	state.exportPayload = strings.Replace(testOpenCodeExportPayload, `"integrationID": "openai"`, `"integrationID": "evil*"`, 1)
-	state.sourceDB = f.sourceDB
-	state.sourceListPayload = strings.Replace(testOpenCodeVisibleSourceList, `"id":"openai"`, `"id":"evil*"`, 1)
-	opts := f.options()
-	opts.Model = ""
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
-	if err == nil || !strings.Contains(err.Error(), "cannot be safely isolated") {
-		t.Fatalf("err = %v, want unsafe integration rejection", err)
-	}
-	if len(state.calls) != 3 {
-		t.Errorf("calls = %d, want version/source list/export only; import must not start", len(state.calls))
-	}
-	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
-	if sourceAfter, readErr := os.ReadFile(f.sourceDB); readErr != nil || string(sourceAfter) != "original-login-db-marker" {
-		t.Errorf("unsafe import changed source DB: %q, %v", sourceAfter, readErr)
-	}
-}
-
 func TestPrepareOpenCodeLaunchReportsCleanupFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores permission-based cleanup failure")
@@ -2317,7 +2658,7 @@ func TestPrepareOpenCodeLaunchReportsCleanupFailure(t *testing.T) {
 		}
 		return res, err
 	}
-	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+	_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), run, openCodeTestCatalog(t))
 	if err == nil {
 		t.Fatalf("prepare succeeded, want auth list verification failure")
 	}
@@ -2346,7 +2687,7 @@ func TestPrepareOpenCodeLaunchRejectsMissingSourceAndRuntimeFallback(t *testing.
 			t.Fatal(err)
 		}
 		state := newOpenCodeRunnerState()
-		_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), state.run(t))
+		_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), f.options(), state.run(t), openCodeTestCatalog(t))
 		if err == nil || !strings.Contains(err.Error(), "isn't logged in") {
 			t.Fatalf("err = %v, want not logged in", err)
 		}
@@ -2363,7 +2704,7 @@ func TestPrepareOpenCodeLaunchRejectsMissingSourceAndRuntimeFallback(t *testing.
 		opts := f.options()
 		opts.Env = append(opts.Env, "OPENCODE_DB=:memory:")
 		state := newOpenCodeRunnerState()
-		_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+		_, err := prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 		if err == nil || !strings.Contains(err.Error(), "isn't logged in") {
 			t.Fatalf("err = %v, want not logged in", err)
 		}
@@ -2388,7 +2729,7 @@ func TestPrepareOpenCodeLaunchRejectsMissingSourceAndRuntimeFallback(t *testing.
 		opts := f.options()
 		opts.Env = replaceEnv(opts.Env, "XDG_RUNTIME_DIR", bad)
 		state := newOpenCodeRunnerState()
-		_, err = prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+		_, err = prepareOpenCodeLaunchWithCatalog(context.Background(), opts, state.run(t), openCodeTestCatalog(t))
 		if err == nil || !strings.Contains(err.Error(), "tmpfs") {
 			t.Fatalf("err = %v, want tmpfs rejection", err)
 		}
