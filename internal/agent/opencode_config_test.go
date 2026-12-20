@@ -714,13 +714,13 @@ func TestPrepareOpenCodeLaunchSuccess(t *testing.T) {
 	if !reflect.DeepEqual(fazaiAgent.Permissions, wantPermission) {
 		t.Errorf("fazai agent permissions = %#v", fazaiAgent.Permissions)
 	}
-	for _, name := range []string{"build", "general", "explore"} {
+	// v2.5's built-in visible primary agents are exactly build and plan: agent.ts makes build
+	// primary, makes compaction/title/summary primary but hidden, and makes general/explore
+	// subagents; plan.ts makes plan primary and does not hide it. External plugins are absent.
+	for _, name := range []string{"build", "general", "explore", "plan"} {
 		if agent, ok := cfg.Agents[name]; !ok || !agent.Hidden {
 			t.Errorf("built-in agent %q hidden = %v, present %v", name, agent.Hidden, ok)
 		}
-	}
-	if _, ok := cfg.Agents["plan"]; ok {
-		t.Errorf("session config invented a plan agent")
 	}
 	if len(cfg.MCP.Servers) != 1 {
 		t.Fatalf("mcp servers = %d, want exactly fazai", len(cfg.MCP.Servers))
@@ -1405,6 +1405,63 @@ func TestPrepareOpenCodeLaunchAbsentProviderModelIsTypedUnavailable(t *testing.T
 			}
 		})
 	}
+}
+
+func TestPrepareOpenCodeLaunchCleanupFailureDisablesModelFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can traverse the chmodded cleanup victim")
+	}
+	f := newOpenCodeTestFixture(t)
+	state := newOpenCodeRunnerState()
+	state.sourceDB = f.sourceDB
+	state.exportResult = &tools.CmdResult{ExitCode: 5}
+	state.sourceListPayload = testOpenCodeSourceOtherUsable
+	baseRun := state.run(t)
+	var root string
+	run := func(ctx context.Context, c tools.Cmd) (tools.CmdResult, error) {
+		if len(c.Argv) >= 3 && c.Argv[1] == "auth" && c.Argv[2] == "list" && parseEnv(t, c.Env)["OPENCODE_DB"] == f.sourceDB {
+			root = filepath.Dir(c.Dir)
+			victim := filepath.Join(root, "config")
+			if err := os.Chmod(victim, 0); err != nil {
+				t.Fatalf("chmod cleanup victim: %v", err)
+			}
+		}
+		return baseRun(ctx, c)
+	}
+	restore := func() {
+		if root == "" {
+			return
+		}
+		_ = os.Chmod(filepath.Join(root, "config"), 0o700)
+		_ = os.RemoveAll(root)
+	}
+	t.Cleanup(restore)
+
+	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), f.options(), run)
+	if err == nil {
+		t.Fatal("prepare succeeded, want missing-provider error with cleanup failure")
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("unproven prepare cleanup still permits stale-model fallback: %v", err)
+	}
+	var unavailable *ModelUnavailableError
+	if errors.As(err, &unavailable) {
+		t.Fatalf("unproven prepare cleanup retains typed model unavailable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "OpenCode model provider isn't available") {
+		t.Fatalf("prepare error lost safe missing-provider diagnostic: %v", err)
+	}
+	if !strings.Contains(err.Error(), "clean up OpenCode private session") || !errors.Is(err, unix.EACCES) {
+		t.Fatalf("prepare error hides cleanup failure identity or context: %v", err)
+	}
+	if root == "" {
+		t.Fatal("source probe did not expose the private root for the cleanup mutation")
+	}
+	if _, statErr := os.Lstat(root); statErr != nil {
+		t.Fatalf("cleanup mutation did not leave an unproven private root: %v", statErr)
+	}
+	restore()
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
 }
 
 func TestPrepareOpenCodeLaunchAbsentProviderOrdinaryFailures(t *testing.T) {

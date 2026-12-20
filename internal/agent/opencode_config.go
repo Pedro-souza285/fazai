@@ -135,7 +135,7 @@ func prepareOpenCodeLaunchWithProcess(ctx context.Context, opts Options, run ope
 	defer func() {
 		if !success {
 			if err := cleanup(); err != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("clean up OpenCode private session: %w", err))
+				retErr = joinModelRetryCleanupError(retErr, fmt.Errorf("clean up OpenCode private session: %w", err))
 			}
 		}
 	}()
@@ -439,6 +439,7 @@ func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, model, pro
 		"build":   map[string]any{"hidden": true},
 		"general": map[string]any{"hidden": true},
 		"explore": map[string]any{"hidden": true},
+		"plan":    map[string]any{"hidden": true},
 	}
 	cfg := map[string]any{
 		"$schema":       "https://opencode.ai/config.json",
