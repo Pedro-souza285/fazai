@@ -386,6 +386,85 @@ func catalogTimeoutDoer() catalogHTTPDoer {
 	})
 }
 
+type catalogBlockingBody struct {
+	ctx  context.Context
+	data string
+	fail bool
+	off  int
+}
+
+func (b *catalogBlockingBody) Read(p []byte) (int, error) {
+	<-b.ctx.Done()
+	if b.fail {
+		return 0, b.ctx.Err()
+	}
+	if b.off >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.off:])
+	b.off += n
+	return n, nil
+}
+
+func (b *catalogBlockingBody) Close() error { return nil }
+
+type catalogErrorBody struct{ err error }
+
+func (b catalogErrorBody) Read([]byte) (int, error) { return 0, b.err }
+func (b catalogErrorBody) Close() error             { return nil }
+
+type catalogTrackingBody struct{ closed atomic.Bool }
+
+func (b *catalogTrackingBody) Read([]byte) (int, error) { return 0, errors.New("unread body") }
+func (b *catalogTrackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+type scriptedCancelContext struct {
+	done        chan struct{}
+	nilErrCalls int32
+	calls       atomic.Int32
+	closed      atomic.Bool
+}
+
+func newScriptedCancelContext(nilErrCalls int32) *scriptedCancelContext {
+	return &scriptedCancelContext{done: make(chan struct{}), nilErrCalls: nilErrCalls}
+}
+
+func (c *scriptedCancelContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *scriptedCancelContext) Done() <-chan struct{}       { return c.done }
+func (c *scriptedCancelContext) Value(any) any               { return nil }
+
+func (c *scriptedCancelContext) Err() error {
+	if c.closed.Load() {
+		return context.Canceled
+	}
+	if c.calls.Add(1) <= c.nilErrCalls {
+		return nil
+	}
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.done)
+	}
+	return context.Canceled
+}
+
+func catalogResponseWithBody(status int, body io.ReadCloser) *http.Response {
+	resp := catalogHTTPResponse(status, "")
+	resp.Body = body
+	return resp
+}
+
+const openCodeMetadataOneVision = `{"providera":{"models":{"vision":{"name":"Provider A Vision","attachment":true}}}}`
+
+func metadataFastDeps(t *testing.T, doer catalogHTTPDoer) catalogDeps {
+	t.Helper()
+	deps := catalogTestDeps(t)
+	deps.httpDoer = doer
+	deps.httpTimeout = 30 * time.Millisecond
+	return deps
+}
+
 func TestListModelsClaudeAliases(t *testing.T) {
 	want := []core.ModelInfo{
 		{ID: "opus", Name: "Opus"},
@@ -681,14 +760,14 @@ func opencodeTestOutput() string {
 func TestListModelsOpenCodeDispatchIntersectsMetadata(t *testing.T) {
 	exe, recPath := writeOpenCodeCLI(t, "opencode v2.5.0\n", opencodeTestOutput(), "", 0)
 	metadata := catalogFixture(t, "models-dev.json")
-	var gotAuth, gotCookie, gotUA atomic.Value
+	var gotAuth, gotCookie, gotUA, gotURL atomic.Value
 	deps := catalogTestDeps(t)
 	deps.opencodeExe = exe
-	deps.metadataURL = "https://models.dev.test/api.json"
 	deps.httpDoer = catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
 		gotAuth.Store(req.Header.Get("Authorization"))
 		gotCookie.Store(req.Header.Get("Cookie"))
 		gotUA.Store(req.Header.Get("User-Agent"))
+		gotURL.Store(req.URL.String())
 		return catalogHTTPResponse(http.StatusOK, metadata), nil
 	})
 
@@ -713,6 +792,9 @@ func TestListModelsOpenCodeDispatchIntersectsMetadata(t *testing.T) {
 	}
 	if gotUA.Load() != "fazai" {
 		t.Errorf("metadata user agent = %q", gotUA.Load())
+	}
+	if url, _ := gotURL.Load().(string); url != modelsDevAPIURL {
+		t.Errorf("metadata URL = %q, want fixed public catalog %q", url, modelsDevAPIURL)
 	}
 
 	recs := readCatalogRecords(t, recPath)
@@ -803,6 +885,271 @@ func openCodeMetadataDoer(t *testing.T) catalogHTTPDoer {
 	return catalogDoerFunc(func(*http.Request) (*http.Response, error) {
 		return catalogHTTPResponse(http.StatusOK, catalogFixture(t, "models-dev.json")), nil
 	})
+}
+
+func TestOpenCodeMetadataDefaultHTTPTimeout(t *testing.T) {
+	if catalogHTTPTimeout <= 0 || catalogHTTPTimeout > 5*time.Second {
+		t.Fatalf("catalogHTTPTimeout = %s, want positive and no more than 5s", catalogHTTPTimeout)
+	}
+	deps := defaultCatalogDeps()
+	if deps.httpTimeout != catalogHTTPTimeout {
+		t.Errorf("default http timeout = %s, want %s", deps.httpTimeout, catalogHTTPTimeout)
+	}
+	client, ok := deps.httpDoer.(*http.Client)
+	if !ok {
+		t.Fatalf("default HTTP doer = %T, want *http.Client", deps.httpDoer)
+	}
+	if client.Timeout != catalogHTTPTimeout {
+		t.Errorf("default HTTP client timeout = %s, want %s", client.Timeout, catalogHTTPTimeout)
+	}
+}
+
+func TestFetchOpenCodeMetadataUsesFixedPublicGETWithoutUserData(t *testing.T) {
+	var gotReq *http.Request
+	deps := defaultCatalogDeps()
+	deps.httpDoer = catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		gotReq = req
+		return catalogHTTPResponse(http.StatusOK, openCodeMetadataOneVision), nil
+	})
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metadata) != 1 {
+		t.Fatalf("metadata providers = %#v", metadata)
+	}
+	if gotReq == nil {
+		t.Fatal("metadata doer did not receive a request")
+	}
+	if gotReq.Method != http.MethodGet {
+		t.Errorf("method = %q, want GET", gotReq.Method)
+	}
+	if gotReq.URL.String() != modelsDevAPIURL {
+		t.Errorf("URL = %q, want fixed public catalog %q", gotReq.URL.String(), modelsDevAPIURL)
+	}
+	if gotReq.URL.RawQuery != "" {
+		t.Errorf("metadata request query = %q, want empty", gotReq.URL.RawQuery)
+	}
+	if gotReq.Body != nil {
+		t.Errorf("metadata GET carried a body")
+	}
+	for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+		if value := gotReq.Header.Get(key); value != "" {
+			t.Errorf("metadata request carried %s: %q", key, value)
+		}
+	}
+	wantHeaders := map[string]string{"Accept": "application/json", "User-Agent": "fazai"}
+	if len(gotReq.Header) != len(wantHeaders) {
+		t.Errorf("metadata request headers = %#v, want exactly %#v", gotReq.Header, wantHeaders)
+	}
+	for key, want := range wantHeaders {
+		values := gotReq.Header.Values(key)
+		if len(values) != 1 || values[0] != want {
+			t.Errorf("%s header = %#v, want %q", key, values, want)
+		}
+	}
+}
+
+func TestFetchOpenCodeMetadataTimeout(t *testing.T) {
+	deps := metadataFastDeps(t, catalogTimeoutDoer())
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil on timeout", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout error = %v, want DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("timeout error = %q, want clear timeout text", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataClosesResponseWhenDoerReturnsError(t *testing.T) {
+	body := &catalogTrackingBody{}
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return catalogResponseWithBody(http.StatusOK, body), errors.New("transport failed")
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after doer error", metadata)
+	}
+	if err == nil {
+		t.Fatal("doer error succeeded")
+	}
+	if !body.closed.Load() {
+		t.Error("response body was not closed when doer returned response plus error")
+	}
+}
+
+func TestFetchOpenCodeMetadataTransportDeadlineIsTyped(t *testing.T) {
+	secret := "transport-secret-userinfo"
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("transport private detail %s: %w", secret, context.DeadlineExceeded)
+	}))
+	deps.httpTimeout = time.Second
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after transport deadline", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("transport-deadline error = %v, want DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "request timed out") {
+		t.Errorf("transport-deadline error = %q, want clear timeout text", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("transport-deadline error leaks raw diagnostics: %q", err)
+	}
+	if strings.Contains(err.Error(), "unavailable;") {
+		t.Errorf("user-facing error prefix contains a semicolon: %q", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataBodyDeadlineIsTyped(t *testing.T) {
+	secret := "body-secret-token"
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		body := catalogErrorBody{err: fmt.Errorf("body private detail %s: %w", secret, context.DeadlineExceeded)}
+		return catalogResponseWithBody(http.StatusOK, body), nil
+	}))
+	deps.httpTimeout = time.Second
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after body deadline", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("body transport-deadline error = %v, want DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "request timed out") {
+		t.Errorf("body transport-deadline error = %q, want clear timeout text", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("body transport-deadline error leaks raw diagnostics: %q", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataNetworkErrorIsGeneric(t *testing.T) {
+	secret := "proxy-userinfo-password"
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("proxyconnect to http://user:%s@proxy.invalid using token %s", secret, secret)
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after network failure", metadata)
+	}
+	if err == nil {
+		t.Fatal("network failure succeeded")
+	}
+	for _, want := range []string{"opencode model metadata unavailable", "image-capable models cannot be verified", "network request failed"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "proxy.invalid") {
+		t.Errorf("network error leaks transport diagnostics: %q", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataBodyReadErrorIsGeneric(t *testing.T) {
+	secret := "sk-body-read-test-secret"
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		body := catalogErrorBody{err: errors.New("body token " + secret)}
+		return catalogResponseWithBody(http.StatusOK, body), nil
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after body failure", metadata)
+	}
+	if err == nil {
+		t.Fatal("body failure succeeded")
+	}
+	for _, want := range []string{"opencode model metadata unavailable", "image-capable models cannot be verified", "response could not be read"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("body-read error leaks response diagnostics: %q", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataCancellationHasPriorityOverDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		cancel()
+		return nil, req.Context().Err()
+	}))
+	metadata, err := fetchOpenCodeMetadata(ctx, deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after cancellation", metadata)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation-priority error = %v, want context.Canceled", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("cancellation-priority error also reports deadline: %v", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataLateResponseRejected(t *testing.T) {
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return catalogHTTPResponse(http.StatusOK, openCodeMetadataOneVision), nil
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil for late response", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late-response error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataBodyReadDeadline(t *testing.T) {
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		body := &catalogBlockingBody{ctx: req.Context(), fail: true}
+		return catalogResponseWithBody(http.StatusOK, body), nil
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil after body deadline", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("body-deadline error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataLateBodyRejected(t *testing.T) {
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		body := &catalogBlockingBody{ctx: req.Context(), data: openCodeMetadataOneVision}
+		return catalogResponseWithBody(http.StatusOK, body), nil
+	}))
+	metadata, err := fetchOpenCodeMetadata(context.Background(), deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil for late body", metadata)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late-body error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestFetchOpenCodeMetadataCancellationAfterDecodeRejected(t *testing.T) {
+	ctx := newScriptedCancelContext(2)
+	deps := metadataFastDeps(t, catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return catalogHTTPResponse(http.StatusOK, openCodeMetadataOneVision), nil
+	}))
+	deps.httpTimeout = time.Second
+	metadata, err := fetchOpenCodeMetadata(ctx, deps)
+	if metadata != nil {
+		t.Errorf("metadata = %#v, want nil when cancellation follows decode", metadata)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("post-decode cancellation error = %v, want context.Canceled", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("post-decode cancellation error also reports deadline: %v", err)
+	}
 }
 
 func TestOpenCodeSourceDBResolution(t *testing.T) {
@@ -1213,6 +1560,51 @@ func TestListModelsOpenCodeTimeoutStopsProcess(t *testing.T) {
 	}
 }
 
+func listOpenCodeModelsWithMetadata(t *testing.T, status int, body string) ([]core.ModelInfo, error) {
+	t.Helper()
+	exe, _ := writeOpenCodeCLI(t, "opencode v2.5.0\n", "providera/vision\n", "", 0)
+	deps := catalogTestDeps(t)
+	deps.opencodeExe = exe
+	deps.httpDoer = catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
+		return catalogHTTPResponse(status, body), nil
+	})
+	return listModels(context.Background(), core.AgentOpenCode, deps)
+}
+
+func TestListModelsOpenCodeInvalidMetadataShapesFailClosed(t *testing.T) {
+	secret := "sk-shape-test-secret"
+	blob := strings.Repeat("q", 96)
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "missing body", body: "", want: "response is not valid metadata"},
+		{name: "malformed", body: `{"providera": broken api_key=` + secret + " " + blob, want: "response is not valid metadata"},
+		{name: "wrong JSON type", body: `[]`, want: "response is not valid metadata"},
+		{name: "null", body: `null`, want: "response is missing or empty"},
+		{name: "empty object", body: `{}`, want: "response is missing or empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := listOpenCodeModelsWithMetadata(t, http.StatusOK, tc.body)
+			if err == nil {
+				t.Fatal("invalid metadata succeeded")
+			}
+			if got != nil {
+				t.Errorf("models = %#v, want nil", got)
+			}
+			for _, want := range []string{"opencode model metadata unavailable", "image-capable models cannot be verified", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), blob) {
+				t.Errorf("error leaks metadata body: %q", err)
+			}
+		})
+	}
+}
+
 func TestListModelsOpenCodeMalformedMetadataDoesNotLeakBody(t *testing.T) {
 	exe, _ := writeOpenCodeCLI(t, "opencode v2.5.0\n", "providera/vision\n", "", 0)
 	secret := "sk-metadata-test-secret"
@@ -1223,9 +1615,12 @@ func TestListModelsOpenCodeMalformedMetadataDoesNotLeakBody(t *testing.T) {
 	deps.httpDoer = catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
 		return catalogHTTPResponse(http.StatusOK, fmt.Sprintf(`{"providera": broken api_key=%s %s`, secret, blob)), nil
 	})
-	_, err := listModels(context.Background(), core.AgentOpenCode, deps)
+	got, err := listModels(context.Background(), core.AgentOpenCode, deps)
 	if err == nil {
 		t.Fatal("malformed metadata succeeded")
+	}
+	if got != nil {
+		t.Errorf("models = %#v, want nil", got)
 	}
 	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), blob) {
 		t.Errorf("error leaks metadata body: %q", err)
@@ -1241,9 +1636,17 @@ func TestListModelsOpenCodeMetadataUnavailable(t *testing.T) {
 	deps.httpDoer = catalogDoerFunc(func(req *http.Request) (*http.Response, error) {
 		return catalogHTTPResponse(http.StatusBadGateway, secret), nil
 	})
-	_, err := listModels(context.Background(), core.AgentOpenCode, deps)
+	got, err := listModels(context.Background(), core.AgentOpenCode, deps)
 	if err == nil {
 		t.Fatal("unavailable metadata succeeded")
+	}
+	if got != nil {
+		t.Errorf("models = %#v, want nil", got)
+	}
+	for _, want := range []string{"opencode model metadata unavailable", "image-capable models cannot be verified", "status 502"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Errorf("error leaks response body: %q", err)
@@ -1257,9 +1660,15 @@ func TestListModelsOpenCodeMetadataTimeout(t *testing.T) {
 	deps.metadataURL = "https://models.dev.test/api.json"
 	deps.httpDoer = catalogTimeoutDoer()
 	deps.httpTimeout = 100 * time.Millisecond
-	_, err := listModels(context.Background(), core.AgentOpenCode, deps)
+	got, err := listModels(context.Background(), core.AgentOpenCode, deps)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("metadata timeout error = %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("metadata timeout does not wrap DeadlineExceeded: %v", err)
+	}
+	if got != nil {
+		t.Errorf("models = %#v, want nil", got)
 	}
 }
 

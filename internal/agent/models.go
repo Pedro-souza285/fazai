@@ -21,7 +21,7 @@ import (
 
 const (
 	catalogCommandTimeout  = 10 * time.Second
-	catalogHTTPTimeout     = 10 * time.Second
+	catalogHTTPTimeout     = 5 * time.Second
 	catalogMaxCommandBytes = 4 << 20
 	catalogMaxMetadataSize = 32 << 20
 	catalogMemoryPrefix    = "fazai-catalog-"
@@ -574,6 +574,27 @@ type openCodeModalities struct {
 	Input []string `json:"input"`
 }
 
+func openCodeMetadataUnavailable(reason string) error {
+	return fmt.Errorf("opencode model metadata unavailable (image-capable models cannot be verified): %s", reason)
+}
+
+func openCodeMetadataTimedOut(err error) error {
+	return fmt.Errorf("opencode model metadata unavailable (image-capable models cannot be verified): request timed out: %w", err)
+}
+
+func openCodeMetadataContextError(parent, child context.Context) error {
+	if err := parent.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return openCodeMetadataTimedOut(err)
+		}
+		return fmt.Errorf("opencode model metadata unavailable (image-capable models cannot be verified): request canceled: %w", err)
+	}
+	if err := child.Err(); err != nil {
+		return openCodeMetadataTimedOut(err)
+	}
+	return nil
+}
+
 func fetchOpenCodeMetadata(ctx context.Context, deps catalogDeps) (map[string]openCodeProviderMetadata, error) {
 	cctx, cancel := context.WithTimeout(ctx, deps.httpTimeout)
 	defer cancel()
@@ -585,36 +606,54 @@ func fetchOpenCodeMetadata(ctx context.Context, deps catalogDeps) (map[string]op
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "fazai")
 	resp, err := deps.httpDoer.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("read opencode model metadata: %w", ctx.Err())
-		}
-		if cctx.Err() != nil {
-			return nil, errors.New("opencode model metadata request timed out")
-		}
-		return nil, fmt.Errorf("read opencode model metadata: %w", err)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
 	}
-	defer resp.Body.Close()
+	if err != nil {
+		if ctxErr := openCodeMetadataContextError(ctx, cctx); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, openCodeMetadataTimedOut(context.DeadlineExceeded)
+		}
+		return nil, openCodeMetadataUnavailable("network request failed")
+	}
+	if ctxErr := openCodeMetadataContextError(ctx, cctx); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if resp == nil {
+		return nil, openCodeMetadataUnavailable("network response was empty")
+	}
+	if resp.Body == nil {
+		return nil, openCodeMetadataUnavailable("network response had no body")
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("read opencode model metadata: status %d", resp.StatusCode)
+		return nil, openCodeMetadataUnavailable(fmt.Sprintf("response status %d", resp.StatusCode))
 	}
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, deps.maxMetadata+1))
-	if int64(len(body)) > deps.maxMetadata {
-		return nil, errors.New("opencode model metadata response is too large")
+	if ctxErr := openCodeMetadataContextError(ctx, cctx); ctxErr != nil {
+		return nil, ctxErr
 	}
 	if readErr != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("read opencode model metadata: %w", ctx.Err())
+		if errors.Is(readErr, context.DeadlineExceeded) {
+			return nil, openCodeMetadataTimedOut(context.DeadlineExceeded)
 		}
-		if cctx.Err() != nil {
-			return nil, errors.New("opencode model metadata request timed out")
-		}
-		return nil, fmt.Errorf("read opencode model metadata: %w", readErr)
+		return nil, openCodeMetadataUnavailable("response could not be read")
+	}
+	if int64(len(body)) > deps.maxMetadata {
+		return nil, openCodeMetadataUnavailable("response is too large")
 	}
 	var metadata map[string]openCodeProviderMetadata
-	if err := decodeCatalogJSON(body, &metadata); err != nil {
+	decodeErr := decodeCatalogJSON(body, &metadata)
+	if ctxErr := openCodeMetadataContextError(ctx, cctx); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if decodeErr != nil {
 		// Never quote the body: it is large upstream data and may contain long encoded values.
-		return nil, fmt.Errorf("decode opencode model metadata: %w", err)
+		return nil, openCodeMetadataUnavailable("response is not valid metadata")
+	}
+	if len(metadata) == 0 {
+		return nil, openCodeMetadataUnavailable("response is missing or empty")
 	}
 	return metadata, nil
 }
