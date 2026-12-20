@@ -486,6 +486,7 @@ func TestLiveSettingsPicker(t *testing.T) {
 		t.Errorf("model list is %d tall, want at most %d", h, pickerListMaxH)
 	}
 	scrollIntoView(t, w, p, p.picker.setupStatus, p.picker.catalogStatus)
+	requireInside(t, p, "dark default row", p.picker.defaultRow.btn, p.scroll, p.picker.scroll)
 	c := w.Capture("settings-picker-dark")
 	requireText(t, c, p, "picker setup status", p.picker.setupStatus, style.Dark.Base)
 	requireText(t, c, p, "picker catalog status", p.picker.catalogStatus, style.Dark.Base)
