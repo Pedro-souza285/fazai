@@ -219,7 +219,7 @@ func TestDoctorCheckerUsesSelectedAgentProbe(t *testing.T) {
 		},
 		{
 			name: "opencode", agent: core.AgentOpenCode, label: "OpenCode",
-			script: "if [ \"$1\" = \"--version\" ]; then echo \"2.5.0\"; else printf '%s\\n' '[{\"id\":\"openai\",\"name\":\"OpenAI\",\"connections\":[{\"type\":\"credential\",\"id\":\"x\",\"label\":\"y\"}]}]'; fi",
+			script: "if [ \"$1\" = \"--version\" ]; then echo \"2.5.0\"; else printf '%s\\n' '[{\"id\":\"openai\",\"name\":\"OpenAI\",\"connections\":[{\"type\":\"credential\",\"id\":\"x\",\"label\":\"y\",\"method\":\"key\"}]}]'; fi",
 			want:   "Logged in to OpenCode (2.5.0)",
 		},
 	}

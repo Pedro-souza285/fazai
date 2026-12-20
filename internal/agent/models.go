@@ -35,8 +35,11 @@ var openCodeMinPolicyVersion = [3]int{2, 2, 6}
 // openCodeCatalogConfig is the complete user-level configuration visible to the catalog query.
 // Its denies hard-block tool permissions and stop config, plugin, skill, MCP and web-search code
 // supplied through integrations or config directories from running while the provider catalog is
-// assembled. integration.use is deliberately not denied: since v2.2.3 a wildcard there also
-// denies every provider integration, including the logins this query exists to inspect.
+// assembled. integration.use and integration.connect are deliberately not denied as wildcards:
+// since v2.2.3 integration.use matches every provider integration, and in v2.5 integration.connect
+// filters integration.list (the source of the stored-login metadata this read-only query needs)
+// even though credential.list has no connect gate; denying either would hide the user's logins.
+// Full sessions and credential imports keep their own connection denies elsewhere.
 const openCodeCatalogConfig = `{
   "$schema": "https://opencode.ai/config.json",
   "update": "disable",
@@ -45,8 +48,7 @@ const openCodeCatalogConfig = `{
     { "action": "plugin.use", "resource": "*", "effect": "deny" },
     { "action": "skill.use", "resource": "*", "effect": "deny" },
     { "action": "mcp.use", "resource": "*", "effect": "deny" },
-    { "action": "websearch.use", "resource": "*", "effect": "deny" },
-    { "action": "integration.connect", "resource": "*", "effect": "deny" }
+    { "action": "websearch.use", "resource": "*", "effect": "deny" }
   ]
 }
 `
