@@ -114,11 +114,14 @@ func TestStartAgentDispatchUsesSelectedConstructor(t *testing.T) {
 				}
 				return
 			}
-			prefix := "start Claude: fork/exec "
 			if tc.kind == core.AgentCodex {
-				prefix = "start agent process: fork/exec "
+				want := "agent: Codex version probe did not complete. Run fazai doctor to check the installation."
+				if err == nil || err.Error() != want {
+					t.Fatalf("err = %v, want Codex's redacted doctor-hint preflight failure %q", err, want)
+				}
+				return
 			}
-			want := prefix + executable + ":"
+			want := "start Claude: fork/exec " + executable + ":"
 			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "no such file or directory") {
 				t.Fatalf("err = %v, want the selected constructor's missing executable failure containing %q", err, want)
 			}

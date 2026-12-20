@@ -81,7 +81,7 @@ func runFakeCodexTurnScript(scenario string) {
 					switch method {
 					case "initialize":
 						fakeCodexAnswer(id, map[string]any{
-							"userAgent": "codex/0.177.4", "codexHome": os.Getenv("CODEX_HOME"),
+							"userAgent": fakeCodexUserAgent("0.177.4"), "codexHome": os.Getenv("CODEX_HOME"),
 							"platformFamily": "unix", "platformOs": "linux",
 						})
 					case "account/read":
