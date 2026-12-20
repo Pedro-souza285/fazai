@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +27,7 @@ const (
 	testOpenCodePlanKeySecret   = "opencode-plan-key-secret-never-leak"
 	testOpenCodeLegacyKeySecret = "opencode-legacy-key-secret-never-leak"
 	testOpenCodeOtherKeySecret  = "opencode-other-provider-key-never-leak"
+	testOpenCodeStaleKeySecret  = "opencode-stale-provider-key-never-leak"
 	testOpenCodeHostileConfig   = "opencode-hostile-config-marker-never-appear"
 	testOpenCodeHostilePlugin   = "opencode-hostile-plugin-marker-never-appear"
 	testOpenCodeHostileSkill    = "opencode-hostile-skill-marker-never-appear"
@@ -76,6 +78,15 @@ const testOpenCodeExportPayload = `[
 
 const testOpenCodeSourceMarker = "source-redacted-metadata-never-leak"
 
+const testOpenCodeVisibleSourceList = `[
+  {"id":"anthropic","name":"Anthropic","connections":[
+    {"type":"credential","id":"cred_oauth","label":"main","method":"oauth"},
+    {"type":"credential","id":"cred_plan","label":"backup plan","method":"key"},
+    {"type":"credential","id":"cred_external","label":"external","method":"external"}
+  ]},
+  {"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"key"}]}
+]`
+
 const (
 	testOpenCodeSourceOtherUsable                 = `[{"id":"openai","name":"` + testOpenCodeSourceMarker + `","connections":[{"type":"credential","id":"` + testOpenCodeSourceMarker + `","label":"` + testOpenCodeSourceMarker + `","method":"key"}]}]`
 	testOpenCodeSourceSelectedExternalOtherUsable = `[{"id":"anthropic","name":"Anthropic","connections":[{"type":"credential","id":"cred_ext","label":"external","method":"external"}]},{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"oauth"}]}]`
@@ -88,12 +99,44 @@ const (
 	testOpenCodeSourceUnknownMethod               = `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"c","label":"l","method":"mystery"}]}]`
 )
 
+const testOpenCodeModellessSourceList = `[
+  {"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"env","name":"OPENCODE_API_KEY"}]},
+  {"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_openai_default","label":"default","method":"oauth"}]},
+  {"id":"opencode","name":"OpenCode","connections":[
+    {"type":"credential","id":"cred_opencode_default","label":"Default","method":"oauth"},
+    {"type":"credential","id":"cred_opencode_suprema","label":"Suprema","method":"oauth"},
+    {"type":"env","name":"OPENCODE_API_KEY"}
+  ]},
+  {"id":"zai-coding-plan","name":"Z.ai Coding Plan","connections":[{"type":"credential","id":"cred_zai_default","label":"default","method":"key"}]},
+  {"id":"kimi-code-plan-global","name":"Kimi Code Plan Global","connections":[{"type":"env","name":"KIMI_API_KEY"}]},
+  {"id":"kimi-code-plan-cn","name":"Kimi Code Plan CN","connections":[{"type":"env","name":"KIMI_API_KEY"}]}
+]`
+
+// testOpenCodeModellessExportPayload follows v2.5 credential ordering: inactive rows export before
+// active rows. The first row is a stored login whose integration is absent from the registered
+// integration list; auth export still emits it because credential.list is independent of that list.
+const testOpenCodeModellessExportPayload = `[
+  {"id":"cred_stale_unregistered","integrationID":"retired-provider","label":"stale","active":false,"value":{"type":"key","key":"` + testOpenCodeStaleKeySecret + `"}},
+  {"id":"cred_opencode_suprema","integrationID":"opencode","label":"Suprema","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}},
+  {"id":"cred_openai_default","integrationID":"openai","label":"default","active":true,"value":{"type":"oauth","methodID":"oauth","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}},
+  {"id":"cred_zai_default","integrationID":"zai-coding-plan","label":"default","active":true,"value":{"type":"key","key":"` + testOpenCodePlanKeySecret + `"}},
+  {"id":"cred_opencode_default","integrationID":"opencode","label":"Default","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}
+]`
+
+func testOpenCodeModellessRegisteredIntegrations() map[string]bool {
+	return map[string]bool{
+		"opencode-go": true, "openai": true, "opencode": true, "zai-coding-plan": true,
+		"kimi-code-plan-global": true, "kimi-code-plan-cn": true,
+	}
+}
+
 var testOpenCodeAuthSecrets = []string{
 	testOpenCodeRefreshSecret,
 	testOpenCodeAccessSecret,
 	testOpenCodePlanKeySecret,
 	testOpenCodeLegacyKeySecret,
 	testOpenCodeOtherKeySecret,
+	testOpenCodeStaleKeySecret,
 }
 
 type openCodeTestFixture struct {
@@ -209,12 +252,13 @@ type openCodeRecordedCall struct {
 	reapGroup bool
 }
 
-func openCodeAuthListFromImport(t *testing.T, stdin []byte) string {
+func openCodeAuthListFromImport(t *testing.T, stdin []byte, registered map[string]bool) string {
 	t.Helper()
 	var entries []struct {
 		ID            string `json:"id"`
 		IntegrationID string `json:"integrationID"`
 		Label         string `json:"label"`
+		Active        bool   `json:"active"`
 		Value         struct {
 			Type string `json:"type"`
 		} `json:"value"`
@@ -227,6 +271,7 @@ func openCodeAuthListFromImport(t *testing.T, stdin []byte) string {
 		ID     string `json:"id"`
 		Label  string `json:"label"`
 		Method string `json:"method"`
+		active bool
 	}
 	type integration struct {
 		ID          string       `json:"id"`
@@ -236,6 +281,9 @@ func openCodeAuthListFromImport(t *testing.T, stdin []byte) string {
 	byID := map[string]int{}
 	var integrations []integration
 	for _, entry := range entries {
+		if registered != nil && !registered[entry.IntegrationID] {
+			continue
+		}
 		idx, ok := byID[entry.IntegrationID]
 		if !ok {
 			idx = len(integrations)
@@ -243,14 +291,50 @@ func openCodeAuthListFromImport(t *testing.T, stdin []byte) string {
 			integrations = append(integrations, integration{ID: entry.IntegrationID, Name: entry.IntegrationID})
 		}
 		integrations[idx].Connections = append(integrations[idx].Connections, connection{
-			Type: "credential", ID: entry.ID, Label: entry.Label, Method: entry.Value.Type,
+			Type: "credential", ID: entry.ID, Label: entry.Label, Method: entry.Value.Type, active: entry.Active,
 		})
+	}
+	for i := range integrations {
+		connections := integrations[i].Connections
+		// v2.5 stores and exports inactive-before-active rows, then integration.list reverses
+		// the complete per-integration order before appending environment connections.
+		sort.SliceStable(connections, func(a, b int) bool {
+			return !connections[a].active && connections[b].active
+		})
+		for left, right := 0, len(connections)-1; left < right; left, right = left+1, right-1 {
+			connections[left], connections[right] = connections[right], connections[left]
+		}
+		integrations[i].Connections = connections
 	}
 	out, err := json.Marshal(integrations)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(out) + "\n"
+}
+
+func TestOpenCodeAuthListFromImportMirrorsV25ReversedStoredOrder(t *testing.T) {
+	stdin := []byte(`[
+		{"id":"first-inactive","integrationID":"opencode","label":"first","active":false,"value":{"type":"key","key":"fake"}},
+		{"id":"second-inactive","integrationID":"opencode","label":"second","active":false,"value":{"type":"key","key":"fake"}},
+		{"id":"selected","integrationID":"opencode","label":"selected","active":true,"value":{"type":"oauth","refresh":"fake","access":"fake","expires":1}}
+	]`)
+	var list []struct {
+		Connections []struct {
+			ID string `json:"id"`
+		} `json:"connections"`
+	}
+	if err := json.Unmarshal([]byte(openCodeAuthListFromImport(t, stdin, nil)), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || len(list[0].Connections) != 3 {
+		t.Fatalf("fake auth list shape = %#v", list)
+	}
+	got := []string{list[0].Connections[0].ID, list[0].Connections[1].ID, list[0].Connections[2].ID}
+	want := []string{"selected", "second-inactive", "first-inactive"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored connection order = %#v, want reversed v2.5 order %#v", got, want)
+	}
 }
 
 type openCodeRunnerState struct {
@@ -271,6 +355,7 @@ type openCodeRunnerState struct {
 	dbModeAtImport       os.FileMode
 	dbParentModeAtImport os.FileMode
 	sourceDB             string
+	registered           map[string]bool
 	sourceListPayload    string
 	sourceListResult     *tools.CmdResult
 	sourceListLive       []byte
@@ -344,7 +429,7 @@ func (s *openCodeRunnerState) run(t *testing.T) openCodeProcessFunc {
 			if len(c.Stdin) > openCodeAuthMaxBytes {
 				t.Fatalf("test runner received oversized stdin: %d", len(c.Stdin))
 			}
-			s.listDynamic = openCodeAuthListFromImport(t, c.Stdin)
+			s.listDynamic = openCodeAuthListFromImport(t, c.Stdin, s.registered)
 			env := parseEnv(t, c.Env)
 			db := env["OPENCODE_DB"]
 			if db == "" {
@@ -982,6 +1067,8 @@ func TestOpenCodeSessionConfigAuthorizationMatrix(t *testing.T) {
 func TestPrepareOpenCodeLaunchWithoutSelectedProvider(t *testing.T) {
 	f := newOpenCodeTestFixture(t)
 	state := newOpenCodeRunnerState()
+	state.sourceDB = f.sourceDB
+	state.sourceListPayload = testOpenCodeVisibleSourceList
 	opts := f.options()
 	opts.Model = ""
 	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
@@ -993,13 +1080,13 @@ func TestPrepareOpenCodeLaunchWithoutSelectedProvider(t *testing.T) {
 		t.Errorf("effort = %q, want high retained for ACP validation", spec.effort)
 	}
 	wantExport := []string{f.exePath, "auth", "export", "--standalone", "--log-level", "none"}
-	if !reflect.DeepEqual(state.calls[1].argv, wantExport) {
-		t.Errorf("export argv = %#v, want unscoped %#v", state.calls[1].argv, wantExport)
+	if !reflect.DeepEqual(state.calls[2].argv, wantExport) {
+		t.Errorf("export argv = %#v, want unscoped %#v", state.calls[2].argv, wantExport)
 	}
 	var imported []struct {
 		IntegrationID string `json:"integrationID"`
 	}
-	if err := json.Unmarshal(state.calls[2].stdinCopy, &imported); err != nil {
+	if err := json.Unmarshal(state.calls[3].stdinCopy, &imported); err != nil {
 		t.Fatal(err)
 	}
 	if len(imported) != 3 {
@@ -1036,6 +1123,229 @@ func TestPrepareOpenCodeLaunchWithoutSelectedProvider(t *testing.T) {
 	}
 	if allows != 2 {
 		t.Errorf("import connect allows = %d, want exactly anthropic and openai", allows)
+	}
+}
+
+func testOpenCodeModellessState(t *testing.T, f *openCodeTestFixture) *openCodeRunnerState {
+	t.Helper()
+	state := newOpenCodeRunnerState()
+	state.exportPayload = testOpenCodeModellessExportPayload
+	state.sourceDB = f.sourceDB
+	state.registered = testOpenCodeModellessRegisteredIntegrations()
+	state.sourceListPayload = testOpenCodeModellessSourceList
+	return state
+}
+
+func testOpenCodeExportWithout(t *testing.T, payload, id string) string {
+	t.Helper()
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(payload), &entries); err != nil {
+		t.Fatal(err)
+	}
+	kept := entries[:0]
+	for _, entry := range entries {
+		if entry["id"] != id {
+			kept = append(kept, entry)
+		}
+	}
+	out, err := json.Marshal(kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func testOpenCodeExportWithDuplicate(t *testing.T, payload, id string) string {
+	t.Helper()
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(payload), &entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry["id"] == id {
+			entries = append(entries, entry)
+			break
+		}
+	}
+	out, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+func TestPrepareOpenCodeLaunchModellessRealV25AuthShape(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := testOpenCodeModellessState(t, f)
+	opts := f.options()
+	opts.Model = ""
+	spec, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	if err != nil {
+		t.Fatalf("prepareOpenCodeLaunch modelless real v2.5 auth shape: %v", err)
+	}
+	t.Cleanup(func() { _ = spec.cleanup() })
+
+	if len(state.calls) != 5 {
+		t.Fatalf("calls = %d, want version/source list/export/import/private list", len(state.calls))
+	}
+	for i, want := range [][]string{
+		{f.exePath, "--version"},
+		{f.exePath, "auth", "list", "--format", "json", "--standalone", "--log-level", "none"},
+		{f.exePath, "auth", "export", "--standalone", "--log-level", "none"},
+		{f.exePath, "auth", "import", "--standalone", "--log-level", "none"},
+		{f.exePath, "auth", "list", "--format", "json", "--standalone", "--log-level", "none"},
+	} {
+		if !reflect.DeepEqual(state.calls[i].argv, want) {
+			t.Errorf("call %d argv = %#v, want %#v", i, state.calls[i].argv, want)
+		}
+	}
+	if parseEnv(t, state.calls[1].env)["OPENCODE_DB"] != f.sourceDB {
+		t.Errorf("source visibility list did not use the source DB")
+	}
+
+	var imported []struct {
+		ID            string `json:"id"`
+		IntegrationID string `json:"integrationID"`
+		Active        bool   `json:"active"`
+	}
+	if err := json.Unmarshal(state.calls[3].stdinCopy, &imported); err != nil {
+		t.Fatalf("import stdin is not credential JSON: %v", err)
+	}
+	wantIDs := []string{"cred_opencode_suprema", "cred_openai_default", "cred_zai_default", "cred_opencode_default"}
+	if len(imported) != len(wantIDs) {
+		t.Fatalf("imported credential count = %d, want visible stored count %d", len(imported), len(wantIDs))
+	}
+	wantActive := map[string]bool{
+		"cred_opencode_suprema": false,
+		"cred_openai_default":   true,
+		"cred_zai_default":      true,
+		"cred_opencode_default": true,
+	}
+	for i, entry := range imported {
+		if entry.ID != wantIDs[i] {
+			t.Errorf("imported credential %d = %q, want %q", i, entry.ID, wantIDs[i])
+		}
+		if entry.Active != wantActive[entry.ID] {
+			t.Errorf("imported credential %q active = %v, want exported selection preserved", entry.ID, entry.Active)
+		}
+		if entry.ID == "cred_stale_unregistered" || entry.IntegrationID == "retired-provider" {
+			t.Errorf("unregistered stale credential reached import stdin")
+		}
+	}
+	checkNoSecrets(t, "modelless import stdin", string(state.calls[3].stdinCopy), testOpenCodeStaleKeySecret)
+	requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
+	requireZeroed(t, "auth export stdout", state.exportLive)
+	requireZeroed(t, "auth import stdin", state.calls[3].stdinLive)
+
+	importPolicies := readOpenCodeAuthPolicies(t, filepath.Join(filepath.Dir(spec.cwd), "auth-import-config", "opencode.json"))
+	allowed := map[string]bool{}
+	for _, policy := range importPolicies {
+		if policy.Action == "integration.connect" && policy.Effect == "allow" {
+			allowed[policy.Resource] = true
+		}
+	}
+	for _, id := range []string{"openai", "opencode", "zai-coding-plan"} {
+		if !allowed[id] {
+			t.Errorf("visible integration %q has no exact import connect allow", id)
+		}
+	}
+	if len(allowed) != 3 {
+		t.Errorf("import connect allow identities = %#v, want exactly openai/opencode/zai-coding-plan", allowed)
+	}
+	if allowed["retired-provider"] {
+		t.Errorf("unregistered stale integration received an import connect allow")
+	}
+
+	var privateList []struct {
+		ID          string `json:"id"`
+		Connections []struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		} `json:"connections"`
+	}
+	if err := json.Unmarshal([]byte(state.listDynamic), &privateList); err != nil {
+		t.Fatalf("fake private auth list is malformed: %v", err)
+	}
+	for _, integration := range privateList {
+		if integration.ID == "opencode" {
+			if len(integration.Connections) != 2 || integration.Connections[0].ID != "cred_opencode_default" || integration.Connections[1].ID != "cred_opencode_suprema" {
+				t.Errorf("opencode private connection order = %#v, want active Default then Suprema", integration.Connections)
+			}
+		}
+		if integration.ID == "opencode-go" || integration.ID == "kimi-code-plan-global" || integration.ID == "kimi-code-plan-cn" {
+			t.Errorf("env-only integration %q appeared in the stored-only private auth list", integration.ID)
+		}
+		for _, connection := range integration.Connections {
+			if connection.Type == "env" {
+				t.Errorf("environment connection reached the stored-only private auth list")
+			}
+		}
+	}
+}
+
+func TestPrepareOpenCodeLaunchModellessSourceListFailureDoesNotExport(t *testing.T) {
+	f := newOpenCodeTestFixture(t)
+	state := testOpenCodeModellessState(t, f)
+	stdout := []byte("partial " + testOpenCodeAccessSecret)
+	stderr := []byte("failure " + testOpenCodeRefreshSecret)
+	state.sourceListResult = &tools.CmdResult{Stdout: stdout, Stderr: stderr, ExitCode: 7}
+	opts := f.options()
+	opts.Model = ""
+	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+	if err == nil || !strings.Contains(err.Error(), "source auth list failed with exit status 7") {
+		t.Fatalf("err = %v, want source auth list failure", err)
+	}
+	checkNoSecrets(t, "source list failure error", err.Error(), testOpenCodeAuthSecrets...)
+	requireZeroed(t, "failed source auth list stdout", stdout)
+	requireZeroed(t, "failed source auth list stderr", stderr)
+	if len(state.calls) != 2 {
+		t.Fatalf("calls = %d, want version/source list only; export must not start", len(state.calls))
+	}
+	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+	if sourceAfter, readErr := os.ReadFile(f.sourceDB); readErr != nil || string(sourceAfter) != "original-login-db-marker" {
+		t.Errorf("source list failure changed source DB: %q, %v", sourceAfter, readErr)
+	}
+}
+
+func TestPrepareOpenCodeLaunchModellessRejectsSourceExportIdentityMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{
+			name: "visible credential missing from export",
+			payload: testOpenCodeExportWithout(t,
+				testOpenCodeExportWithout(t, testOpenCodeModellessExportPayload, "cred_stale_unregistered"), "cred_zai_default"),
+			want: "does not match source auth metadata",
+		},
+		{
+			name: "visible credential duplicated in export",
+			payload: testOpenCodeExportWithDuplicate(t,
+				testOpenCodeExportWithout(t, testOpenCodeModellessExportPayload, "cred_stale_unregistered"), "cred_zai_default"),
+			want: "duplicate credential",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOpenCodeTestFixture(t)
+			state := testOpenCodeModellessState(t, f)
+			state.exportPayload = tc.payload
+			opts := f.options()
+			opts.Model = ""
+			_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			for _, call := range state.calls {
+				if len(call.argv) >= 3 && call.argv[1] == "auth" && call.argv[2] == "import" {
+					t.Fatalf("auth import ran despite source/export identity mismatch")
+				}
+			}
+			checkNoSecrets(t, "identity mismatch error", err.Error(), testOpenCodeAuthSecrets...)
+			requireZeroed(t, "source visibility auth list stdout", state.sourceListLive)
+			requireZeroed(t, "auth export stdout", state.exportLive)
+			requireNoOpenCodeSessionRoots(t, f.memoryRoot)
+		})
 	}
 }
 
@@ -1479,6 +1789,8 @@ func TestPrepareOpenCodeLaunchAbsentProviderOrdinaryFailures(t *testing.T) {
 		{name: "missing connections", source: `[{"id":"openai","name":"OpenAI","connections":null}]`},
 		{name: "unknown connection type", source: testOpenCodeSourceUnknownType},
 		{name: "unknown credential method", source: testOpenCodeSourceUnknownMethod},
+		{name: "duplicate integration never proves absence", source: `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"c1","label":"one","method":"key"}]},{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"c2","label":"two","method":"key"}]}]`},
+		{name: "duplicate credential never proves absence", source: `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"same","label":"one","method":"key"},{"type":"credential","id":"same","label":"two","method":"key"}]}]`},
 		{
 			name: "source list nonzero",
 			setup: func(s *openCodeRunnerState) {
@@ -1654,14 +1966,16 @@ func TestPrepareOpenCodeLaunchRejectsUnsafeImportIntegration(t *testing.T) {
 	f := newOpenCodeTestFixture(t)
 	state := newOpenCodeRunnerState()
 	state.exportPayload = strings.Replace(testOpenCodeExportPayload, `"integrationID": "openai"`, `"integrationID": "evil*"`, 1)
+	state.sourceDB = f.sourceDB
+	state.sourceListPayload = strings.Replace(testOpenCodeVisibleSourceList, `"id":"openai"`, `"id":"evil*"`, 1)
 	opts := f.options()
 	opts.Model = ""
 	_, err := prepareOpenCodeLaunchWithProcess(context.Background(), opts, state.run(t))
 	if err == nil || !strings.Contains(err.Error(), "cannot be safely isolated") {
 		t.Fatalf("err = %v, want unsafe integration rejection", err)
 	}
-	if len(state.calls) != 2 {
-		t.Errorf("calls = %d, want version/export only; import must not start", len(state.calls))
+	if len(state.calls) != 3 {
+		t.Errorf("calls = %d, want version/source list/export only; import must not start", len(state.calls))
 	}
 	requireNoOpenCodeSessionRoots(t, f.memoryRoot)
 	if sourceAfter, readErr := os.ReadFile(f.sourceDB); readErr != nil || string(sourceAfter) != "original-login-db-marker" {
@@ -1816,7 +2130,7 @@ func TestOpenCodeModelReference(t *testing.T) {
 
 func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 	t.Run("scopes stored accounts and preserves legacy key shape", func(t *testing.T) {
-		out, metadata, err := scopeOpenCodeAuthExport([]byte(testOpenCodeExportPayload), "anthropic")
+		out, metadata, err := scopeOpenCodeAuthExport([]byte(testOpenCodeExportPayload), "anthropic", nil)
 		if err != nil {
 			t.Fatalf("scope export: %v", err)
 		}
@@ -1829,7 +2143,7 @@ func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 			t.Fatalf("scoped entries = %d, want oauth and key", len(entries))
 		}
 		wantMetadata := []openCodeScopedCredential{
-			{id: "cred_oauth", integrationID: "anthropic", method: "oauth"},
+			{id: "cred_oauth", integrationID: "anthropic", method: "oauth", active: true},
 			{id: "cred_plan", integrationID: "anthropic", method: "key"},
 		}
 		if !reflect.DeepEqual(metadata, wantMetadata) {
@@ -1839,6 +2153,46 @@ func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 			t.Errorf("legacy key configuration field was not preserved for V2.5 import compatibility")
 		}
 		checkNoSecrets(t, "scoped export", string(out), testOpenCodeOtherKeySecret)
+	})
+
+	t.Run("visible intersection rejects method and active mismatches", func(t *testing.T) {
+		payload := `[{"id":"cred_visible","integrationID":"openai","label":"default","active":true,"value":{"type":"key","key":"malformed-secret-never-leak"}}]`
+		for _, tc := range []struct {
+			name      string
+			method    string
+			effective bool
+		}{
+			{name: "method", method: "oauth", effective: true},
+			{name: "external method", method: "external", effective: true},
+			{name: "active", method: "key", effective: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				visible := &openCodeAuthListData{credentials: []openCodeListedCredential{{id: "cred_visible", integrationID: "openai", method: tc.method, effective: tc.effective}}}
+				if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "", visible); err == nil || !strings.Contains(err.Error(), "does not match source auth metadata") {
+					t.Fatalf("err = %v, want source/export mismatch", err)
+				}
+			})
+		}
+	})
+
+	t.Run("visible intersection drops unregistered rows and requires visible rows", func(t *testing.T) {
+		payload := `[
+			{"id":"cred_hidden","integrationID":"retired-provider","label":"stale","active":false,"value":{"type":"key","key":"malformed-secret-never-leak"}},
+			{"id":"cred_visible","integrationID":"openai","label":"default","active":true,"value":{"type":"key","key":"malformed-secret-never-leak"}}
+		]`
+		visible := &openCodeAuthListData{credentials: []openCodeListedCredential{{id: "cred_visible", integrationID: "openai", method: "key", effective: true}}}
+		out, metadata, err := scopeOpenCodeAuthExport([]byte(payload), "", visible)
+		if err != nil {
+			t.Fatalf("scope visible intersection: %v", err)
+		}
+		defer zeroBytes(out)
+		if len(metadata) != 1 || metadata[0].id != "cred_visible" {
+			t.Fatalf("metadata = %#v, want only the visible registered credential", metadata)
+		}
+		visible.credentials = append(visible.credentials, openCodeListedCredential{id: "cred_missing", integrationID: "zai-coding-plan", method: "key", effective: true})
+		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "", visible); err == nil || !strings.Contains(err.Error(), "does not match source auth metadata") {
+			t.Fatalf("err = %v, want missing visible credential rejection", err)
+		}
 	})
 
 	malformed := []struct {
@@ -1860,7 +2214,7 @@ func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 	}
 	for _, tc := range malformed {
 		t.Run("reject "+tc.name, func(t *testing.T) {
-			out, _, err := scopeOpenCodeAuthExport([]byte(tc.payload), "anthropic")
+			out, _, err := scopeOpenCodeAuthExport([]byte(tc.payload), "anthropic", nil)
 			if err == nil {
 				zeroBytes(out)
 				t.Fatalf("malformed export %q was accepted", tc.name)
@@ -1871,34 +2225,49 @@ func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 
 	t.Run("inactive scoped login rejected", func(t *testing.T) {
 		payload := `[{"id":"c","integrationID":"anthropic","label":"x","active":false,"value":{"type":"key","key":"malformed-secret-never-leak"}}]`
-		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "anthropic"); err == nil || !strings.Contains(err.Error(), "no active account") {
+		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "anthropic", nil); err == nil || !strings.Contains(err.Error(), "active account cannot be preserved") {
 			t.Fatalf("err = %v, want inactive rejection", err)
 		}
 	})
 	t.Run("external credential is not imported", func(t *testing.T) {
 		payload := `[{"id":"c","integrationID":"anthropic","label":"x","active":true,"value":{"type":"external","methodID":"m"}}]`
-		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "anthropic"); err == nil || !strings.Contains(err.Error(), "no stored OpenCode login") {
+		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "anthropic", nil); err == nil || !strings.Contains(err.Error(), "no stored OpenCode login") {
 			t.Fatalf("err = %v, want external-only rejection", err)
+		}
+	})
+	t.Run("active external does not activate an inactive stored account", func(t *testing.T) {
+		payload := `[
+			{"id":"k","integrationID":"anthropic","label":"key","active":false,"value":{"type":"key","key":"malformed-secret-never-leak"}},
+			{"id":"x","integrationID":"anthropic","label":"external","active":true,"value":{"type":"external","methodID":"m"}}
+		]`
+		if _, _, err := scopeOpenCodeAuthExport([]byte(payload), "anthropic", nil); err == nil || !strings.Contains(err.Error(), "active account cannot be preserved") {
+			t.Fatalf("err = %v, want active-external rejection", err)
 		}
 	})
 }
 
 func TestVerifyOpenCodeAuthListSchema(t *testing.T) {
 	want := []openCodeScopedCredential{
-		{id: "cred_oauth", integrationID: "anthropic", method: "oauth"},
+		{id: "cred_oauth", integrationID: "anthropic", method: "oauth", active: true},
 		{id: "cred_plan", integrationID: "anthropic", method: "key"},
 	}
-	t.Run("accepts exact credentials in any order with optional status", func(t *testing.T) {
+	t.Run("accepts exact credentials in effective order with optional status", func(t *testing.T) {
 		payload := `[{
 			"id":"anthropic",
 			"name":"Anthropic",
 			"connections":[
-				{"type":"credential","id":"cred_plan","label":"backup plan","method":"key"},
-				{"type":"credential","id":"cred_oauth","label":"main","method":"oauth","status":{"status":"needs_auth","message":"refresh needed"}}
+				{"type":"credential","id":"cred_oauth","label":"main","method":"oauth","status":{"status":"needs_auth","message":"refresh needed"}},
+				{"type":"credential","id":"cred_plan","label":"backup plan","method":"key"}
 			]
 		}]`
 		if err := verifyOpenCodeAuthList([]byte(payload), want); err != nil {
 			t.Fatalf("exact v2.5 auth list schema rejected: %v", err)
+		}
+	})
+	t.Run("rejects reversed inactive effective account", func(t *testing.T) {
+		payload := `[{"id":"anthropic","name":"Anthropic","connections":[{"type":"credential","id":"cred_plan","label":"backup plan","method":"key"},{"type":"credential","id":"cred_oauth","label":"main","method":"oauth"}]}]`
+		if err := verifyOpenCodeAuthList([]byte(payload), want); err == nil || !strings.Contains(err.Error(), "did not preserve the active account") {
+			t.Fatalf("err = %v, want active account rejection", err)
 		}
 	})
 	for _, typ := range []string{"environment", "health"} {
@@ -1906,6 +2275,55 @@ func TestVerifyOpenCodeAuthListSchema(t *testing.T) {
 			payload := `[{"id":"anthropic","name":"Anthropic","connections":[{"type":"` + typ + `","name":"ANTHROPIC_API_KEY"}]}]`
 			if err := verifyOpenCodeAuthList([]byte(payload), want); err == nil || !strings.Contains(err.Error(), "unsupported connection type") {
 				t.Fatalf("err = %v, want unsupported connection type", err)
+			}
+		})
+	}
+}
+
+func TestParseOpenCodeAuthListShapeAndRejects(t *testing.T) {
+	t.Run("accepts stored and env connection metadata", func(t *testing.T) {
+		got, err := parseOpenCodeAuthList([]byte(testOpenCodeModellessSourceList))
+		if err != nil {
+			t.Fatalf("parse exact v2.5 source shape: %v", err)
+		}
+		if !got.env {
+			t.Errorf("env-only connections were not recognized")
+		}
+		if len(got.credentials) != 4 {
+			t.Fatalf("stored credentials = %d, want 4", len(got.credentials))
+		}
+		effective := map[string]bool{}
+		for _, credential := range got.credentials {
+			effective[credential.id] = credential.effective
+		}
+		for _, id := range []string{"cred_openai_default", "cred_opencode_default", "cred_zai_default"} {
+			if !effective[id] {
+				t.Errorf("credential %q effective = false, want first stored connection", id)
+			}
+		}
+		if effective["cred_opencode_suprema"] {
+			t.Errorf("suprema effective = true, want inactive second stored connection")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{name: "empty", payload: ``, want: "not valid metadata JSON"},
+		{name: "null top level", payload: `null`, want: "not valid metadata JSON"},
+		{name: "null integration", payload: `[null]`, want: "malformed integration metadata"},
+		{name: "empty connections", payload: `[{"id":"openai","name":"OpenAI","connections":[]}]`, want: "malformed integration metadata"},
+		{name: "duplicate integration", payload: `[{"id":"openai","name":"OpenAI","connections":[{"type":"env","name":"OPENAI_API_KEY"}]},{"id":"openai","name":"OpenAI","connections":[{"type":"env","name":"OPENAI_API_KEY"}]}]`, want: "duplicate integration metadata"},
+		{name: "duplicate credential", payload: `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_same","label":"one","method":"key"},{"type":"credential","id":"cred_same","label":"two","method":"key"}]}]`, want: "duplicate credential metadata"},
+		{name: "missing credential label", payload: `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred","method":"key"}]}]`, want: "malformed credential metadata"},
+		{name: "unknown credential method", payload: `[{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred","label":"x","method":"token"}]}]`, want: "unsupported credential method"},
+		{name: "env before credential", payload: `[{"id":"openai","name":"OpenAI","connections":[{"type":"env","name":"OPENAI_API_KEY"},{"type":"credential","id":"cred","label":"x","method":"key"}]}]`, want: "malformed credential metadata"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			if _, err := parseOpenCodeAuthList([]byte(tc.payload)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}

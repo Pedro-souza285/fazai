@@ -204,6 +204,8 @@ func hostileCatalogEnv(t *testing.T) []string {
 		"GITHUB_TOKEN=github-test-secret",
 		"HTTPS_PROXY=http://user:proxy-password@proxy.example:8080",
 		"OPENCODE_API_KEY=opencode-api-test-secret",
+		"KIMI_API_KEY=kimi-api-test-secret",
+		"ZHIPU_API_KEY=zhipu-api-test-secret",
 		"OPENCODE_CONFIG=" + filepath.Join(t.TempDir(), "evil.json"),
 		"OPENCODE_CONFIG_CONTENT={\"policies\":[]}",
 		"OPENCODE_CONFIG_DIR=" + t.TempDir(),
@@ -233,7 +235,7 @@ func assertCatalogEnvSafe(t *testing.T, env map[string]string) {
 	for _, key := range []string{
 		"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
 		"CLAUDE_CONFIG_DIR", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN",
-		"OPENCODE_API_KEY", "OPENCODE_CONFIG_CONTENT", "OPENCODE_MODELS_URL",
+		"OPENCODE_API_KEY", "KIMI_API_KEY", "ZHIPU_API_KEY", "OPENCODE_CONFIG_CONTENT", "OPENCODE_MODELS_URL",
 	} {
 		if v, ok := env[key]; ok {
 			t.Errorf("%s reached catalog CLI: %q", key, v)

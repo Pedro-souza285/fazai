@@ -583,6 +583,11 @@ func (r *codexTurnRun) handleNotification(m rpcMessage, emit bool) error {
 			return r.failUnexpected("rate-limit update was malformed")
 		}
 		return nil
+	case codexRemoteControlStatusChanged:
+		if !validCodexRemoteControlDisabled(m.Params) {
+			return r.failUnexpected(codexRemoteControlDisabledRejection)
+		}
+		return nil
 	case "thread/tokenUsage/updated":
 		return r.handleTokenUsage(m.Params)
 	case "error":

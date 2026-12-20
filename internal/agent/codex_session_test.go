@@ -25,6 +25,10 @@ const (
 	fakeCodexRecordEnv   = "FAZAI_FAKE_CODEX_REC"
 	fakeCodexThreadID    = "018f4d74-4aa9-7f21-9a4b-2f6d1c0a1111"
 	fakeCodexRemoteData  = "remote-payload-should-never-leak"
+
+	fakeCodexRemoteControlHost       = "remote-control-host-should-never-leak"
+	fakeCodexRemoteControlInstallID  = "018f4d74-aaaa-7bbb-8ccc-ddddeeeeffff"
+	fakeCodexRemoteControlCredential = "remote-control-credential-should-never-leak"
 )
 
 func init() {
@@ -73,6 +77,60 @@ func fakeCodexAnswer(id, result any) {
 
 func fakeCodexNotify(method string, params any) {
 	fakeCodexEmit(map[string]any{"method": method, "params": params})
+}
+
+func fakeCodexRemoteControlParams(variant string) map[string]any {
+	params := map[string]any{
+		"status":         "disabled",
+		"serverName":     fakeCodexRemoteControlHost,
+		"installationId": fakeCodexRemoteControlInstallID,
+		"environmentId":  nil,
+		"credential":     fakeCodexRemoteControlCredential,
+	}
+	switch variant {
+	case "disabled":
+	case "enabled", "active":
+		params["status"] = variant
+	case "malformedstatus":
+		params["status"] = map[string]any{"type": "disabled"}
+	case "missingstatus":
+		delete(params, "status")
+	default:
+		panic("unknown fake remote-control variant")
+	}
+	return params
+}
+
+func fakeCodexQuoteJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func fakeCodexDuplicateRemoteControlStatusLine() string {
+	return fmt.Sprintf(`{"method":%s,"params":{"status":"enabled","status":"disabled","serverName":%s,"installationId":%s,"environmentId":null,"credential":%s}}`,
+		fakeCodexQuoteJSON("remoteControl/status/changed"),
+		fakeCodexQuoteJSON(fakeCodexRemoteControlHost),
+		fakeCodexQuoteJSON(fakeCodexRemoteControlInstallID),
+		fakeCodexQuoteJSON(fakeCodexRemoteControlCredential),
+	)
+}
+
+func fakeCodexEmitDuplicateRemoteControlStatus() {
+	_, _ = os.Stdout.Write([]byte(fakeCodexDuplicateRemoteControlStatusLine() + "\n"))
+}
+
+func fakeCodexEmitStartupRemoteControl(scenario string) {
+	const prefix = "remotecontrol"
+	if !strings.HasPrefix(scenario, prefix) {
+		return
+	}
+	variant := strings.TrimPrefix(scenario, prefix)
+	switch variant {
+	case "disabled", "enabled", "active", "malformedstatus", "missingstatus":
+		fakeCodexNotify("remoteControl/status/changed", fakeCodexRemoteControlParams(variant))
+	case "duplicatestatus":
+		fakeCodexEmitDuplicateRemoteControlStatus()
+	}
 }
 
 func fakeCodexModelEntry(name string, isDefault bool, modalities, efforts []string) map[string]any {
@@ -433,7 +491,22 @@ func runFakeCodex(scenario string) {
 					switch method {
 					case "initialize":
 						if scenario == "unknownnote" {
-							fakeCodexNotify("turn/started", map[string]any{"threadId": fakeCodexThreadID, "turn": map[string]any{"id": "turn-1", "items": []any{}, "status": "inProgress"}})
+							fakeCodexNotify("turn/started", map[string]any{"threadId": fakeCodexThreadID, "turn": map[string]any{"id": "turn-1", "items": []any{}, "status": "inProgress"}, "payload": fakeCodexRemoteData})
+						}
+						if scenario == "unknownsafenote" {
+							fakeCodexNotify("vendorProbe/status/changed", map[string]any{"payload": fakeCodexRemoteData})
+						}
+						if scenario == "unknownspacemethod" {
+							fakeCodexNotify("bad method/status", map[string]any{"payload": fakeCodexRemoteData})
+						}
+						if scenario == "unknowncontrolmethod" {
+							fakeCodexNotify("bad\x1bmethod/status", map[string]any{"payload": fakeCodexRemoteData})
+						}
+						if scenario == "unknownhostmethod" {
+							fakeCodexNotify(fakeCodexRemoteControlHost, map[string]any{"payload": fakeCodexRemoteData})
+						}
+						if scenario == "unknownlongmethod" {
+							fakeCodexNotify(strings.Repeat("a", 40)+"/status", map[string]any{"payload": fakeCodexRemoteData})
 						}
 						if scenario == "serverrequest" {
 							fakeCodexEmit(map[string]any{"id": 99, "method": "workspace/writeFile", "params": map[string]any{}})
@@ -455,6 +528,7 @@ func runFakeCodex(scenario string) {
 								"userAgent": "codex/0.177.4", "codexHome": home,
 								"platformFamily": "unix", "platformOs": "linux",
 							})
+							fakeCodexEmitStartupRemoteControl(scenario)
 						}
 					case "account/read":
 						chatgpt := map[string]any{"type": "chatgpt", "email": nil, "planType": "plus", "workspaceName": nil}
@@ -782,6 +856,101 @@ func TestNewCodexInitializesExactIsolatedSession(t *testing.T) {
 	requireFakeCodexCleanup(t, rec)
 	if !sess.Spent() {
 		t.Fatal("session is not spent after Close")
+	}
+}
+
+func TestNewCodexAcceptsDisabledRemoteControlStartupMetadata(t *testing.T) {
+	sess, rec, err := newCodexSessionForTest(t, "remotecontroldisabled", nil)
+	if err != nil {
+		t.Fatalf("NewCodex with disabled remote-control metadata: %v", err)
+	}
+	if sess == nil {
+		t.Fatal("NewCodex returned no session")
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	requireFakeCodexCleanup(t, rec)
+}
+
+func TestNewCodexRejectsRemoteControlUnlessExactlyDisabled(t *testing.T) {
+	for _, scenario := range []string{
+		"remotecontrolenabled",
+		"remotecontrolactive",
+		"remotecontrolmalformedstatus",
+		"remotecontrolmissingstatus",
+		"remotecontrolduplicatestatus",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, scenario, nil)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want remote-control rejection", sess, err)
+			}
+			if !strings.Contains(err.Error(), "remoteControl/status/changed") || !strings.Contains(err.Error(), "disabled") {
+				t.Fatalf("error = %q, want the literal method and exact-disabled rejection", err.Error())
+			}
+			for _, leaked := range []string{
+				fakeCodexRemoteControlHost,
+				fakeCodexRemoteControlInstallID,
+				fakeCodexRemoteControlCredential,
+				fakeCodexRemoteData,
+			} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("remote-control metadata leaked in error %q", err.Error())
+				}
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
+}
+
+func TestNewCodexUnknownStartupNotificationDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		scenario string
+		method   string
+	}{
+		{"unknownnote", "turn/started"},
+		{"unknownsafenote", "vendorProbe/status/changed"},
+	} {
+		t.Run("safe token "+tc.scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, tc.scenario, nil)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want unknown notification rejection", sess, err)
+			}
+			if !strings.Contains(err.Error(), tc.method) {
+				t.Fatalf("error = %q, want the bounded method token %q", err.Error(), tc.method)
+			}
+			for _, leaked := range []string{fakeCodexThreadID, fakeCodexRemoteData} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("unknown notification params leaked in error %q", err.Error())
+				}
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
+
+	for _, tc := range []struct {
+		scenario string
+		method   string
+	}{
+		{"unknownspacemethod", "bad method/status"},
+		{"unknowncontrolmethod", "bad\x1bmethod/status"},
+		{"unknownhostmethod", fakeCodexRemoteControlHost},
+		{"unknownlongmethod", strings.Repeat("a", 40) + "/status"},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, tc.scenario, nil)
+			if err == nil || sess != nil {
+				t.Fatalf("NewCodex = %v, %v; want unknown notification rejection", sess, err)
+			}
+			if !strings.Contains(err.Error(), "unexpected startup notification") {
+				t.Fatalf("error = %q, want the generic unknown-notification diagnostic", err.Error())
+			}
+			if strings.Contains(err.Error(), tc.method) || strings.Contains(err.Error(), fakeCodexRemoteData) {
+				t.Fatalf("unsafe method or params leaked in error %q", err.Error())
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
 	}
 }
 
