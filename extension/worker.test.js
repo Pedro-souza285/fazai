@@ -100,6 +100,42 @@ class Scheduler {
   }
 }
 
+function installBrowserTimers(t, scheduler) {
+  const previous = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+  };
+  globalThis.setTimeout = function setTimeout(callback, delay) {
+    if (this !== globalThis) throw new TypeError('Illegal invocation');
+    return scheduler.setTimeout(callback, delay);
+  };
+  globalThis.clearTimeout = function clearTimeout(id) {
+    if (this !== globalThis) throw new TypeError('Illegal invocation');
+    return scheduler.clearTimeout(id);
+  };
+  t.after(() => {
+    globalThis.setTimeout = previous.setTimeout;
+    globalThis.clearTimeout = previous.clearTimeout;
+  });
+}
+
+function makeRuntimeChrome() {
+  const chrome = new FakeChrome();
+  chrome.runtime.onStartup = new FakeEvent();
+  chrome.runtime.onInstalled = new FakeEvent();
+  return chrome;
+}
+
+function installGlobalChrome(t, chrome) {
+  const hadChrome = Object.hasOwn(globalThis, 'chrome');
+  const previous = globalThis.chrome;
+  globalThis.chrome = chrome;
+  t.after(() => {
+    if (hadChrome) globalThis.chrome = previous;
+    else delete globalThis.chrome;
+  });
+}
+
 function deferred() {
   let resolve;
   let reject;
@@ -783,4 +819,135 @@ test('oversized call envelopes are rejected before dispatch', (t) => {
   assert.deepEqual(replies(port), [
     { type: 'reply', id: 'too-large', error: 'Browser call is too large' },
   ]);
+});
+
+test('default timers bind native setTimeout and clearTimeout to globalThis', (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const chrome = new FakeChrome();
+  const transport = createNativeTransport({
+    chrome,
+    dispatch: async () => ({ text: 'ok' }),
+    now: () => scheduler.current,
+    initialReconnectDelayMs: 100,
+    readyTimeoutMs: 300,
+  });
+  t.after(() => transport.stop());
+
+  transport.start();
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  chrome.ports[0].onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(transport.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+  scheduler.advance(300);
+  assert.equal(chrome.ports[0].disconnects, 0);
+
+  chrome.ports[0].onDisconnect.emit();
+  assert.equal(transport.ready, false);
+  assert.equal(scheduler.timers.size, 1);
+  scheduler.advance(99);
+  assert.equal(chrome.ports.length, 1);
+  scheduler.advance(1);
+  assert.equal(chrome.ports.length, 2);
+  assert.deepEqual(chrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  transport.stop();
+  assert.equal(chrome.ports[1].disconnects, 1);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('worker module registers lifecycle listeners synchronously and connects once', async (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const chrome = makeRuntimeChrome();
+  installGlobalChrome(t, chrome);
+
+  const workerModule = await import('./worker.js?case=top-level-lifecycle');
+
+  assert.equal(chrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(chrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.hostNames, [HOST_NAME]);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  const worker = workerModule.startWorker(chrome);
+  t.after(() => worker.stop());
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+
+  chrome.runtime.onInstalled.emit({ reason: 'install' });
+  chrome.runtime.onStartup.emit();
+  assert.equal(workerModule.startWorker(chrome), worker);
+  assert.equal(chrome.ports.length, 1);
+  assert.deepEqual(chrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  const port = chrome.ports[0];
+  port.onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(worker.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+
+  port.onDisconnect.emit();
+  assert.equal(worker.ready, false);
+  assert.equal(scheduler.timers.size, 1);
+  scheduler.advance(249);
+  assert.equal(chrome.ports.length, 1);
+  scheduler.advance(1);
+  assert.equal(chrome.ports.length, 2);
+  assert.deepEqual(chrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  chrome.ports[1].onMessage.emit({ type: 'ready', version: PROTOCOL_VERSION });
+  assert.equal(worker.ready, true);
+  assert.equal(scheduler.timers.size, 0);
+});
+
+test('fresh worker evaluation registers listeners and startup events wake one connection', async (t) => {
+  const scheduler = new Scheduler();
+  installBrowserTimers(t, scheduler);
+  const firstChrome = makeRuntimeChrome();
+  installGlobalChrome(t, firstChrome);
+
+  const firstModule = await import('./worker.js?case=restart-first');
+  assert.equal(firstChrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(firstChrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(firstChrome.ports.length, 1);
+  assert.deepEqual(firstChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  const firstWorker = firstModule.startWorker(firstChrome);
+  t.after(() => firstWorker.stop());
+  assert.equal(firstChrome.ports.length, 1);
+  firstWorker.stop();
+  assert.equal(scheduler.timers.size, 0);
+
+  const secondChrome = makeRuntimeChrome();
+  globalThis.chrome = secondChrome;
+  const secondModule = await import('./worker.js?case=restart-second');
+  assert.equal(secondChrome.runtime.onStartup.listeners.size, 1);
+  assert.equal(secondChrome.runtime.onInstalled.listeners.size, 1);
+  assert.equal(secondChrome.ports.length, 1);
+  assert.deepEqual(secondChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  const secondWorker = secondModule.startWorker(secondChrome);
+  t.after(() => secondWorker.stop());
+
+  assert.notEqual(secondWorker, firstWorker);
+  assert.equal(secondChrome.ports.length, 1);
+  assert.deepEqual(secondChrome.ports[0].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+
+  secondWorker.stop();
+  assert.equal(secondChrome.ports[0].disconnects, 1);
+  assert.equal(secondChrome.ports.length, 1);
+
+  secondChrome.runtime.onStartup.emit();
+  assert.equal(secondChrome.ports.length, 2);
+  assert.deepEqual(secondChrome.ports[1].posted, [{ type: 'hello', version: PROTOCOL_VERSION }]);
+  assert.equal(scheduler.timers.size, 1);
+
+  secondChrome.runtime.onInstalled.emit({ reason: 'update' });
+  assert.equal(secondChrome.ports.length, 2);
+  assert.equal(scheduler.timers.size, 1);
 });
