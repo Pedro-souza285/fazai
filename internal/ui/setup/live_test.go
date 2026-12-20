@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"testing"
 
+	coreglib "github.com/diamondburned/gotk4/pkg/core/glib"
 	"github.com/diamondburned/gotk4/pkg/gio/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
@@ -55,6 +56,7 @@ func TestLiveSetup(t *testing.T) {
 	t.Run("Checks", testLiveChecks)
 	t.Run("Agent", testLiveAgent)
 	t.Run("Browser", testLiveBrowser)
+	t.Run("Updates", testLiveUpdates)
 }
 
 // testLiveChecks shows the page with failing checks, at full and narrow width, rechecks to
@@ -374,6 +376,207 @@ func testLiveBrowser(t *testing.T) {
 	if r := p.rows[CheckBrowser]; r.mark.kind != markOK || r.detail.Visible() {
 		t.Errorf("connected browser row: mark %d detail visible %v, want a working row",
 			r.mark.kind, r.detail.Visible())
+	}
+}
+
+// testLiveUpdates pins the event-time widget work: initial details are hidden and
+// unselectable, unchanged rows/titles/notes and repeated failure texts do no label work,
+// hidden details keep their cached text but cannot be selected, changed text updates once,
+// and an agent switch clears the prior agent's detail even while hidden.
+func testLiveUpdates(t *testing.T) {
+	w := pagetest.New(t, style.WindowClass)
+	failing := liveFailing
+	failing.Claude = "claude isn't logged in. Run claude login, then press Check again."
+	ctl := &liveCtl{
+		status:   core.Status{Health: failing, Settings: core.Settings{Agent: core.AgentClaude}},
+		settings: core.Settings{Agent: core.AgentClaude},
+	}
+	p := New(ctl, w.Post)
+	t.Cleanup(p.Close)
+	for id := CheckID(0); id < numChecks; id++ {
+		if d := p.rows[id].detail; d.Visible() || d.Selectable() {
+			t.Errorf("built row %d detail visible=%v selectable=%v; want hidden and unselectable", id, d.Visible(), d.Selectable())
+		}
+	}
+	p.Open()
+	w.Show(p.Root(), style.WindowCSS(false), style.ClassPanel)
+	w.Until("the failing details laid out", func() bool {
+		return p.rows[CheckClaude].detail.Mapped() && p.rows[CheckBrowser].link.Mapped()
+	})
+
+	// Expected widget copy comes from the model's own presentation, not a mirrored table.
+	view := func(h core.Health) pageView {
+		return present(NewModel(core.Status{Health: h, Settings: ctl.settings}).View())
+	}
+	pendingView := func(agent core.AgentKind) pageView {
+		m := NewModel(core.Status{Settings: core.Settings{Agent: core.AgentClaude}})
+		m.SetAgent(agent)
+		return present(m.View())
+	}
+	checkPage := func(step string, want pageView) {
+		t.Helper()
+		if got := p.summary.Text(); got != want.summary {
+			t.Errorf("%s: summary %q, want %q", step, got, want.summary)
+		}
+		if p.doctor.Visible() != (want.doctor != "") || p.compositor.Visible() != (want.compositor != "") {
+			t.Errorf("%s: note visible doctor=%v compositor=%v, want doctor=%v compositor=%v",
+				step, p.doctor.Visible(), p.compositor.Visible(), want.doctor != "", want.compositor != "")
+		}
+		if want.doctor != "" && p.doctor.Text() != want.doctor {
+			t.Errorf("%s: doctor text %q, want %q", step, p.doctor.Text(), want.doctor)
+		}
+		if want.compositor != "" && p.compositor.Text() != want.compositor {
+			t.Errorf("%s: compositor text %q, want %q", step, p.compositor.Text(), want.compositor)
+		}
+		for id := CheckID(0); id < numChecks; id++ {
+			r, w := p.rows[id], want.rows[id]
+			if got := r.title.Text(); got != w.title {
+				t.Errorf("%s: row %d title %q, want %q", step, id, got, w.title)
+			}
+			if r.tag.Visible() != w.optional {
+				t.Errorf("%s: row %d optional tag visible=%v, want %v", step, id, r.tag.Visible(), w.optional)
+			}
+			if r.detail.Visible() != (w.detail != "") {
+				t.Errorf("%s: row %d detail visible=%v, want %v", step, id, r.detail.Visible(), w.detail != "")
+			}
+			if w.detail != "" {
+				if !r.detail.Selectable() || r.detail.Text() != w.detail {
+					t.Errorf("%s: row %d detail selectable=%v text=%q, want %q", step, id, r.detail.Selectable(), r.detail.Text(), w.detail)
+				}
+			} else if r.detail.Selectable() {
+				t.Errorf("%s: hidden row %d detail is selectable", step, id)
+			}
+			if r.mark.kind != w.mark {
+				t.Errorf("%s: row %d mark %d, want %d", step, id, r.mark.kind, w.mark)
+			}
+			if muted := r.mark.area.HasCSSClass(style.ClassMuted); muted != (w.mark != markFailed) {
+				t.Errorf("%s: row %d mark muted=%v for mark %d", step, id, muted, w.mark)
+			}
+			if r.link != nil && r.link.Visible() != w.link {
+				t.Errorf("%s: browser link visible=%v, want %v", step, r.link.Visible(), w.link)
+			}
+		}
+	}
+	failView, healthyView := view(failing), view(core.Health{})
+	checkPage("initial", failView)
+
+	// Count every label text change through public GTK notify signals.
+	type labelNotifier interface {
+		NotifyProperty(string, func()) coreglib.SignalHandle
+	}
+	name := func(prefix string, id CheckID) string { return fmt.Sprintf("%s-%d", prefix, id) }
+	counts := map[string]*int{}
+	watch := func(key string, l labelNotifier) {
+		n := 0
+		counts[key] = &n
+		l.NotifyProperty("label", func() { n++ })
+	}
+	for id := CheckID(0); id < numChecks; id++ {
+		watch(name("title", id), p.rows[id].title)
+		watch(name("detail", id), p.rows[id].detail)
+	}
+	watch("summary", p.summary)
+	watch("doctor", p.doctor)
+	watch("compositor", p.compositor)
+	reset := func() {
+		for _, n := range counts {
+			*n = 0
+		}
+	}
+	expectOnly := func(step string, changed ...string) {
+		t.Helper()
+		ok := map[string]bool{}
+		for _, k := range changed {
+			ok[k] = true
+		}
+		for k, n := range counts {
+			if *n != 0 && !ok[k] {
+				t.Errorf("%s: %s label changed %d times, want unchanged", step, k, *n)
+			}
+		}
+	}
+	expectCount := func(step, key string, want int) {
+		t.Helper()
+		if got := *counts[key]; got != want {
+			t.Errorf("%s: %s label changed %d times, want %d", step, key, got, want)
+		}
+	}
+
+	// Healthy hides details and notes without clearing their cached text.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}})
+	checkPage("healthy", healthyView)
+	expectOnly("healthy", "summary")
+	expectCount("healthy", "summary", 1)
+	if p.doctor.Text() != failView.doctor || p.compositor.Text() != failView.compositor ||
+		p.rows[CheckClaude].detail.Text() != failView.rows[CheckClaude].detail {
+		t.Error("healthy cleared hidden detail or note text instead of caching it")
+	}
+
+	// The same failing report reappears from the cache without label text work.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &failing})
+	checkPage("failing", failView)
+	expectOnly("failing", "summary")
+	expectCount("failing", "summary", 1)
+
+	// A changed fix updates only that detail label.
+	reset()
+	changed := failing
+	changed.Hex = "Hex isn't running. Start Hex, then press Check again."
+	changedView := view(changed)
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &changed})
+	checkPage("changed", changedView)
+	expectOnly("changed", name("detail", CheckHex))
+	expectCount("changed", name("detail", CheckHex), 1)
+
+	// Hide again, then switch the agent while the page is healthy: the hidden cached
+	// prior-agent detail is cleared, other rows keep their cached text, and no probe runs.
+	reset()
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &core.Health{}})
+	checkPage("healthy again", healthyView)
+	expectOnly("healthy again", "summary")
+	reset()
+	ctl.settings.Agent = core.AgentCodex
+	p.Apply(core.Event{Kind: core.EvSettings})
+	checkPage("pending hidden", pendingView(core.AgentCodex))
+	if ctl.rechecks != 0 {
+		t.Errorf("pending switch probed %d times, want none", ctl.rechecks)
+	}
+	expectOnly("pending hidden", "summary", name("title", CheckClaude), name("detail", CheckClaude))
+	expectCount("pending hidden", name("detail", CheckClaude), 1)
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Selectable() {
+		t.Errorf("pending hidden agent detail text=%q visible=%v selectable=%v; want cleared and hidden", r.detail.Text(), r.detail.Visible(), r.detail.Selectable())
+	}
+	for id := CheckID(1); id < numChecks; id++ {
+		if got, want := p.rows[id].detail.Text(), changedView.rows[id].detail; got != want {
+			t.Errorf("pending switch changed cached row %d detail to %q, want %q", id, got, want)
+		}
+	}
+
+	// The fresh agent report shows its failure and reuses the cached doctor note.
+	reset()
+	codexFail := core.Health{Claude: "codex isn't logged in. Run codex login."}
+	p.Apply(core.Event{Kind: core.EvHealth, Health: &codexFail})
+	checkPage("codex", view(codexFail))
+	expectOnly("codex", "summary", name("detail", CheckClaude))
+	expectCount("codex", name("detail", CheckClaude), 1)
+	if p.doctor.Text() != failView.doctor || !p.doctor.Visible() {
+		t.Error("codex failure did not show the cached doctor note")
+	}
+
+	// Switching while the prior agent's failure is visible hides and clears it too.
+	reset()
+	ctl.settings.Agent = core.AgentOpenCode
+	p.Apply(core.Event{Kind: core.EvSettings})
+	checkPage("pending visible", pendingView(core.AgentOpenCode))
+	if ctl.rechecks != 0 {
+		t.Errorf("second pending switch probed %d times, want none", ctl.rechecks)
+	}
+	expectOnly("pending visible", "summary", name("title", CheckClaude), name("detail", CheckClaude))
+	expectCount("pending visible", name("detail", CheckClaude), 1)
+	if r := p.rows[CheckClaude]; r.detail.Text() != "" || r.detail.Visible() || r.detail.Selectable() {
+		t.Errorf("pending visible agent detail text=%q visible=%v selectable=%v; want cleared and hidden", r.detail.Text(), r.detail.Visible(), r.detail.Selectable())
 	}
 }
 
