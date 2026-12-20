@@ -51,6 +51,7 @@ func (o recOverlay) Pulse(p desktop.Point, k core.PulseKind) {
 		o.onPulse()
 	}
 }
+func (o recOverlay) PassThrough(_ context.Context, fn func() error) error { return fn() }
 func (o recOverlay) HideForCapture(_ context.Context, fn func() error) error {
 	o.r.add("hide")
 	err := fn()
@@ -221,10 +222,10 @@ func decodeImage(t *testing.T, res mcp.CallResult) (int, int) {
 func TestListTools(t *testing.T) {
 	d := newDeps(t)
 	list := d.reg.List()
-	want := []string{"screenshot", "click", "double_click", "right_click", "move", "drag",
+	want := append([]string{"screenshot", "click", "double_click", "right_click", "move", "drag",
 		"scroll", "type_text", "press_keys", "windows", "focus_window",
 		"elements", "click_element", "set_text",
-		"launch_app", "open_url", "clipboard_get", "clipboard_set", "annotate", "clear_annotations", "wait", "run_command"}
+		"launch_app", "open_url", "clipboard_get", "clipboard_set", "annotate", "clear_annotations", "wait", "run_command"}, wantBrowserToolNames...)
 	if len(list) != len(want) {
 		t.Fatalf("got %d tools, want %d", len(list), len(want))
 	}

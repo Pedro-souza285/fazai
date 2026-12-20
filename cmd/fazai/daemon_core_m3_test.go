@@ -126,7 +126,7 @@ func TestNewCoreReportsUnreadableHistory(t *testing.T) {
 // The daemon probe set is doctor's without takeover: the watcher reports that live.
 func TestDaemonCheckerHasNoTakeoverProbe(t *testing.T) {
 	covered := map[health.Check]bool{}
-	for _, p := range daemonChecker().Probes {
+	for _, p := range daemonChecker(core.AgentClaude).Probes {
 		for _, c := range p.Checks {
 			covered[c] = true
 		}
@@ -138,6 +138,41 @@ func TestDaemonCheckerHasNoTakeoverProbe(t *testing.T) {
 	}
 	if covered[health.Takeover] {
 		t.Error("the daemon probes takeover; its own watcher reports it live")
+	}
+	if covered[health.Browser] {
+		t.Error("the daemon probes browser; its own bridge reports it live")
+	}
+}
+
+// The daemon's production checker selects the agent probe anew from the kind every run. An empty
+// PATH makes each CLI fail before it can start, so the probe's own label identifies the dispatch.
+func TestDaemonCheckerUsesSelectedAgentProbe(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, tc := range []struct {
+		kind    core.AgentKind
+		label   string
+		summary string
+	}{
+		{core.AgentClaude, "Claude Code", "Claude Code isn't installed"},
+		{core.AgentCodex, "Codex CLI", "Codex CLI isn't installed"},
+		{core.AgentOpenCode, "OpenCode", "OpenCode isn't installed"},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			var agents []health.Probe
+			for _, p := range daemonChecker(tc.kind).Probes {
+				if len(p.Checks) == 1 && p.Checks[0] == health.Claude {
+					agents = append(agents, p)
+				}
+			}
+			if len(agents) != 1 {
+				t.Fatalf("daemon checker has %d selected-agent probes, want 1", len(agents))
+			}
+			rep := (&health.Checker{Probes: agents}).Run(context.Background())
+			r, ok := rep.Result(health.Claude)
+			if !ok || r.Title() != tc.label || r.Status != health.Failed || r.Summary != tc.summary {
+				t.Fatalf("selected-agent result %+v (ok %v), want %s failing as %q", r, ok, tc.label, tc.summary)
+			}
+		})
 	}
 }
 
@@ -193,7 +228,7 @@ func (f *fakeProbes) set(rep health.Report) {
 	f.mu.Unlock()
 }
 
-func (f *fakeProbes) run(context.Context) health.Report {
+func (f *fakeProbes) run(context.Context, core.AgentKind) health.Report {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.runs++

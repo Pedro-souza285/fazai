@@ -13,11 +13,19 @@ system and goldens (MIT); part B owns this file and may refine it.
   maps after it, so it stays above the overlay canvas, and every canvas keeps the capsule and an
   8 px margin around it free of dim, shapes and pulses. The capsule adjusts its width and height
   limits when the output resizes.
+- **Yolo marker**. While Yolo is on, the capsule carries the quiet text "Yolo mode" in every
+  state. Whenever the HUD would otherwise hide, a compact idle island remains for the marker.
+  Screenshots still hide it.
 - **Overlay canvas** (layer-shell, overlay layer, one per output, anchored to all edges,
   exclusive zone -1, empty input region = click-through, no keyboard). Draws click pulses and
-  annotations. Hidden completely during screenshots.
+  annotations.
 - **Main window**. The main window is a normal toplevel with a 200 px sidebar and a content
   panel. See Main window below.
+- **Pointer pass-through**. Before a tool click, move, drag or scroll is sent, the HUD capsule
+  and main window ignore pointer input. The overlay canvas already does. The surfaces stay
+  visible. Any already-mapped GTK popups are dismissed once at the start, and the action waits
+  for their unmap. Normal hit testing returns after the last simultaneous pass ends.
+- **Screenshot hiding**. Every fazai surface unmaps before a screenshot is taken.
 
 ## Color
 
@@ -104,18 +112,69 @@ Open it with `fazai ctl show window`.
   and scrolling, and navigation is instant. Conversations shows the list beside the transcript
   from a page width of about 600 px and one pane at a time below that. Delete asks for one
   confirmation.
-- **Settings.** Controls edit a draft. Nothing is sent until Save or Enter in a field, and
-  Save and Discard are enabled only while the draft differs from the saved settings. A save is
-  validated first. On success the header says "Applied" until the next edit or reopen, and the
-  HUD edge and overlay follow at once. Applied means in effect, since the disk write comes later
-  and a failed one arrives as a notice. A refused save keeps every draft and shows its error.
-  Reopening the page keeps edited fields and takes the rest from the current settings. Fields
-  the page does not edit are saved unchanged.
-- **Setup.** Six checks in the order `fazai doctor` prints them, and only accessibility is
-  optional. The page shows the backend's text as written, and Check again asks the controller
-  to run them again. It never probes or runs anything itself. The niri shortcuts have a Copy
-  button and mirror `packaging/niri-binds.kdl`, which is where the bindings are defined. The
-  start-at-login command is selectable text and is never run.
+- **Settings.** Controls edit a draft. The draft is saved only by Save or by Enter in the
+  language or follow-up field. Save and Discard changes are enabled only while it differs from
+  the saved settings. Before writing, untouched fields follow the current settings and deliberate
+  edits win. A save is validated first. On success the header says "Applied" until the next edit
+  or reopen, and the HUD edge and overlay follow at once. Applied means in effect, since the
+  disk write comes later and a failed one arrives as a notice. A refused save keeps every draft
+  and shows its error. Reopening the page keeps edited fields and takes the rest from the current
+  settings. Fields the page does not edit are saved unchanged.
+- **Agent and model.** "Conversation agent" offers Claude Code, Codex and OpenCode. An empty
+  saved agent means Claude Code. Agent and model stay paired. Switching agents clears the draft
+  model and model search. Choosing the same agent does not. The setup line describes only the
+  saved agent. A returned model list does not mean that agent's login check passed. The inline
+  picker asks for vision models on demand. It pages them eight at a time and caps the list at
+  six plain row heights. "Default model" is separate from every returned ID. Rows show names
+  and exact IDs. The picker shows loading, failure with Retry, no models and no matches.
+  "Search models" only filters the cached list. It never edits the draft or enables Save. A
+  selection missing from the list or hidden by search stays selected. Effort is visible only
+  for Claude Code and Codex. Up and Down move between the default row and the filtered models,
+  crossing page edges. Home and End jump to the first and last match. Page Up and Page Down
+  turn pages and keep the row position where possible. Enter and Space keep GTK's normal
+  activation. Hiding effort moves focus to the agent choice. Focus on Save, Discard changes
+  or Dismiss moves on when they become unavailable. When activating a paging button disables
+  it, focus moves to the first model row.
+- **Approvals.** The choices are "Important steps", "Every change", "Commands only" and "Yolo".
+  Commands only still asks before shell commands. Yolo asks for nothing and warns that even
+  shell commands run without asking. "Require takeover detection" means fazai acts only while
+  it can tell when the user touches the mouse or keyboard. Physical takeover pauses a turn.
+  With keyboard focus in the HUD, Enter submits a non-blank open entry or allows a live
+  approval. Esc dismisses an open entry. Without an open entry, it denies a live approval,
+  cancels a busy turn, or closes the resting HUD. Key repeats do nothing. Closing the resting
+  HUD leaves the Yolo idle marker while Yolo is on.
+- **Setup.** Seven checks in fixed order. The first six match `fazai doctor`. They are the saved
+  agent, Hex, takeover detection, virtual input, screen capture and accessibility. Browser
+  extension follows. Accessibility and browser extension are optional and never count in the
+  problem summary. The first row uses the saved agent's name. When the saved agent changes, that
+  row is unchecked until the next report. The page shows the backend's text as written, and Check
+  again asks the controller to run them again. It never probes or runs anything itself. Detail
+  text is selectable and keyboard-focusable while shown. If hiding a detail or the browser link
+  removes the focused control, focus moves to Check again. A disconnected browser extension shows
+  "Install the browser extension", a keyboard-focusable link to
+  [the extension page](https://nathabonfim59.github.io/fazai/browser). The niri shortcuts have
+  a Copy button and mirror `packaging/niri-binds.kdl`, which is where the bindings are defined.
+  The start-at-login command is selectable text and is never run.
+
+## System tray
+
+The tray is a StatusNotifierItem on the session bus. It registers with
+`org.kde.StatusNotifierWatcher` at `/StatusNotifierWatcher`. Without a session bus or watcher,
+no tray icon appears and fazai continues without a warning. While the bus stays available,
+registration is tried again when a watcher appears or restarts. Primary activation is the Open
+fazai action.
+
+- **Icon.** A dark rounded square carries the state mark. Idle uses the capsule mark, listening
+  a microphone, transcribing a waveform, thinking dots, acting a bolt, waiting an attention
+  triangle, paused two bars, done a check and error a cross. Yolo adds a small triangle. Waiting,
+  paused and error report NeedsAttention. The other states report Active.
+- **Menu.** The flat order is "Talk", "Type a request", "New conversation", "Open fazai",
+  "Yolo mode", "Pause" or "Resume", and "Quit". Type a request is enabled only in idle, done
+  and error. Talk is enabled in those states and while listening, where it becomes "Stop
+  listening". New conversation, Open fazai, Yolo mode and Quit are always enabled. Pause is
+  enabled only while thinking, acting or paused, and paused changes it to Resume. Yolo mode is
+  checked while on. Turning it off returns approvals to "Important steps". Disabled entries do
+  nothing.
 
 ## Motion
 

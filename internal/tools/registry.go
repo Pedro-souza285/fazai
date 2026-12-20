@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nathabonfim59/fazai/internal/browser"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/mcp"
@@ -41,6 +42,9 @@ type Dependencies struct {
 	Windows desktop.Windows
 	A11y    desktop.A11y
 	Overlay core.Overlay
+	// Browser is the daemon-owned browser session bridge. Browser tools are always listed, even
+	// when it is nil; calls fail clearly while no extension is connected.
+	Browser *browser.Bridge
 
 	// ShowOverlay reports whether pulse markers should be drawn (Settings.ShowOverlay).
 	// Nil means always draw. The pre-input delay happens either way.
@@ -117,7 +121,7 @@ func New(deps Dependencies) (*Registry, error) {
 		delay:  pulseDelay,
 		shots:  map[string]shot{},
 	}
-	for _, d := range toolDefs() {
+	for _, d := range append(toolDefs(), browserDefs(deps.Browser)...) {
 		raw, err := buildSchema(d)
 		if err != nil {
 			return nil, err
@@ -309,6 +313,15 @@ func (r *Registry) beforeInput(ctx context.Context, target *desktop.Point, kind 
 	case <-t.C:
 		return ctx.Err()
 	}
+}
+
+// passThrough runs a pointer action with every fazai surface ignoring the pointer, so a target
+// under the HUD gets the click instead of the HUD.
+func (r *Registry) passThrough(ctx context.Context, fn func() error) error {
+	if r.deps.Overlay == nil {
+		return fn()
+	}
+	return r.deps.Overlay.PassThrough(ctx, fn)
 }
 
 func (r *Registry) showOverlay() bool {

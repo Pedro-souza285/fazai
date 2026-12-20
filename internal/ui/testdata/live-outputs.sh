@@ -3,7 +3,7 @@
 # Run it through the container so host flags stay behind the opt-in boundary:
 #
 #   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-outputs.sh \
-#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|both]
+#       [smoke|canvas|overlay|conversations|settings|setup|pages|window|shell|pointer|both]
 #
 # Every session boots its own private headless sway (software renderer, no input
 # devices, three outputs) in a fresh /tmp/fazai-live.*/xdg runtime, so nothing
@@ -21,6 +21,8 @@
 #   canvas         ./internal/ui/canvas        ^TestLiveCanvas$
 #   overlay        ./internal/ui               ^TestLiveOverlay$
 #   window         ./internal/ui               ^TestLiveWindow$
+#   pointer        ./internal/ui/capture/pointergtk and ./internal/ui/hud
+#                  frame-barrier, real-pointer input-region and HUD restore tests
 #   interaction    ./internal/ui               ^TestLiveInteraction$ (real keys and
 #                  pointer through a virtual keyboard and pointer, warmed before the
 #                  window maps; keyboard and focus of the window and its pages)
@@ -28,11 +30,12 @@
 #   shell          ./internal/ui/window        ^TestLiveShell$ (the window shell with fake
 #                  pages; at least 4 PNGs)
 #   conversations  ./internal/ui/conversations ^TestLiveConversations$
-#   settings       ./internal/ui/settings      ^TestLiveSettings$
+#   settings       ./internal/ui/settings      ^TestLiveSettings$ and ^TestLiveSettingsPicker$
 #   setup          ./internal/ui/setup         ^TestLiveSetup$
 #   pages          conversations, settings and setup: all three binaries are
 #                  built before the first compositor starts, then each runs in
-#                  a fresh session
+#                  a fresh session (settings runs the page and picker in separate
+#                  processes)
 #   both     canvas then overlay, each in a fresh runtime with all outputs clean.
 # A run where the named test does not pass (including "no tests to run" and
 # skips) fails; the page and window modes also fail when they export no PNG, and the
@@ -74,9 +77,9 @@ if [[ -z ${FAZAI_OUTPUTS_BOUND:-} ]]; then
 	exec timeout --signal=TERM --kill-after=10s 1500s "$dir/live-outputs.sh" "$@"
 fi
 mode=${1:-both}
-usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both]"
+usage="usage: live-outputs.sh [smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|pointer|both]"
 case "$mode" in
-	smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|both) ;;
+	smoke|canvas|overlay|conversations|settings|setup|pages|window|interaction|ime|shell|pointer|both) ;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -413,6 +416,9 @@ case "$mode" in
 		done
 		for page in "${pages[@]}"; do
 			run_test "$page" "./internal/ui/$page" "TestLive${page^}" 1
+			if [[ $page == settings ]]; then
+				run_test settings ./internal/ui/settings TestLiveSettingsPicker 1
+			fi
 		done
 		;;
 	window)
@@ -424,6 +430,14 @@ case "$mode" in
 		build_test interaction ./internal/ui \
 			./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
 		run_test interaction ./internal/ui TestLiveInteraction 1
+		;;
+	pointer)
+		build_test pointer ./internal/ui/capture/pointergtk ./internal/ui/capture/pointergtk
+		build_test hudpointer ./internal/ui/hud ./internal/ui/hud,./internal/ui/capture/pointergtk
+		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantCommitBarrier
+		run_test pointer ./internal/ui/capture/pointergtk TestLiveParticipantInputRegions
+		run_test pointer ./internal/ui/capture/pointergtk TestLivePopupPassThrough
+		run_test hudpointer ./internal/ui/hud TestLiveHUDPointerRestore
 		;;
 	ime)
 		build_test ime ./internal/ui/hud ./internal/ui/hud

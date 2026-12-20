@@ -2,21 +2,30 @@
 # Live niri harness for the click-through overlay (B-M2 2c) on Boat CI. Run it
 # through the container so host flags stay behind the opt-in boundary:
 #
-#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window]
+#   scripts/ci.sh env FAZAI_LIVE_UI=1 internal/ui/testdata/live-niri.sh [overlay|window|pointer|tray]
 #
 # niri has no headless backend, so the session nests it as a winit window under a
 # private Xvfb (one output), with its own /tmp/fazai-live.*/xdg runtime: nothing
 # of the user's desktop is reachable and no display or IPC variable is
 # inherited. It then runs ./internal/ui inside the private session:
-# ^TestLiveNiriOverlay$ (the default overlay mode) or ^TestLiveNiriWindow$
-# (window mode). A run where the test does not pass (including "no tests to
+# ^TestLiveNiriOverlay$ (the default overlay mode), ^TestLiveNiriWindow$
+# (window mode), ^TestLiveNiriPassThrough$ (pointer mode, the pass-through
+# proof) or ^TestLiveNiriTray$ (tray mode). A run where the test does not pass (including "no tests to
 # run" and skips), or that produces no captures, fails. The test binary is
 # built with -cover before any private process starts; coverage for the
 # packages the mode exercises is printed.
 #
+# Pointer mode differs in two ways: its niri config is generated from
+# niri-headless.kdl plus a window rule that tiles the test's receiving window
+# full-width at the output top (under the HUD capsule), and the test runs with
+# disposable XDG_CONFIG_HOME, XDG_STATE_HOME and FAZAI_SOCKET inside the private
+# session dir. Tray mode uses those disposable homes too, runs only the test
+# binary under dbus-run-session after niri is up, and configures the winit output
+# at scale 2.
+#
 # Environment handed to the test (besides GSK_RENDERER=cairo, FAZAI_LIVE_UI=1,
 # FAZAI_LIVE_PRIVATE=1, WAYLAND_DISPLAY, XDG_RUNTIME_DIR and NIRI_SOCKET of the
-# private niri):
+# private niri, plus DBUS_SESSION_BUS_ADDRESS and FAZAI_LIVE_TRAY=1 in tray mode):
 #   FAZAI_LIVE_DIR      owned transient dir; write PNGs as <scene>.<output>.png
 #   FAZAI_LIVE_LAYOUT   "winit=0,0,1280,800@1 ..." as reported by niri IPC
 #   FAZAI_LIVE_OUTPUT   the niri output name, e.g. winit
@@ -42,12 +51,12 @@ die() {
 
 [[ ${FAZAI_LIVE_UI:-} == 1 ]] || die "set FAZAI_LIVE_UI=1 to run the live niri proof"
 dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
+mode=${1:-overlay}
 if [[ -z ${FAZAI_NIRI_BOUND:-} ]]; then
 	export FAZAI_NIRI_BOUND=1
 	exec timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
 fi
-mode=${1:-overlay}
-usage="usage: live-niri.sh [overlay|window]"
+usage="usage: live-niri.sh [overlay|window|pointer|tray]"
 case "$mode" in
 	overlay)
 		test_name=TestLiveNiriOverlay
@@ -57,6 +66,14 @@ case "$mode" in
 		test_name=TestLiveNiriWindow
 		coverpkg=./internal/ui,./internal/ui/window,./internal/ui/conversations,./internal/ui/settings,./internal/ui/setup
 		;;
+	pointer)
+		test_name=TestLiveNiriPassThrough
+		coverpkg=./internal/ui,./internal/ui/hud,./internal/ui/capture,./internal/ui/window,./internal/tools
+		;;
+	tray)
+		test_name=TestLiveNiriTray
+		coverpkg=./internal/ui,./internal/ui/tray
+		;;
 	*) die "$usage" ;;
 esac
 (($# <= 1)) || die "$usage"
@@ -65,12 +82,16 @@ cd "$dir/../../.." # repo root: internal/ui/testdata -> .
 
 # Anything inherited from the user's session must not leak in.
 unset SWAYSOCK I3SOCK DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET \
-	HYPRLAND_INSTANCE_SIGNATURE FAZAI_SOCKET FAZAI_LIVE_DIR \
-	FAZAI_LIVE_LAYOUT FAZAI_LIVE_OUTPUT
+	HYPRLAND_INSTANCE_SIGNATURE FAZAI_SOCKET FAZAI_LIVE_DIR FAZAI_LIVE_TRAY \
+	FAZAI_LIVE_LAYOUT FAZAI_LIVE_OUTPUT NIRI_CONFIG XDG_CONFIG_HOME XDG_STATE_HOME
+unset DBUS_SESSION_BUS_ADDRESS
 
 for tool in niri Xvfb tr python3 base64 timeout mktemp go; do
 	command -v "$tool" >/dev/null || die "$tool isn't installed"
 done
+if [[ $mode == tray ]]; then
+	command -v dbus-run-session >/dev/null || die "dbus-run-session isn't installed"
+fi
 
 # --- cleanup: armed before any child starts ------------------------------------
 kids=()
@@ -103,10 +124,63 @@ drop_kid() { # pid already waited for
 	kids=("${keep[@]}")
 }
 
+# tray_cleanup unmounts FUSE mounts at or below the session tree, deepest first,
+# and reports leftover mounts and processes still using the private runtime dir.
+tray_cleanup() { # session tree
+	python3 -I - "$1" <<'PY'
+import os, pathlib, re, subprocess, sys
+root = os.fsencode(sys.argv[1].rstrip("/"))
+prefix = root + b"/"
+
+def mounts():
+    found = []
+    with open("/proc/self/mountinfo", "rb") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) < 5:
+                continue
+            point = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), fields[4])
+            if (point == root or point.startswith(prefix)) and point not in found:
+                found.append(point)
+    return sorted(found, key=lambda p: (p.count(b"/"), len(p)), reverse=True)
+
+for point in mounts():
+    try:
+        subprocess.run(["fusermount3", "-u", os.fsdecode(point)], timeout=3)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print("live-niri: unmount failed:", os.fsdecode(point), err, file=sys.stderr)
+
+left = mounts()
+for point in left:
+    print("live-niri: still mounted under session:", os.fsdecode(point), file=sys.stderr)
+
+marker = b"XDG_RUNTIME_DIR=" + root + b"/xdg"
+ignore = {os.getpid(), os.getppid()}
+survivors = []
+for path in pathlib.Path("/proc").glob("[0-9]*/environ"):
+    pid = int(path.parent.name)
+    if pid in ignore:
+        continue
+    try:
+        if marker in path.read_bytes().split(b"\0"):
+            survivors.append(pid)
+    except OSError:
+        continue
+for pid in sorted(survivors):
+    print("live-niri: survivor process", pid, "has private runtime dir", file=sys.stderr)
+sys.exit(1 if left or survivors else 0)
+PY
+}
+
 end_session() {
-	kill_kids
-	if [[ -n $sess ]]; then rm -rf "$sess"; fi
+	local tree=$sess
 	sess=""
+	kill_kids
+	[[ -n $tree ]] || return 0
+	if [[ $mode == tray ]]; then
+		tray_cleanup "$tree" || return 1
+	fi
+	rm -rf -- "$tree" || return 1
 }
 
 cleanup() {
@@ -127,8 +201,9 @@ cleanup() {
 		cat "$log" >&2 || true
 	fi
 	if [[ -n $log && -d ${caps:-} ]]; then export_pngs "$caps" || true; fi
-	end_session
-	rm -rf "$build"
+	end_session || status=1
+	rm -rf -- "$build" || status=1
+	exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT # run the EXIT trap even while waiting on a child
@@ -236,6 +311,36 @@ read_layout() {
 	[[ -n $FOCUS ]]
 }
 
+# pointer_kdl writes the pointer mode's niri config: the shared headless base plus
+# one window rule. window-rule is a repeatable section (layout is not, so it can't
+# be amended by appending); matching the receiver's title makes it a full-width
+# column, which puts its button under the HUD capsule at the output top.
+pointer_kdl() { # destination
+	cat "$dir/niri-headless.kdl" >"$1" || return 1
+	cat >>"$1" <<'KDL'
+
+// Test receiver window: tile it across the whole output so its button lies under
+// the HUD capsule. Matched by the title TestLiveNiriPassThrough gives the window.
+window-rule {
+	match title="^fazai-passthrough-receiver$"
+	default-column-width { proportion 1.0; }
+}
+KDL
+}
+
+# tray_kdl writes the tray mode's niri config: the shared headless base plus a
+# scale-2 winit output. The test requires the compositor to report scale 2; there
+# is no fallback while this support is being verified.
+tray_kdl() { # destination
+	cat "$dir/niri-headless.kdl" >"$1" || return 1
+	cat >>"$1" <<'KDL'
+
+output "winit" {
+	scale 2.0
+}
+KDL
+}
+
 start_session() {
 	# The directory name is what uitest.PrivateWayland requires: /tmp/fazai-live.*/xdg.
 	sess=$(mktemp -d /tmp/fazai-live.XXXXXX)
@@ -245,6 +350,32 @@ start_session() {
 	mkdir -m 0700 "$caps"
 	unset WAYLAND_DISPLAY NIRI_SOCKET
 
+	kdl="$dir/niri-headless.kdl"
+	case "$mode" in
+		pointer)
+			kdl="$sess/niri.kdl"
+			pointer_kdl "$kdl" || die "writing the pointer-mode niri config failed"
+			;;
+		tray)
+			kdl="$sess/niri.kdl"
+			tray_kdl "$kdl" || die "writing the tray-mode niri config failed"
+			mkdir -m 0700 "$sess/dbus-services" || die "creating the tray bus servicedir failed"
+			cat >"$sess/dbus-session.conf" <<EOF || die "writing the tray-mode bus config failed"
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>$sess/dbus-services</servicedir>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+			;;
+	esac
+
 	# -displayfd lets Xvfb pick a free display and report it once it is ready.
 	Xvfb -displayfd 9 -nolisten tcp -screen 0 1280x800x24 9>"$sess/xdisplay" >"$sess/xvfb.log" 2>&1 &
 	kids+=("$!")
@@ -253,7 +384,7 @@ start_session() {
 	# niri without a command nests itself as a winit window on that X display; the
 	# display is set for niri alone and not exported to anything else.
 	DISPLAY=":$(tr -d '\n' <"$sess/xdisplay")" LIBGL_ALWAYS_SOFTWARE=1 \
-		niri -c "$dir/niri-headless.kdl" >"$sess/comp.log" 2>&1 &
+		niri -c "$kdl" >"$sess/comp.log" 2>&1 &
 	comp_pid=$!
 	kids+=("$comp_pid")
 	wait_for 20 "niri IPC socket" first_socket 'niri.*.sock'
@@ -276,10 +407,21 @@ log="$sess/$mode.log"
 prof="$sess/$mode.cover"
 (
 	cd ./internal/ui
+	if [[ $mode == pointer || $mode == tray ]]; then
+		# Throwaway config, state and socket: the proof never touches the real ones.
+		mkdir -m 0700 -p "$sess/config" "$sess/state"
+		export XDG_CONFIG_HOME="$sess/config" XDG_STATE_HOME="$sess/state" \
+			FAZAI_SOCKET="$sess/fazai.sock"
+	fi
+	runner=()
+	if [[ $mode == tray ]]; then
+		export FAZAI_LIVE_TRAY=1 GTK_A11Y=none GIO_USE_VFS=local
+		runner=(dbus-run-session --config-file="$sess/dbus-session.conf" --)
+	fi
 	FAZAI_LIVE_UI=1 FAZAI_LIVE_PRIVATE=1 FAZAI_LIVE_DIR="$caps" \
 		FAZAI_LIVE_LAYOUT="$layout" FAZAI_LIVE_OUTPUT="$FOCUS" GSK_RENDERER=cairo \
 		exec timeout --signal=TERM --kill-after=10s 150s \
-		"$build/ui.test" -test.v -test.count=1 -test.timeout=120s \
+		"${runner[@]}" "$build/ui.test" -test.v -test.count=1 -test.timeout=120s \
 		-test.run "^${test_name}\$" -test.coverprofile="$prof"
 ) >"$log" 2>&1 &
 test_pid=$!
@@ -295,6 +437,9 @@ fi
 # export fails the run too, but never hides the test's own verdict.
 failed=""
 export_pngs "$caps" || failed="exporting captured frames failed"
+if [[ $mode == tray ]] && grep -Eq "dbus-daemon\[[0-9]+\]:.* (Activating service name=|Successfully activated service )" "$log"; then
+	failed="private bus activated a D-Bus service${failed:+; $failed}"
+fi
 if ((status != 0)); then
 	failed="$test_name failed (exit $status)${failed:+; $failed}"
 elif ! grep -q "^--- PASS: $test_name " "$log"; then

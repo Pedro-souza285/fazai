@@ -7,9 +7,10 @@ import "github.com/nathabonfim59/fazai/internal/ui/copybook"
 type markKind int
 
 const (
-	markOK       markKind = iota // a check
-	markFailed                   // a required check fails: a circled cross
-	markOptional                 // the optional check fails: a dash
+	markOK        markKind = iota // a check
+	markFailed                    // a required check fails: a circled cross
+	markOptional                  // an optional check fails: a dash
+	markUnchecked                 // the agent check hasn't run for the new agent: a small ring
 )
 
 // rowView is one check row as the page draws it: resolved copy only, no keys.
@@ -19,6 +20,7 @@ type rowView struct {
 	mark     markKind
 	markName string // the mark's accessible name
 	optional bool   // shows the optional tag
+	link     bool   // shows the browser row's install link
 }
 
 // pageView is everything on the page that follows the health report. It is comparable, so
@@ -32,14 +34,20 @@ type pageView struct {
 
 // present resolves a View into the page's copy. A healthy report says so once in the
 // summary instead of repeating a status on every row; a failing row shows its own text.
+// Required problems outrank the checking line, which outranks the healthy one: the page
+// never claims a health it doesn't know.
 func present(v View) pageView {
 	p := pageView{
-		summary:    copybook.Text(copybook.SetupHealthy),
 		compositor: text(v.CompositorNote),
 		doctor:     text(v.DoctorNote),
 	}
-	if !v.Healthy {
+	switch {
+	case v.Problems > 0:
 		p.summary = copybook.SetupProblems(v.Problems)
+	case v.Checking:
+		p.summary = copybook.Text(copybook.SetupChecking)
+	default:
+		p.summary = copybook.Text(copybook.SetupHealthy)
 	}
 	for i, r := range v.Rows {
 		rv := rowView{
@@ -48,8 +56,14 @@ func present(v View) pageView {
 			mark:     markOK,
 			markName: copybook.Text(copybook.SetupMarkOK),
 			optional: r.Optional,
+			link:     r.ID == CheckBrowser && !r.OK,
 		}
-		if !r.OK {
+		switch {
+		case r.Pending:
+			rv.mark = markUnchecked
+			rv.markName = copybook.Text(copybook.SetupMarkUnchecked)
+			rv.detail = ""
+		case !r.OK:
 			rv.mark = markFailed
 			if r.Optional {
 				rv.mark = markOptional

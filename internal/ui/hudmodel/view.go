@@ -40,6 +40,7 @@ type View struct {
 	EntryOpen bool
 	Expanded  bool
 	Hovered   bool
+	Yolo      bool
 
 	// NextDeadline is when the host should call Tick. HasDeadline is false when
 	// no timeout is needed. Approval expiry never causes an automatic approval.

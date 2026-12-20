@@ -44,11 +44,17 @@ type Page struct {
 	noticeMsg *gtk.Label
 	dismiss   *gtk.Button
 
-	model, language, followUp *gtk.Entry
-	effort, approvals, edge   *choice
-	takeover, overlay         *gtk.Switch
-	setup                     *gtk.Button
-	setupHint                 *gtk.Label
+	language, followUp             *gtk.Entry
+	agent, effort, approvals, edge *choice
+	takeover, overlay              *gtk.Switch
+	picker                         *modelPicker
+	approvalWarning                *gtk.Label
+	approvalWarningShown           bool // cached by refresh: the draft is Yolo
+	effortShown                    bool // cached by refresh: the effort row is visible
+	effortRow                      *gtk.Box
+	effortSep                      *gtk.Box
+	setup                          *gtk.Button
+	setupHint                      *gtk.Label
 }
 
 // New builds the page on the GTK thread without reading or writing anything; Open hydrates
@@ -75,15 +81,32 @@ func (p *Page) Open() {
 	}
 	p.content.SetSensitive(true)
 	p.load()
+	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
-// Apply shows the events the page cares about: every EvNotice in the notice strip and the
-// Hex status from EvHealth. Anything else is ignored without work.
+// Apply shows the events the page cares about: every EvNotice in the notice strip, health
+// for the setup line, model-list answers and external settings rebases. Anything else is
+// ignored without work. Only the events that change the picker's view refresh it; a notice
+// updates only the strips and never repaints the form or picker.
 func (p *Page) Apply(ev core.Event) {
-	if p.st.apply(ev) {
-		p.render()
+	if !p.st.apply(ev) {
+		return
 	}
+	if ev.Kind == core.EvNotice {
+		p.renderStrips()
+		return
+	}
+	switch ev.Kind {
+	case core.EvSettings:
+		p.load()
+		p.requestModelsForDraft()
+		p.refresh()
+	case core.EvModels, core.EvHealth:
+		p.refresh()
+	}
+	p.render()
 }
 
 // Close releases the callbacks for good; the widgets stop responding.
@@ -107,7 +130,7 @@ func (p *Page) build() {
 	p.content.SetMarginEnd(style.Gutter)
 	p.content.SetMarginBottom(style.Gutter)
 	p.content.SetSensitive(false) // until Open hydrates the form
-	p.content.Append(p.buildClaude())
+	p.content.Append(p.buildAgent())
 	p.content.Append(p.buildApprovals())
 	p.content.Append(p.buildDictation())
 	p.content.Append(p.buildScreen())
@@ -182,32 +205,61 @@ func (p *Page) buildStrips() *gtk.ScrolledWindow {
 	return p.strips
 }
 
-func (p *Page) buildClaude() *gtk.Box {
-	p.model = p.newEntry(copybook.SettingsModel, copybook.SettingsModelHint, copybook.SettingsModelPlaceholder, 20,
-		func(f *Form, v string) { f.Model = v })
+// buildAgent groups the agent choice, its inline model picker and the effort choice. The
+// picker is one card row: setup status stays separate from catalog status, and the bounded
+// list scrolls inside it. Effort is the last row so OpenCode can hide the row and its own
+// hairline without disturbing the picker.
+func (p *Page) buildAgent() *gtk.Box {
+	p.agent = p.newChoice(copybook.SettingsAgent, copybook.SettingsAgentHint, []option{
+		{value: string(core.AgentClaude), label: copybook.AgentName(core.AgentClaude)},
+		{value: string(core.AgentCodex), label: copybook.AgentName(core.AgentCodex)},
+		{value: string(core.AgentOpenCode), label: copybook.AgentName(core.AgentOpenCode)},
+	}, func(f *Form, v string) {
+		if p.st.setAgent(core.AgentKind(v)) {
+			p.syncAgentSearch()
+			p.requestModelsForDraft()
+		}
+	})
+	p.picker = newModelPicker(p)
 	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, []option{
-		{"", copybook.SettingsEffortDefault},
-		{"low", copybook.SettingsEffortLow},
-		{"medium", copybook.SettingsEffortMedium},
-		{"high", copybook.SettingsEffortHigh},
-		{"xhigh", copybook.SettingsEffortXHigh},
-		{"max", copybook.SettingsEffortMax},
+		{value: "", label: copybook.SettingsEffortDefault},
+		{value: "low", label: copybook.SettingsEffortLow},
+		{value: "medium", label: copybook.SettingsEffortMedium},
+		{value: "high", label: copybook.SettingsEffortHigh},
+		{value: "xhigh", label: copybook.SettingsEffortXHigh},
+		{value: "max", label: copybook.SettingsEffortMax},
 	}, func(f *Form, v string) { f.Effort = v })
-	return group(copybook.SettingsGroupClaude,
-		inlineRow(copybook.SettingsModel, copybook.SettingsModelHint, p.model),
-		stackedRow(copybook.SettingsEffort, copybook.SettingsEffortHint, p.effort.box))
+
+	g := gtk.NewBox(gtk.OrientationVertical, style.LabelGap)
+	g.Append(newLabel(copybook.Text(copybook.SettingsGroupAgent), style.ClassTitle))
+	card := gtk.NewBox(gtk.OrientationVertical, 0)
+	card.AddCSSClass(style.ClassCard)
+	card.Append(stackedRow(copybook.SettingsAgent, copybook.SettingsAgentHint, p.agent.box))
+	card.Append(hairline())
+	card.Append(p.picker.box)
+	p.effortSep = hairline()
+	card.Append(p.effortSep)
+	p.effortRow = stackedRow(copybook.SettingsEffort, copybook.SettingsEffortHint, p.effort.box)
+	card.Append(p.effortRow)
+	g.Append(card)
+	return g
 }
 
 func (p *Page) buildApprovals() *gtk.Box {
+	p.approvalWarning = newWrapped(copybook.Text(copybook.SettingsYoloWarning), style.ClassStrong)
 	p.approvals = p.newChoice(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, []option{
-		{string(core.ApproveConsequential), copybook.SettingsApproveImportant},
-		{string(core.ApproveEverything), copybook.SettingsApproveEvery},
-		{string(core.ApproveNothing), copybook.SettingsApproveCommands},
+		{value: string(core.ApproveConsequential), label: copybook.SettingsApproveImportant},
+		{value: string(core.ApproveEverything), label: copybook.SettingsApproveEvery},
+		{value: string(core.ApproveNothing), label: copybook.SettingsApproveCommands},
+		{value: string(core.ApproveYolo), label: copybook.SettingsApproveYolo, detail: copybook.SettingsYoloWarning},
 	}, func(f *Form, v string) { f.Approvals = core.ApprovalMode(v) })
 	p.takeover = p.newSwitch(copybook.SettingsTakeover, copybook.SettingsTakeoverHint,
 		func(f *Form, on bool) { f.NeedTakeover = on })
+	approvalControl := gtk.NewBox(gtk.OrientationVertical, style.Space8)
+	approvalControl.Append(p.approvals.box)
+	approvalControl.Append(p.approvalWarning)
 	return group(copybook.SettingsGroupApprovals,
-		stackedRow(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, p.approvals.box),
+		stackedRow(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, approvalControl),
 		inlineRow(copybook.SettingsTakeover, copybook.SettingsTakeoverHint, p.takeover))
 }
 
@@ -225,8 +277,8 @@ func (p *Page) buildScreen() *gtk.Box {
 	p.overlay = p.newSwitch(copybook.SettingsOverlay, copybook.SettingsOverlayHint,
 		func(f *Form, on bool) { f.ShowOverlay = on })
 	p.edge = p.newChoice(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, []option{
-		{"top", copybook.SettingsEdgeTop},
-		{"bottom", copybook.SettingsEdgeBottom},
+		{value: "top", label: copybook.SettingsEdgeTop},
+		{value: "bottom", label: copybook.SettingsEdgeBottom},
 	}, func(f *Form, v string) { f.HUDEdge = v })
 	return group(copybook.SettingsGroupScreen,
 		inlineRow(copybook.SettingsOverlay, copybook.SettingsOverlayHint, p.overlay),
@@ -266,6 +318,7 @@ func (p *Page) newEntry(title, hint, placeholder copybook.Key, chars int, set fu
 		}
 		set(p.st.form, e.Text())
 		p.st.edited()
+		p.refresh()
 		p.render()
 	})
 	e.ConnectActivate(p.onSave) // Enter in a field saves, like the Save button
@@ -282,15 +335,18 @@ func (p *Page) newSwitch(title, hint copybook.Key, set func(*Form, bool)) *gtk.S
 		}
 		set(p.st.form, s.Active())
 		p.st.edited()
+		p.refresh()
 		p.render()
 	})
 	return s
 }
 
-// option is one segment of a choice: the value it stores and its label.
+// option is one segment of a choice: the value it stores, its label and any extra copy its
+// accessible description needs beyond the row's shared title and hint.
 type option struct {
-	value string
-	label copybook.Key
+	value  string
+	label  copybook.Key
+	detail copybook.Key
 }
 
 // choice is an inline segmented choice for a short enum: a row of grouped toggle buttons,
@@ -326,7 +382,11 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 		text.SetEllipsize(pango.EllipsizeEnd)
 		inner.Append(text)
 		b.SetChild(inner)
-		describe(b, copybook.Text(o.label), about)
+		optionAbout := about
+		if o.detail != "" {
+			optionAbout += " " + copybook.Text(o.detail)
+		}
+		describe(b, copybook.Text(o.label), optionAbout)
 
 		press := gtk.NewGestureClick()
 		press.SetName(selectOnPress)
@@ -346,6 +406,7 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 			}
 			set(p.st.form, value)
 			p.st.edited()
+			p.refresh()
 			p.render()
 		})
 		c.box.Append(b)
@@ -388,18 +449,27 @@ func (c *choice) render() {
 
 func (p *Page) onSave() {
 	p.st.save()
+	// A save rebases untouched fields onto the controller's current settings before an
+	// EvSettings echo arrives; load mirrors the form (including kept drafts on failure) back
+	// into every widget without counting as an edit, so the echo has nothing left to fix.
+	p.load()
+	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
 func (p *Page) onDiscard() {
 	p.st.discard()
 	p.load()
+	p.requestModelsForDraft()
+	p.refresh()
 	p.render()
 }
 
 func (p *Page) onDismiss() {
 	p.st.dismiss()
-	p.render()
+	p.refresh()
+	p.renderStrips()
 }
 
 func (p *Page) onSetup() {
@@ -414,15 +484,21 @@ func (p *Page) onSetup() {
 // load sets every control from the form without counting as an edit. Entry text is only
 // replaced when it differs, so a reopen keeps the cursor of an unchanged draft.
 func (p *Page) load() {
+	if p.st.closed {
+		return
+	}
 	f := p.st.form
 	if f == nil {
 		return
 	}
 	p.syncing = true
 	defer func() { p.syncing = false }()
-	setText(p.model, f.Model)
 	setText(p.language, f.Language)
 	setText(p.followUp, f.ContinueWithin)
+	if agent := p.st.agent(); agent != "" {
+		p.agent.set(string(agent))
+		setText(p.picker.search, p.st.catalogView(agent).Query)
+	}
 	p.effort.set(f.Effort)
 	p.approvals.set(string(f.Approvals))
 	p.edge.set(f.HUDEdge)
@@ -436,25 +512,16 @@ func setText(e *gtk.Entry, v string) {
 	}
 }
 
-// render shows the state's feedback: Save and Discard follow the dirty form, the header
-// says Applied after a write, the failure line and the notice show while they hold text, and
-// the Setup link carries the Hex status.
+// render applies widget values from cached state only. It never changes the form, the
+// picker's cached view/page or focus: event and action handlers call refresh first.
 func (p *Page) render() {
 	dirty := p.st.dirty()
-	// A focused control that turns off or hides would leave the window with no focus, and
-	// the next Tab would start over in the sidebar: focus moves to the form first.
-	if (!dirty && (p.save.IsFocus() || p.discard.IsFocus())) || (p.st.notice == "" && p.dismiss.IsFocus()) {
-		p.content.ChildFocus(gtk.DirTabForward)
-	}
 	p.save.SetSensitive(dirty)
 	p.discard.SetSensitive(dirty)
 	p.status.SetVisible(p.st.saved)
 
-	p.failure.SetText(copybook.SettingsSaveFailed(p.st.failed))
-	p.failure.SetVisible(p.st.failed != "")
-	p.noticeMsg.SetText(p.st.notice)
-	p.notice.SetVisible(p.st.notice != "")
-	p.strips.SetVisible(p.failure.Visible() || p.notice.Visible())
+	p.renderStrips()
+	setShown(p.approvalWarning, p.approvalWarningShown)
 
 	hint := copybook.Text(copybook.SettingsSetupLinkHint)
 	if p.st.hex != "" {
@@ -464,6 +531,86 @@ func (p *Page) render() {
 		p.setupHint.SetText(hint)
 		describe(p.setup, copybook.Text(copybook.SettingsSetupLink), hint)
 	}
+	p.renderAgent()
+}
+
+// renderStrips applies the failure line, the notice text and the one rule for strip
+// visibility. Full renders, notice-only events and dismissal all share it.
+func (p *Page) renderStrips() {
+	setLabelText(p.failure, copybook.SettingsSaveFailed(p.st.failed))
+	setShown(p.failure, p.st.failed != "")
+	setLabelText(p.noticeMsg, p.st.notice)
+	setShown(p.notice, p.st.notice != "")
+	setShown(p.strips, p.st.failed != "" || p.st.notice != "")
+}
+
+// refresh is the event-time state step: it moves the draft view into the picker cache and
+// caches effort visibility, then hands focus off controls an action just disabled, hid or
+// cleared. render paints the cached values.
+func (p *Page) refresh() {
+	if p.st.closed || p.picker == nil {
+		return
+	}
+	if agent := p.st.agent(); agent == "" {
+		p.picker.refresh(CatalogView{})
+	} else {
+		p.picker.refresh(p.st.catalogView(agent))
+	}
+	p.approvalWarningShown = p.st.form != nil && p.st.form.Approvals == core.ApproveYolo
+	p.effortShown = p.st.effortVisible()
+	if !p.effortShown {
+		for _, b := range p.effort.buttons {
+			if b.IsFocus() && len(p.agent.buttons) > 0 {
+				p.agent.buttons[0].GrabFocus()
+				break
+			}
+		}
+	}
+	dirty := p.st.dirty()
+	if (!dirty && (p.save.IsFocus() || p.discard.IsFocus())) || (p.st.notice == "" && p.dismiss.IsFocus()) {
+		p.content.ChildFocus(gtk.DirTabForward)
+	}
+}
+
+// requestModelsForDraft asks for the draft agent's catalog when nothing is in flight and
+// nothing is cached. Only actions that can open or switch the draft agent call it; rendering
+// never does I/O.
+func (p *Page) requestModelsForDraft() {
+	agent := p.st.agent()
+	if agent == "" {
+		return
+	}
+	view := p.st.catalogView(agent)
+	if !view.Loading && !view.Loaded {
+		p.st.requestModels(agent)
+	}
+}
+
+// syncAgentSearch updates the search field after a real agent switch cleared the stored
+// query, without counting as a user edit.
+func (p *Page) syncAgentSearch() {
+	if p.picker == nil {
+		return
+	}
+	agent := p.st.agent()
+	if agent == "" {
+		return
+	}
+	was := p.syncing
+	p.syncing = true
+	defer func() { p.syncing = was }()
+	setText(p.picker.search, p.st.catalogView(agent).Query)
+}
+
+// renderAgent paints the picker from its cached view and the cached effort visibility. It
+// reads no form state and changes neither view/page nor focus.
+func (p *Page) renderAgent() {
+	if p.picker == nil {
+		return
+	}
+	p.picker.apply()
+	setShown(p.effortRow, p.effortShown)
+	setShown(p.effortSep, p.effortShown)
 }
 
 // ---- small widgets ----
@@ -501,16 +648,20 @@ func group(title copybook.Key, rows ...gtk.Widgetter) *gtk.Box {
 	card.AddCSSClass(style.ClassCard)
 	for i, r := range rows {
 		if i > 0 {
-			line := gtk.NewBox(gtk.OrientationHorizontal, 0)
-			line.AddCSSClass(style.ClassHairline)
-			line.SetMarginStart(style.RowInset)
-			line.SetMarginEnd(style.RowInset)
-			card.Append(line)
+			card.Append(hairline())
 		}
 		card.Append(r)
 	}
 	g.Append(card)
 	return g
+}
+
+func hairline() *gtk.Box {
+	line := gtk.NewBox(gtk.OrientationHorizontal, 0)
+	line.AddCSSClass(style.ClassHairline)
+	line.SetMarginStart(style.RowInset)
+	line.SetMarginEnd(style.RowInset)
+	return line
 }
 
 func rowText(title, hint copybook.Key) *gtk.Box {

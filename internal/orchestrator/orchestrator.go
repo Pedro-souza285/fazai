@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,7 +36,7 @@ type AgentSession interface {
 	Close() error
 }
 
-// AgentFactory starts one Claude process. ctx is the controller's lifetime, never a turn's.
+// AgentFactory starts one agent process. ctx is the controller's lifetime, never a turn's.
 type AgentFactory func(ctx context.Context, opts agent.Options) (AgentSession, error)
 
 // Claude adapts agent.New to an AgentFactory.
@@ -45,6 +46,101 @@ func Claude(ctx context.Context, opts agent.Options) (AgentSession, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// StartAgent is the production backend dispatch; an unknown kind never falls back to Claude
+// silently.
+func StartAgent(ctx context.Context, opts agent.Options) (AgentSession, error) {
+	opts.Kind = agent.NormalizeKind(opts.Kind)
+	switch opts.Kind {
+	case core.AgentClaude:
+		return Claude(ctx, opts)
+	case core.AgentCodex:
+		s, err := agent.NewCodex(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	case core.AgentOpenCode:
+		s, err := agent.NewOpenCode(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	default:
+		return nil, fmt.Errorf("agent %q is not supported", string(opts.Kind))
+	}
+}
+
+// canonicalToolPrefix is the only MCP namespace fazai agents may use. Registry inventory is
+// bare (click); backend init metadata is canonical (mcp__fazai__click).
+const canonicalToolPrefix = "mcp__fazai__"
+
+// inventorySnapshot freezes the registry's bare tool names for one non-Claude session and the
+// canonical set its init must report. The bare names are also the adapter's local inventory,
+// so anything empty, malformed or duplicated fails before a process starts.
+func inventorySnapshot(list []mcp.Tool) (bare []string, canonical map[string]struct{}, err error) {
+	if len(list) == 0 {
+		return nil, nil, errors.New("fazai tool inventory is empty")
+	}
+	bare = make([]string, 0, len(list))
+	canonical = make(map[string]struct{}, len(list))
+	for i, tool := range list {
+		name := tool.Name
+		if !validInventoryToolName(name) || strings.HasPrefix(name, "mcp__") {
+			return nil, nil, fmt.Errorf("fazai tool inventory entry %d is not a valid bare tool name", i)
+		}
+		qualified := canonicalToolPrefix + name
+		if _, dup := canonical[qualified]; dup {
+			return nil, nil, errors.New("fazai tool inventory has duplicate tool names")
+		}
+		bare = append(bare, name)
+		canonical[qualified] = struct{}{}
+	}
+	return bare, canonical, nil
+}
+
+func validInventoryToolName(s string) bool {
+	if s == "" || len(s) > 128 || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// validateCanonicalInventory accepts exactly the frozen canonical inventory: every reported
+// name must be canonical and expected, duplicates are never collapsed away, and a short list is
+// a missing-tool failure even when every element is valid.
+func validateCanonicalInventory(expected map[string]struct{}, reported []string) error {
+	if len(expected) == 0 {
+		return errors.New("fazai tool inventory is empty")
+	}
+	if len(reported) == 0 {
+		return errors.New("reported no fazai tools")
+	}
+	seen := make(map[string]struct{}, len(reported))
+	for _, name := range reported {
+		bare, ok := strings.CutPrefix(name, canonicalToolPrefix)
+		if !ok || bare == "" {
+			return errors.New("reported a tool outside fazai's namespace")
+		}
+		if _, dup := seen[name]; dup {
+			return errors.New("reported duplicate fazai tools")
+		}
+		seen[name] = struct{}{}
+		if _, ok := expected[name]; !ok {
+			return errors.New("reported a tool outside fazai's inventory")
+		}
+	}
+	if len(seen) != len(expected) {
+		return errors.New("did not report every fazai tool")
+	}
+	return nil
 }
 
 // Dictation is the part of *hexapi.Dictation the controller uses.
@@ -113,7 +209,8 @@ func (t Timing) withDefaults() Timing {
 type Dependencies struct {
 	NewAgent AgentFactory
 	// Agent is the base for every process: Executable, MCPExecutable, Socket, Env and timeouts.
-	// The controller sets SessionCapability, Model, Effort, Continuity and OnInit itself.
+	// The controller sets SessionCapability, Kind, Model, Effort, PromptSuffix, Continuity and
+	// OnInit itself.
 	Agent      agent.Options
 	StartVoice VoiceStarter
 	Tools      Registry
@@ -122,16 +219,25 @@ type Dependencies struct {
 	// Store persists settings and history; nil keeps both in memory only. New reads the saved
 	// history from it synchronously, so build the controller off the UI thread.
 	Store Store
-	// CheckHealth runs the setup probes (health.Checker.Run); nil leaves Health to the live
-	// takeover and release state. It must return promptly once ctx ends.
-	CheckHealth func(ctx context.Context) health.Report
-	Timing      Timing
-	Now         func() time.Time // tests
+	// CheckHealth runs the setup probes (health.Checker.Run) for the selected agent kind it is
+	// given; nil leaves Health to the live takeover and release state. It must return promptly
+	// once ctx ends.
+	CheckHealth func(ctx context.Context, kind core.AgentKind) health.Report
+	// BrowserStatus is the browser bridge's cheap status snapshot: empty means the extension is
+	// connected, anything else is the reason it is not. It must never block or do I/O; nil
+	// reports the extension as disconnected.
+	BrowserStatus func() string
+	// ListModels reads the vision-capable models of one agent. It must return promptly once
+	// ctx ends; nil reports model listing unavailable. The controller owns caching and
+	// single-flight, so implementations only query the CLI.
+	ListModels func(context.Context, core.AgentKind) ([]core.ModelInfo, error)
+	Timing     Timing
+	Now        func() time.Time // tests
 }
 
 // Errors returned to the IPC layer for tool calls that are refused before admission.
 var (
-	ErrUnauthorized = errors.New("tool call is not authorized for the current Claude session")
+	ErrUnauthorized = errors.New("tool call is not authorized for the current agent session")
 	ErrStaleRequest = errors.New("tool request is stale or was already used")
 	ErrBadRequest   = errors.New("tool request id is missing or malformed")
 	ErrClosed       = errors.New("fazai is shutting down")
@@ -169,6 +275,11 @@ type Controller struct {
 	rel        releaseStatus
 	effects    map[*call]struct{} // calls whose effect started and whose worker hasn't finished
 	ovClear    chan struct{}      // closed when the latest ClearAnnotations (and every earlier one) returned
+
+	modelCache    map[core.AgentKind]modelCacheEntry
+	modelFetches  map[core.AgentKind]*modelFetch
+	modelFallback *modelFallbackState
+	selectionGen  uint64 // bumps on every agent/model/effort selection change
 }
 
 // releaseStatus tracks ReleaseAll batches. Mutating effects wait for a pending release and are
@@ -208,6 +319,9 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 		settings: settings,
 		effects:  map[*call]struct{}{},
 		pq:       newPersistQueue(),
+
+		modelCache:   map[core.AgentKind]modelCacheEntry{},
+		modelFetches: map[core.AgentKind]*modelFetch{},
 	}
 	if deps.Store != nil {
 		// Before any getter can run: the UI's first History view already has it.
@@ -216,6 +330,7 @@ func New(ctx context.Context, deps Dependencies, settings core.Settings) (*Contr
 	now := c.now()
 	c.conv = core.Conversation{ID: newID("conv"), Started: now, Updated: now}
 	c.health.Takeover = c.takeoverTextLocked()
+	c.health.Browser = c.browserStatus()
 	return c, nil
 }
 
@@ -252,6 +367,7 @@ func (c *Controller) Run(ctx context.Context) error {
 			c.mu.Lock()
 			if !c.closed {
 				c.updateTakeoverLocked()
+				c.updateBrowserLocked()
 			}
 			c.mu.Unlock()
 		}

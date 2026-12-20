@@ -25,6 +25,57 @@ func TestHiddenViewIsHidden(t *testing.T) {
 	}
 }
 
+func TestHiddenYoloViewIsACompactIdleIsland(t *testing.T) {
+	v := hudmodel.View{Visible: false, State: core.StateIdle, Yolo: true}
+	want := layout.Scene{Shape: layout.Island, Field: dots.Rest, Accent: style.HUDMuted, Yolo: true}
+	if s := layout.Present(v); s != want {
+		t.Fatalf("hidden yolo view = %+v, want the compact idle island %+v", s, want)
+	}
+}
+
+func TestYoloOnlyAddsTheMarkerToVisibleScenes(t *testing.T) {
+	entry := visible(core.StateIdle)
+	entry.EntryOpen = true
+	question := waiting(false, false)
+	words := visible(core.StateListening)
+	words.Stable, words.Tentative = "open", "the menu"
+	acting := visible(core.StateActing)
+	acting.HasStep, acting.Step, acting.StepCount = true, hudmodel.Step{ID: "s2", Title: "Opening the browser"}, 2
+	paused := visible(core.StatePaused)
+	paused.Reason = "Mouse moved"
+	done := visible(core.StateDone)
+	done.AssistantMessage = "Done."
+	errored := visible(core.StateError)
+	errored.Error = "Hex isn't running"
+	notice := visible(core.StateIdle)
+	notice.Notice = "Takeover detection is off"
+	for _, c := range []struct {
+		name string
+		view hudmodel.View
+	}{
+		{"thinking island", visible(core.StateThinking)},
+		{"listening banner", words},
+		{"acting banner", acting},
+		{"waiting panel", question},
+		{"paused panel", paused},
+		{"done reply panel", done},
+		{"error panel", errored},
+		{"notice panel", notice},
+		{"entry", entry},
+	} {
+		plain := layout.Present(c.view)
+		if plain.Yolo {
+			t.Errorf("%s: marker shown without yolo", c.name)
+		}
+		c.view.Yolo = true
+		want := plain
+		want.Yolo = true
+		if got := layout.Present(c.view); got != want {
+			t.Errorf("%s: yolo scene = %+v, want the plain scene plus only the marker %+v", c.name, got, want)
+		}
+	}
+}
+
 func TestEveryStateHasLabelClassAndField(t *testing.T) {
 	cases := []struct {
 		state core.State

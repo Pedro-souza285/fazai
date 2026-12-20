@@ -30,6 +30,9 @@ func (s *spyUpdater) UpdateSettings(set core.Settings) error {
 // ContinueWithin is the text form of the duration.
 func checkDraft(t *testing.T, f *Form, want core.Settings) {
 	t.Helper()
+	if got, wantAgent := effectiveAgent(f.Agent), effectiveAgent(want.Agent); got != wantAgent {
+		t.Errorf("Agent = %q, want %q", got, wantAgent)
+	}
 	if f.Model != want.Model {
 		t.Errorf("Model = %q, want %q", f.Model, want.Model)
 	}
@@ -159,6 +162,76 @@ func TestSavePartialEdit(t *testing.T) {
 	want.Effort = "max"
 	if ctl.got != want {
 		t.Errorf("UpdateSettings got %+v, want %+v", ctl.got, want)
+	}
+}
+
+// TestApprovalModesHydrateAndRebase pins all four approval modes as distinct values. An
+// untouched draft follows an external change, a deliberate Yolo edit survives it, Reset
+// restores the rebased snapshot, and none of this touches takeover detection.
+func TestApprovalModesHydrateAndRebase(t *testing.T) {
+	modes := []core.ApprovalMode{
+		core.ApproveConsequential,
+		core.ApproveEverything,
+		core.ApproveNothing,
+		core.ApproveYolo,
+	}
+	for _, mode := range modes {
+		set := core.DefaultSettings()
+		set.Approvals = mode
+		f := newForm(set)
+		if f.Approvals != mode || f.Dirty() {
+			t.Errorf("hydrate %q: Approvals %q dirty %v", mode, f.Approvals, f.Dirty())
+		}
+		got, err := f.settings()
+		if err != nil || got.Approvals != mode {
+			t.Errorf("settings() for %q = %+v, %v", mode, got, err)
+		}
+	}
+
+	old := core.DefaultSettings()
+	old.Approvals = core.ApproveConsequential
+	f := newForm(old)
+	fresh := old
+	fresh.Approvals = core.ApproveYolo
+	f.rebase(fresh)
+	if f.Approvals != core.ApproveYolo || !f.NeedTakeover {
+		t.Errorf("untouched rebase: Approvals %q takeover %v, want yolo and true", f.Approvals, f.NeedTakeover)
+	}
+
+	f = newForm(old)
+	f.Approvals = core.ApproveYolo
+	fresh.Approvals = core.ApproveNothing
+	f.rebase(fresh)
+	if f.Approvals != core.ApproveYolo || !f.NeedTakeover {
+		t.Errorf("edited rebase: Approvals %q takeover %v, want yolo and true", f.Approvals, f.NeedTakeover)
+	}
+	f.Reset()
+	if f.Approvals != core.ApproveNothing || !f.NeedTakeover || f.Dirty() {
+		t.Errorf("after Reset: Approvals %q takeover %v dirty %v, want the rebased nothing baseline", f.Approvals, f.NeedTakeover, f.Dirty())
+	}
+}
+
+// TestYoloSaveWrites proves choosing Yolo stays local until Save, then writes exactly that
+// mode once without changing takeover detection.
+func TestYoloSaveWrites(t *testing.T) {
+	f := newForm(core.DefaultSettings())
+	ctl := &spyUpdater{}
+	f.Approvals = core.ApproveYolo
+	if ctl.calls != 0 {
+		t.Fatalf("editing the draft wrote %d times before Save", ctl.calls)
+	}
+	applied := 0
+	if err := f.save(ctl, func(core.Settings) { applied++ }); err != nil {
+		t.Fatalf("yolo save: %v", err)
+	}
+	if ctl.calls != 1 || ctl.got.Approvals != core.ApproveYolo {
+		t.Fatalf("yolo save wrote %d times with approvals %q", ctl.calls, ctl.got.Approvals)
+	}
+	if !ctl.got.NeedTakeover {
+		t.Error("yolo save changed takeover detection off")
+	}
+	if applied != 1 || f.Dirty() {
+		t.Errorf("after yolo save: applied %d dirty %v", applied, f.Dirty())
 	}
 }
 
@@ -358,5 +431,148 @@ func TestResetRestoresDraft(t *testing.T) {
 	}
 	if ctl.calls != 0 {
 		t.Errorf("UpdateSettings called %d times after Reset", ctl.calls)
+	}
+}
+
+// TestAgentEmptyMeansClaudeCleanly: the empty setting hydrates as Claude without dirtying,
+// and saving that untouched hydrated form writes nothing and keeps the snapshot spelling.
+func TestAgentEmptyMeansClaudeCleanly(t *testing.T) {
+	f := newForm(core.DefaultSettings())
+	if f.Agent != core.AgentClaude {
+		t.Fatalf("Agent = %q, want claude", f.Agent)
+	}
+	if f.Dirty() {
+		t.Fatal("hydrated default-agent form is dirty")
+	}
+	got, err := f.settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != core.DefaultSettings() || got.Agent != "" {
+		t.Errorf("settings() = %+v, want the unchanged snapshot with Agent empty", got)
+	}
+	ctl := &spyUpdater{}
+	if err := f.save(ctl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ctl.calls != 0 {
+		t.Errorf("UpdateSettings called %d times for a hydrated default form", ctl.calls)
+	}
+}
+
+// TestAgentSameSelectionDoesNotClearModel: picking Claude when the snapshot already means
+// Claude (empty or explicit) is not a switch and keeps the model draft.
+func TestAgentSameSelectionDoesNotClearModel(t *testing.T) {
+	for _, baseAgent := range []core.AgentKind{"", core.AgentClaude} {
+		set := core.DefaultSettings()
+		set.Agent = baseAgent
+		set.Model = "claude-opus-4-7"
+		f := newForm(set)
+		f.SetAgent(core.AgentClaude)
+		f.SetAgent("")
+		if f.Model != "claude-opus-4-7" {
+			t.Errorf("base agent %q: model cleared to %q by a no-op agent pick", baseAgent, f.Model)
+		}
+		if f.Dirty() {
+			t.Errorf("base agent %q: no-op agent pick dirtied the form", baseAgent)
+		}
+	}
+}
+
+// TestAgentSwitchClearsModel: a real switch drops the old agent's model; selecting a model
+// afterwards keeps its ID exactly and survives reset, save and failed save.
+func TestAgentSwitchClearsModel(t *testing.T) {
+	set := core.DefaultSettings()
+	set.Model = "claude-opus-4-7"
+	f := newForm(set)
+	f.SetAgent(core.AgentOpenCode)
+	if f.Agent != core.AgentOpenCode || f.Model != "" {
+		t.Fatalf("after switch: Agent %q Model %q, want opencode and empty", f.Agent, f.Model)
+	}
+	if !f.Dirty() {
+		t.Fatal("agent switch did not dirty the form")
+	}
+	const providerModel = "kimi-code-plan-global/k3.1-pro"
+	f.SetModel(providerModel)
+
+	// A failed save keeps both drafts.
+	ctl := &spyUpdater{err: errors.New("refused")}
+	if err := f.save(ctl, nil); err == nil {
+		t.Fatal("failed save returned nil")
+	}
+	if f.Agent != core.AgentOpenCode || f.Model != providerModel {
+		t.Errorf("failed save lost drafts: Agent %q Model %q", f.Agent, f.Model)
+	}
+	// Reset restores the snapshot's agent and model together.
+	f.Reset()
+	if f.Agent != core.AgentClaude || f.Model != "claude-opus-4-7" || f.Dirty() {
+		t.Errorf("after Reset: Agent %q Model %q dirty %v", f.Agent, f.Model, f.Dirty())
+	}
+	// A successful save writes the switch and the exact provider/model.
+	f.SetAgent(core.AgentOpenCode)
+	f.SetModel(providerModel)
+	ctl.err = nil
+	if err := f.save(ctl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ctl.got.Agent != core.AgentOpenCode || ctl.got.Model != providerModel {
+		t.Errorf("saved Agent %q Model %q, want opencode and %q", ctl.got.Agent, ctl.got.Model, providerModel)
+	}
+	if f.Dirty() {
+		t.Error("form dirty after successful agent switch save")
+	}
+}
+
+// TestAgentAndModelCoupledRebase: the selection (Agent, Model) follows/protects together.
+func TestAgentAndModelCoupledRebase(t *testing.T) {
+	// Untouched selection follows the fresh snapshot while another edited field survives.
+	old := core.DefaultSettings()
+	old.Agent = core.AgentClaude
+	old.Model = "claude-opus-4-7"
+	f := newForm(old)
+	f.Effort = "max"
+	fresh := old
+	fresh.Agent = core.AgentCodex
+	fresh.Model = "gpt-6.3-astra"
+	f.rebase(fresh)
+	if f.Agent != core.AgentCodex || f.Model != "gpt-6.3-astra" {
+		t.Errorf("untouched selection: Agent %q Model %q, want codex/gpt-6.3-astra", f.Agent, f.Model)
+	}
+	if f.Effort != "max" {
+		t.Errorf("edited Effort = %q, want max preserved", f.Effort)
+	}
+
+	// Edited Model keeps the old agent too: a model never pairs with the fresh agent.
+	f = newForm(old)
+	f.SetModel("claude-sonnet-4-7")
+	f.rebase(fresh)
+	if f.Agent != core.AgentClaude || f.Model != "claude-sonnet-4-7" {
+		t.Errorf("edited model: Agent %q Model %q, want claude/sonnet preserved together", f.Agent, f.Model)
+	}
+
+	// Edited Agent (model cleared) keeps the draft selection even when fresh matches agent.
+	f = newForm(old)
+	f.SetAgent(core.AgentCodex)
+	f.rebase(fresh)
+	if f.Agent != core.AgentCodex || f.Model != "" {
+		t.Errorf("edited agent: Agent %q Model %q, want codex/empty draft preserved", f.Agent, f.Model)
+	}
+}
+
+// TestEffortSupported: only Claude Code and Codex expose effort.
+func TestEffortSupported(t *testing.T) {
+	for _, tc := range []struct {
+		agent core.AgentKind
+		want  bool
+	}{
+		{core.AgentClaude, true},
+		{"", true},
+		{core.AgentCodex, true},
+		{core.AgentOpenCode, false},
+		{core.AgentKind("other"), false},
+	} {
+		if got := EffortSupported(tc.agent); got != tc.want {
+			t.Errorf("EffortSupported(%q) = %v, want %v", tc.agent, got, tc.want)
+		}
 	}
 }

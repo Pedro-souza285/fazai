@@ -21,5 +21,12 @@ ENV GOPATH=/fz-go GOCACHE=/fz-go/cache GOFLAGS=-buildvcs=false
 DOCKERFILE
 fi
 mkdir -p "$HOME/.fz-go"
+# The container runs as the caller's uid, which the image doesn't know; tools like
+# dbus-run-session refuse a uid without a passwd entry, so mount minimal passwd/group files.
+ids="$HOME/.fz-go/ids"
+mkdir -p "$ids"
+printf 'root:x:0:0::/root:/bin/sh\nbuilder:x:%d:%d::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" >"$ids/passwd"
+printf 'root:x:0:\nbuilder:x:%d:\n' "$(id -g)" >"$ids/group"
 exec "${docker[@]}" run --rm -i -v "$PWD:/src" -v "$HOME/.fz-go:/fz-go" -w /src -e FAZAI_CI_CONTAINER=1 \
+  -v "$ids/passwd:/etc/passwd:ro" -v "$ids/group:/etc/group:ro" \
   --user "$(id -u):$(id -g)" -e HOME=/tmp "$image" "$@"

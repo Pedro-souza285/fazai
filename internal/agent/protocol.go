@@ -110,10 +110,13 @@ type contentBlock struct {
 }
 
 type assistantMsg struct {
-	UUID            string          `json:"uuid"`
-	ParentToolUseID json.RawMessage `json:"parent_tool_use_id"`
-	Message         struct {
+	UUID              string          `json:"uuid"`
+	ParentToolUseID   json.RawMessage `json:"parent_tool_use_id"`
+	Error             string          `json:"error"`
+	IsAPIErrorMessage bool            `json:"is_api_error_message"`
+	Message           struct {
 		ID      string         `json:"id"`
+		Error   string         `json:"error"`
 		Content []contentBlock `json:"content"`
 	} `json:"message"`
 }

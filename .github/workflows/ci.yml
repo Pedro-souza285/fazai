@@ -18,7 +18,7 @@ jobs:
       - name: Install dependencies
         run: |
           pacman -Syu --noconfirm --needed go gtk4 gtk4-layer-shell at-spi2-core gobject-introspection \
-            base-devel git pkgconf inter-font noto-fonts mesa xorg-server-xvfb
+            base-devel git pkgconf inter-font noto-fonts mesa xorg-server-xvfb nodejs
           useradd -m builder
       - uses: actions/checkout@v7
         with:
@@ -35,3 +35,5 @@ jobs:
           chown -R builder: "$GITHUB_WORKSPACE" /home/builder/go-cache
           su builder -c 'git config --global --add safe.directory "*" && cd "$GITHUB_WORKSPACE" && \
             GOPATH=/home/builder/go-cache/path GOCACHE=/home/builder/go-cache/build make check'
+      - name: Browser extension tests
+        run: su builder -c 'cd "$GITHUB_WORKSPACE" && make js'

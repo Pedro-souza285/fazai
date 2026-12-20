@@ -13,19 +13,33 @@ const (
 	// SetupIntro leads the page above the checks.
 	SetupIntro Key = "What fazai needs to work"
 
-	// SetupOptional tags the one check fazai works without.
+	// SetupOptional tags the checks fazai works without.
 	SetupOptional Key = "Optional"
 	// Accessible names of a check row's mark; the shape alone carries the state on screen.
 	SetupMarkOK     Key = "Working"
 	SetupMarkFailed Key = "Not working"
+	// SetupMarkUnchecked names the agent check's mark after the saved agent changed:
+	// the check hasn't run for it yet, so it is neither working nor failed.
+	SetupMarkUnchecked Key = "Not checked yet"
 
-	// Check row titles, the names `fazai doctor` prints.
+	// Check row titles, the names `fazai doctor` prints. SetupCheckClaude doubles as the
+	// agent's display name (see agent.go): the first row speaks for the saved agent.
 	SetupCheckClaude   Key = "Claude Code"
 	SetupCheckHex      Key = "Hex"
 	SetupCheckTakeover Key = "Takeover detection"
 	SetupCheckInput    Key = "Virtual input"
 	SetupCheckCapture  Key = "Screen capture"
 	SetupCheckA11y     Key = "Accessibility bus"
+	SetupCheckBrowser  Key = "Browser extension"
+
+	// The browser row's install link, shown while the extension is disconnected.
+	// SetupBrowserGuide is Part W's published guide, the link's target.
+	SetupBrowserInstall Key = "Install the browser extension"
+	SetupBrowserGuide   Key = "https://nathabonfim59.github.io/fazai/browser"
+
+	// SetupChecking is the summary line while the agent check hasn't run for the new
+	// agent: the page never claims health it doesn't know.
+	SetupChecking Key = "Checking the new agent…"
 
 	// SetupCompositorNote explains what virtual input and screen capture need.
 	SetupCompositorNote Key = "Use niri or sway for virtual input and screen capture."

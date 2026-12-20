@@ -192,6 +192,7 @@ func (c *Controller) admitLocked(p mcp.CallParams, callerGone bool) (*call, mcp.
 	s.ids[cl.id] = idLive
 	s.live[cl.id] = cl
 	tr.calls[cl.id] = cl
+	tr.agentTool = true
 	return cl, mcp.CallResult{}, nil
 }
 
@@ -392,6 +393,9 @@ func (c *Controller) checkLocked(cl *call, acts bool) (mcp.CallResult, bool) {
 }
 
 func (c *Controller) needsApprovalLocked(p tools.Prepared) bool {
+	if c.settings.Approvals == core.ApproveYolo {
+		return false // yolo asks for nothing, not even a mandatory run_command approval
+	}
 	if p.MandatoryApproval {
 		return true
 	}

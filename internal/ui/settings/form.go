@@ -21,8 +21,10 @@ type updater interface {
 
 // Form is the editable copy of one settings snapshot. ContinueWithin is text ("3m0s") parsed
 // with time.ParseDuration on save, so anything time.Duration.String can print — including
-// sub-minute values — round-trips exactly; no unit is guessed.
+// sub-minute values — round-trips exactly; no unit is guessed. Agent is always a concrete
+// kind: the empty setting means Claude and hydrates as Claude without becoming dirty.
 type Form struct {
+	Agent          core.AgentKind
 	Model          string
 	Effort         string
 	Approvals      core.ApprovalMode
@@ -35,6 +37,23 @@ type Form struct {
 	base core.Settings
 }
 
+// effectiveAgent maps the empty setting to Claude, the documented default.
+func effectiveAgent(a core.AgentKind) core.AgentKind {
+	if a == "" {
+		return core.AgentClaude
+	}
+	return a
+}
+
+// EffortSupported reports whether agent has an effort setting; OpenCode hides it.
+func EffortSupported(a core.AgentKind) bool {
+	switch effectiveAgent(a) {
+	case core.AgentClaude, core.AgentCodex:
+		return true
+	}
+	return false
+}
+
 // newForm hydrates a form from set. Hydration only fills the fields: nothing is marked dirty
 // and nothing is written.
 func newForm(set core.Settings) *Form {
@@ -45,6 +64,7 @@ func newForm(set core.Settings) *Form {
 
 // Reset restores every field to the snapshot, discarding edits.
 func (f *Form) Reset() {
+	f.Agent = effectiveAgent(f.base.Agent)
 	f.Model = f.base.Model
 	f.Effort = f.base.Effort
 	f.Approvals = f.base.Approvals
@@ -54,6 +74,21 @@ func (f *Form) Reset() {
 	f.ShowOverlay = f.base.ShowOverlay
 	f.HUDEdge = f.base.HUDEdge
 }
+
+// SetAgent selects agent and clears Model on a real switch: a model ID belongs to the agent
+// that listed it. Selecting Claude when the snapshot held the empty default is not a switch.
+func (f *Form) SetAgent(a core.AgentKind) {
+	a = effectiveAgent(a)
+	if a == effectiveAgent(f.Agent) {
+		f.Agent = a
+		return
+	}
+	f.Agent = a
+	f.Model = ""
+}
+
+// SetModel selects a model ID as listed by the agent, or "" for the CLI's own default.
+func (f *Form) SetModel(id string) { f.Model = id }
 
 // Dirty reports whether the fields differ from the snapshot; unparseable duration text counts
 // as a change so the page keeps offering save until it is fixed.
@@ -70,6 +105,12 @@ func (f *Form) settings() (core.Settings, error) {
 		return core.Settings{}, fmt.Errorf("settings: follow-up duration: %w", err)
 	}
 	set := f.base
+	set.Agent = effectiveAgent(f.Agent)
+	// Keep the empty default when the snapshot was empty and the draft is still Claude, so
+	// hydration of the documented default is clean and writes nothing.
+	if set.Agent == core.AgentClaude && f.base.Agent == "" {
+		set.Agent = ""
+	}
 	set.Model = f.Model
 	set.Effort = f.Effort
 	set.Approvals = f.Approvals

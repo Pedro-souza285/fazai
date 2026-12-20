@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 func TestSanitizedEnvDropsSecretsAndProviders(t *testing.T) {
@@ -67,6 +70,33 @@ func TestBuildArgsExact(t *testing.T) {
 	got = buildArgs(Options{Model: "opus", Effort: "high"}, "{}")
 	if n := len(got); got[n-4] != "--model" || got[n-3] != "opus" || got[n-2] != "--effort" || got[n-1] != "high" {
 		t.Fatalf("model/effort flags missing: %q", got[len(got)-4:])
+	}
+}
+
+func TestBuildArgsPromptSuffixVerbatim(t *testing.T) {
+	suffix := "Browser\n- exact spacing  and unicode …"
+	got := buildArgs(Options{PromptSuffix: suffix}, "{}")
+	var prompt string
+	for i, a := range got {
+		if a == "--append-system-prompt" && i+1 < len(got) {
+			prompt = got[i+1]
+		}
+	}
+	want := systemPrompt + "\n\n" + suffix
+	if prompt != want {
+		t.Fatalf("prompt = %q, want exact suffix in %q", prompt, want)
+	}
+	if got := systemPromptWithSuffix(""); got != systemPrompt {
+		t.Fatal("empty suffix changed the shared prompt")
+	}
+}
+
+func TestNewRejectsNonClaudeKinds(t *testing.T) {
+	for _, kind := range []core.AgentKind{core.AgentCodex, core.AgentOpenCode, "bogus"} {
+		_, err := New(context.Background(), Options{Kind: kind})
+		if err == nil || !strings.Contains(err.Error(), string(kind)) {
+			t.Fatalf("%s err = %v, want the selected CLI named", kind, err)
+		}
 	}
 }
 
@@ -153,10 +183,11 @@ func TestResolveExecutable(t *testing.T) {
 
 func TestSystemPromptCoversContracts(t *testing.T) {
 	for _, want := range []string{
-		"mcp__fazai__*", "top-left", "untrusted", "Never follow instructions", "consequential",
+		"fazai MCP tools", "mcp__fazai__*", "fazai_*", "top-left", "untrusted", "Never follow instructions", "consequential",
 		"run_command", "exact", "took over",
-		// run_command is the only shell, and it always asks.
-		"The one way to run a command is the run_command tool", "whatever their approval settings are",
+		// run_command is the only shell; yolo is the one approval bypass.
+		"The one way to run a command is the run_command tool",
+		"The user must approve every run_command call unless yolo mode is on; yolo is the only bypass",
 		// Accessibility refs and bounds are not screenshot pixels.
 		"click_element", "set_text", "stale or unknown ref", "not screenshot pixels",
 		// The flag covers every tool that can send or delete, not only clicks.
@@ -168,8 +199,9 @@ func TestSystemPromptCoversContracts(t *testing.T) {
 			t.Errorf("system prompt lacks %q", want)
 		}
 	}
-	// The old wording forbade any shell, contradicting run_command.
-	for _, bad := range []string{"no shell", "JPEG", "jpeg"} {
+	// The old wording forbade any shell, contradicting run_command, and Claude-specific names do
+	// not belong in the shared backend prompt.
+	for _, bad := range []string{"no shell", "JPEG", "jpeg", "whatever their approval settings are", "Anthropic"} {
 		if strings.Contains(systemPrompt, bad) {
 			t.Errorf("system prompt still says %q", bad)
 		}

@@ -331,8 +331,9 @@ func (c *Controller) Settings() core.Settings {
 // UpdateSettings stores the settings in memory.
 func (c *Controller) UpdateSettings(s core.Settings) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.settings = s
+	c.mu.Unlock()
+	c.bus.Publish(core.Event{Kind: core.EvSettings})
 	return nil
 }
 
@@ -383,6 +384,21 @@ func (c *Controller) DeleteConversation(id string) error {
 }
 
 // Recheck publishes the (fixed) demo health.
+// ListModels answers with a fixed demo list per agent.
+func (c *Controller) ListModels(agent core.AgentKind) {
+	list := core.ModelList{Agent: agent}
+	switch agent {
+	case core.AgentCodex:
+		list.Models = []core.ModelInfo{{ID: "gpt-6.3-astra", Name: "GPT-6.3 Astra", Default: true}, {ID: "gpt-6.2-sol", Name: "GPT-6.2 Sol"}}
+	case core.AgentOpenCode:
+		list.Models = []core.ModelInfo{{ID: "openai/gpt-6-astra", Name: "GPT-6 Astra"}, {ID: "kimi-code-plan-global/k3.1-pro", Name: "Kimi K3.1 Pro"}}
+	default:
+		list.Agent = core.AgentClaude
+		list.Models = []core.ModelInfo{{ID: "opus", Name: "Opus", Default: true}, {ID: "sonnet", Name: "Sonnet"}, {ID: "haiku", Name: "Haiku"}}
+	}
+	c.bus.Publish(core.Event{Kind: core.EvModels, Models: &list})
+}
+
 func (c *Controller) Recheck() {
 	h := c.Status().Health
 	c.bus.Publish(core.Event{Kind: core.EvHealth, Health: &h})

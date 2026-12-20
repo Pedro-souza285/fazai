@@ -38,6 +38,10 @@ func main() {
 		err = runMCP(args)
 	case "doctor":
 		err = runDoctor(args)
+	case "browser":
+		err = runBrowser(args)
+	case "browser-host":
+		err = runBrowserHost(args)
 	case "version", "--version":
 		fmt.Println("fazai", version)
 	case "help", "-h", "--help":
@@ -63,8 +67,12 @@ const usage = `usage: fazai [command]
   ctl approve|deny  answer the pending approval
   ctl new           start a new conversation
   ctl show [hud|window]
+  ctl yolo on|off|toggle  toggle approvals between yolo (ask for nothing) and the default
   ctl status        print the current state as JSON
-  mcp               MCP stdio server for Claude Code (fazai starts it)
-  doctor            check Hex, Claude Code, niri, input group, protocols
+  mcp               MCP stdio server for the selected agent (fazai starts it)
+  doctor            check Hex, the selected agent, niri, input group, protocols
+  browser install [--browser chrome|chromium|helium|brave|all]
+                    let the fazai browser extension reach fazai (writes native host files)
+  browser-host      native messaging host (the browser starts it)
   version
 `

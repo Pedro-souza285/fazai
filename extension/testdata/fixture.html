@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fazai browser fixture</title>
+  <link rel="icon" href="data:,">
+  <style>
+    body {
+      margin: 2rem;
+      font: 16px/1.5 system-ui, sans-serif;
+      color: #1f2328;
+      background: #ffffff;
+    }
+    h1 {
+      font-size: 1.25rem;
+    }
+    .row {
+      margin: 0.75rem 0;
+    }
+    label {
+      display: block;
+      font-weight: 600;
+      margin-bottom: 0.25rem;
+    }
+    input[type="text"],
+    select {
+      font: inherit;
+      padding: 0.35rem 0.5rem;
+      min-width: 14rem;
+    }
+    button {
+      font: inherit;
+      padding: 0.4rem 0.9rem;
+    }
+    #result,
+    #details {
+      margin-top: 1rem;
+      font-weight: 600;
+      min-height: 1.5rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>fazai browser fixture</h1>
+    <p>A harmless local page for the fazai browser live check.</p>
+
+    <div class="row">
+      <label for="name">Name</label>
+      <input id="name" name="name" type="text" autocomplete="off">
+    </div>
+
+    <div class="row">
+      <label for="color">Favorite color</label>
+      <select id="color" name="color">
+        <option value="">Choose one</option>
+        <option value="red">Red</option>
+        <option value="green">Green</option>
+        <option value="blue">Blue</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <label for="remember">
+        <input id="remember" name="remember" type="checkbox">
+        Remember this name
+      </label>
+    </div>
+
+    <div class="row">
+      <button id="apply" type="button">Apply</button>
+    </div>
+
+    <p id="result" role="status" aria-live="polite"></p>
+    <p id="details" role="status" aria-live="polite"></p>
+  </main>
+
+  <script>
+    (function () {
+      var nameInput = document.getElementById("name");
+      var colorSelect = document.getElementById("color");
+      var rememberCheckbox = document.getElementById("remember");
+      var applyButton = document.getElementById("apply");
+      var result = document.getElementById("result");
+      var details = document.getElementById("details");
+      applyButton.addEventListener("click", function () {
+        result.textContent = "Hello, " + nameInput.value;
+        details.textContent =
+          "Color: " + (colorSelect.value || "(none)") +
+          "; Remember: " + (rememberCheckbox.checked ? "checked" : "unchecked");
+      });
+    })();
+  </script>
+</body>
+</html>

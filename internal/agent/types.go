@@ -10,12 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/nathabonfim59/fazai/internal/core"
 )
 
 // Options configures a conversation process. Socket and SessionCapability are passed only to the
 // fazai MCP child (through its MCP server config); the controller generates and authorizes the
 // capability.
 type Options struct {
+	// Kind selects the agent CLI; empty means Claude. New is the Claude backend and rejects
+	// every other kind rather than silently starting the wrong CLI.
+	Kind core.AgentKind
 	// Executable is the Claude Code CLI; empty means "claude" from PATH. Resolved to an absolute
 	// path before the working directory changes.
 	Executable string
@@ -24,13 +29,25 @@ type Options struct {
 	MCPExecutable     string
 	Socket            string
 	SessionCapability string
-	// Model and Effort are optional; empty keeps the CLI default. Effort is one of low, medium,
-	// high, xhigh, max.
+	// Model and Effort are optional. For Claude and Codex an empty Model keeps the CLI default;
+	// for OpenCode it selects the first positive-vision catalog model in fazai's shared default
+	// order. Effort is one of low, medium, high, xhigh, max.
 	Model  string
 	Effort string
+	// OpenCodeFallbackFrom is the complete original OpenCode model reference rejected before any
+	// model effect. Only the controller sets it, and only together with an empty Model after that
+	// typed rejection: OpenCode then chooses the first different vision-capable catalog base rather
+	// than retrying the rejected base or variant. Other backends ignore it.
+	OpenCodeFallbackFrom string
+	// PromptSuffix is appended verbatim to the shared system prompt, after one blank line.
+	PromptSuffix string
 	// Continuity is the conversation so far as text only, replayed into the first user message of
 	// a replacement process after the previous one was lost or killed.
 	Continuity []Entry
+	// KnownTools is the daemon registry's exact bare fazai tool inventory. OpenCode requires it
+	// because ACP reports no MCP tool catalog; other backends ignore it. Names are canonicalized
+	// to mcp__fazai__<name> only after validation.
+	KnownTools []string
 	// OnInit runs synchronously on the stream reader once init verified the tool allowlist and
 	// before any later message (so before any tool call) is admitted. An error kills the session.
 	OnInit func(Init) error
@@ -53,6 +70,14 @@ const (
 	RoleStep      EntryRole = "step"
 )
 
+// NormalizeKind resolves the empty settings alias for the default backend.
+func NormalizeKind(kind core.AgentKind) core.AgentKind {
+	if kind == "" {
+		return core.AgentClaude
+	}
+	return kind
+}
+
 // Entry is deliberately text-only: screenshots, tool results and raw stream JSON cannot be
 // restored into a replacement process.
 type Entry struct {
@@ -71,9 +96,10 @@ type Event interface {
 type Init struct {
 	SessionID string
 	Model     string
-	// Tools is the full tool list Claude reported: verified non-empty and mcp__fazai__* only.
+	// Tools is the backend's verified admitted tool list: non-empty and mcp__fazai__* only.
+	// Claude and Codex report it over init; OpenCode derives it from the daemon's exact KnownTools.
 	Tools []string
-	// Capabilities are the MCP server names reported by Claude; verified to be exactly fazai.
+	// Capabilities are the MCP server names verified to be exactly fazai for the session.
 	Capabilities   []string
 	PermissionMode string
 }
@@ -101,10 +127,19 @@ type ToolUse struct {
 	Input json.RawMessage
 }
 
+// ModelFallback reports that the adapter found the requested model unusable before the turn and
+// switched to Effective for it. An empty Effective is the CLI's own default. Model names are
+// metadata only; consumers sanitize and bound them again before displaying them.
+type ModelFallback struct {
+	Requested string
+	Effective string
+}
+
 func (Init) agentEvent()          {}
 func (Delta) agentEvent()         {}
 func (AssistantText) agentEvent() {}
 func (ToolUse) agentEvent()       {}
+func (ModelFallback) agentEvent() {}
 
 // Usage is the token usage reported by Claude Code for a turn.
 type Usage struct {
@@ -133,6 +168,45 @@ var ErrClosed = errors.New("Claude session is closed")
 
 // ErrBusy reports a Turn started while another is still running on the same Session.
 var ErrBusy = errors.New("Claude is already working on a turn")
+
+// ErrModelUnavailable marks a positively identified rejection of the requested model. It is
+// never used for process loss, network trouble or an arbitrary error message.
+var ErrModelUnavailable = errors.New("agent: the selected model isn't available")
+
+// ModelUnavailableError wraps the backend's ordinary error without changing its text, while
+// making the verified model rejection inspectable with errors.Is(err, ErrModelUnavailable).
+type ModelUnavailableError struct {
+	Model string
+	Err   error
+}
+
+func (e *ModelUnavailableError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return ErrModelUnavailable.Error()
+}
+
+func (e *ModelUnavailableError) Unwrap() error { return e.Err }
+
+func (e *ModelUnavailableError) Is(target error) bool { return target == ErrModelUnavailable }
+
+// joinModelRetryCleanupError joins a startup failure with the proof that its process/group and
+// private root are gone. If that proof is absent, a stale model is no longer safe to retry in a
+// fresh process: keep only its sanitized text as an ordinary error while preserving the actual
+// cleanup error identity for the caller. Non-model startup failures keep their existing identity.
+func joinModelRetryCleanupError(err, cleanupErr error) error {
+	if cleanupErr == nil {
+		return err
+	}
+	if err == nil {
+		return cleanupErr
+	}
+	if errors.Is(err, ErrModelUnavailable) {
+		err = errors.New(err.Error())
+	}
+	return errors.Join(err, cleanupErr)
+}
 
 // TurnError is a terminal Claude result that reports failure (not cancellation). The Session
 // stays usable unless it is also spent.

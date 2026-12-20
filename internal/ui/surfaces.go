@@ -173,6 +173,18 @@ func (s *surfaceOverlay) Pulse(p desktop.Point, kind core.PulseKind) {
 	s.post(func() { s.host.pulse(p, kind, start) })
 }
 
+// PassThrough delegates to capture.Coordinator, with which every input-region
+// participant registers before it can intercept pointer input.
+func (s *surfaceOverlay) PassThrough(ctx context.Context, fn func() error) error {
+	if s.initErr != nil {
+		return s.initErr
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.coord.PassThrough(ctx, fn)
+}
+
 // HideForCapture hides every registered fazai surface, waits for the compositor
 // roundtrip, runs fn on the caller goroutine, and restores surfaces on release.
 func (s *surfaceOverlay) HideForCapture(ctx context.Context, fn func() error) error {

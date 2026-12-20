@@ -22,6 +22,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/layershell"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
+	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
 const appID = "io.github.nathabonfim59.fazai"
@@ -74,10 +75,12 @@ type App struct {
 
 	// Main-thread state owned between activate and shutdown. ctl is set at activation and
 	// cleared at shutdown, so main-loop work queued around those edges finds it nil.
-	ctl   core.Controller
-	model *hudmodel.Model
-	hud   hudSurface
-	win   mainWindow
+	ctl      core.Controller
+	model    *hudmodel.Model
+	settings settingsSync
+	hud      hudSurface
+	win      mainWindow
+	tray     *trayHost
 
 	// reduced is the desktop's reduced-motion setting, seeded by the GTK loop before
 	// activation and kept by its one watch, which unwatchAnimations disconnects. Main thread.
@@ -177,6 +180,9 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 			if unsub != nil {
 				unsub()
 			}
+			if a.tray != nil {
+				a.tray.stop()
+			}
 			a.dispatch.Close()
 			// The window unregisters from capture and closes its pages before the
 			// coordinator and the overlay go.
@@ -190,11 +196,16 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 				a.hud = nil
 			}
 			a.model = nil
+			a.settings = settingsSync{}
 			a.ctl = nil
 		})
 	}
 	defer func() {
 		onShutdown()
+		if a.tray != nil {
+			a.tray.wait()
+			a.tray = nil
+		}
 		pumpWG.Wait()
 	}()
 
@@ -218,6 +229,7 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 
 		a.ctl = ctl
 		a.model = model
+		a.settings = seedSettingsSync(status.Settings)
 		a.hud = h
 		unsub = stopSub
 		pumpStop = make(chan struct{})
@@ -234,6 +246,12 @@ func (a *App) Run(ctx context.Context, ctl core.Controller) error {
 		// Drain buffered early Show and HideForCapture requests in arrival order.
 		a.dispatch.Start(
 			func(ev core.Event) {
+				if ev.Kind == core.EvSettings && a.ctl != nil {
+					a.applySettings(a.ctl.Settings())
+				}
+				if ev.Kind == core.EvState && a.tray != nil {
+					a.tray.setState(ev.State)
+				}
 				if a.model != nil {
 					a.model.Apply(ev)
 					if endsTurn(ev) {
@@ -341,6 +359,8 @@ func (a *App) runGTKLoop(
 			gtkApp.Quit()
 			return
 		}
+		// Tray actions already execute on this thread, so Quit needs no further marshaling.
+		a.startTray(gtkApp.Quit, tray.Run)
 	})
 
 	gtkApp.ConnectShutdown(func() {

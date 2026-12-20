@@ -56,9 +56,19 @@ func (a *fakeAgent) Turn(ctx context.Context, text string, fn func(agent.Event))
 	if !a.noInit && a.inited.CompareAndSwap(false, true) {
 		names := a.tools
 		if names == nil {
-			names = []string{"mcp__fazai__click"}
+			if a.opts.Kind == core.AgentClaude {
+				names = []string{"mcp__fazai__click"}
+			} else if a.opts.Kind == core.AgentOpenCode && len(a.opts.KnownTools) > 0 {
+				names = canonicalToolNames(a.opts.KnownTools)
+			} else {
+				names = fakeCanonicalInventory()
+			}
 		}
-		if err := a.opts.OnInit(agent.Init{Tools: names}); err != nil {
+		in := agent.Init{Tools: names}
+		if a.opts.Kind != core.AgentClaude {
+			in.Capabilities = []string{"fazai"}
+		}
+		if err := a.opts.OnInit(in); err != nil {
 			_ = a.Close()
 			return agent.Result{}, agent.ErrClosed
 		}
@@ -102,6 +112,20 @@ func (a *fakeAgent) Close() error {
 
 // ---- fake tools registry ----
 
+var fakeToolNames = []string{"screenshot", "click", "send", "command"}
+
+func fakeCanonicalInventory() []string {
+	return canonicalToolNames(fakeToolNames)
+}
+
+func canonicalToolNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, canonicalToolPrefix+name)
+	}
+	return out
+}
+
 type toolSpec struct {
 	mutates, consequential, mandatory bool
 	block                             chan struct{} // Run waits for it (or ctx)
@@ -115,6 +139,7 @@ type toolSpec struct {
 type fakeTools struct {
 	mu         sync.Mutex
 	specs      map[string]*toolSpec
+	inventory  []string // nil uses fakeToolNames; non-nil is the exact List inventory
 	effects    []string
 	resets     int
 	runs       chan string
@@ -173,8 +198,27 @@ func (f *fakeTools) setDraw(name string, fn func()) {
 	f.specs[name].draw = fn
 }
 
+func (f *fakeTools) setInventory(names ...string) {
+	f.mu.Lock()
+	f.inventory = append([]string{}, names...)
+	f.mu.Unlock()
+}
+
 func (f *fakeTools) List() []mcp.Tool {
-	return []mcp.Tool{{Name: "click", Description: "click", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	f.mu.Lock()
+	var names []string
+	if f.inventory == nil {
+		names = fakeToolNames
+	} else {
+		names = make([]string, len(f.inventory))
+		copy(names, f.inventory)
+	}
+	f.mu.Unlock()
+	out := make([]mcp.Tool, 0, len(names))
+	for _, name := range names {
+		out = append(out, mcp.Tool{Name: name, Description: name, InputSchema: json.RawMessage(`{"type":"object"}`)})
+	}
+	return out
 }
 
 func (f *fakeTools) Reset() {
@@ -482,6 +526,8 @@ type harness struct {
 	starts    chan string
 
 	agentErr    error
+	agentErrs   chan error
+	agentOpts   chan agent.Options
 	agentHook   func(*fakeAgent)
 	skipWatcher bool
 }
@@ -502,15 +548,23 @@ var noWatcher option = func(h *harness, _ *Dependencies, _ *core.Settings) { h.s
 func newHarness(t *testing.T, opts ...option) *harness {
 	t.Helper()
 	h := &harness{
-		t:       t,
-		agents:  make(chan *fakeAgent, 16),
-		tools:   newFakeTools(),
-		input:   &fakeInput{gates: make(chan chan struct{}, 16), unblock: make(chan struct{})},
-		overlay: &fakeOverlay{started: make(chan struct{}, 64)},
-		starts:  make(chan string, 16),
+		t:         t,
+		agents:    make(chan *fakeAgent, 16),
+		tools:     newFakeTools(),
+		input:     &fakeInput{gates: make(chan chan struct{}, 16), unblock: make(chan struct{})},
+		overlay:   &fakeOverlay{started: make(chan struct{}, 64)},
+		starts:    make(chan string, 16),
+		agentErrs: make(chan error, 16),
+		agentOpts: make(chan agent.Options, 16),
 	}
 	deps := Dependencies{
 		NewAgent: func(ctx context.Context, o agent.Options) (AgentSession, error) {
+			h.agentOpts <- o
+			select {
+			case err := <-h.agentErrs:
+				return nil, err
+			default:
+			}
 			if h.agentErr != nil {
 				return nil, h.agentErr
 			}
@@ -579,6 +633,25 @@ func (h *harness) noAgent() {
 	case <-h.agents:
 		h.t.Fatal("unexpected Claude session")
 	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func (h *harness) nextAgentOptions() agent.Options {
+	h.t.Helper()
+	select {
+	case o := <-h.agentOpts:
+		return o
+	case <-time.After(waitFor):
+		h.t.Fatal("no agent factory call")
+	}
+	return agent.Options{}
+}
+
+func withAgentStartErrors(errs ...error) option {
+	return func(h *harness, _ *Dependencies, _ *core.Settings) {
+		for _, err := range errs {
+			h.agentErrs <- err
+		}
 	}
 }
 

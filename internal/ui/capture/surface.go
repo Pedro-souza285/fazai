@@ -8,6 +8,13 @@ type Surface struct {
 type surfaceState struct {
 	setVisible func(bool)
 	intended   bool
+
+	// Pointer pass-through participation, see pointer.go: the handler, a
+	// restore debt from a suppress push that no restore push covered yet,
+	// and the in-flight applies whose dones have not arrived.
+	pointer   PointerHandler
+	ptrPushed bool
+	ptrSlots  []*ptrSlot
 }
 
 // RegisterSurface registers a required visibility callback with initially hidden intent.
@@ -46,12 +53,19 @@ func (s *Surface) SetVisible(visible bool) {
 
 // Unregister removes the surface from future hide and restore batches. It is idempotent
 // and must be called on the UI main thread while the surface is being torn down.
+// Outstanding pass-through applies are consumed as if acknowledged: a dead
+// participant cannot hold a session open, and its late dones become no-ops.
 func (s *Surface) Unregister() {
 	if s == nil || s.coordinator == nil {
 		return
 	}
 	c := s.coordinator
 	c.mu.Lock()
+	if state, ok := c.surfaces[s]; ok {
+		for _, slot := range append([]*ptrSlot(nil), state.ptrSlots...) {
+			c.consumeSlotLocked(state, slot, nil)
+		}
+	}
 	delete(c.surfaces, s)
 	c.mu.Unlock()
 }
