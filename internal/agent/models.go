@@ -25,7 +25,9 @@ const (
 	catalogMaxCommandBytes = 4 << 20
 	catalogMaxMetadataSize = 32 << 20
 	catalogMemoryPrefix    = "fazai-catalog-"
-	modelsDevAPIURL        = "https://models.dev/api.json"
+	// Fixed public v2 catalog and static query matching OpenCode v2.5's own catalog fetch
+	// (packages/core/src/models-dev.ts:710). No per-user values are sent.
+	modelsDevAPIURL = "https://models.opencode.ai/experimental/v2.0/api.json?type=chat,decision,image,video,realtime,embedding,transcription&include=openai-codex,openai-chatgpt"
 )
 
 // openCodeMinPolicyVersion is the first release enforcing every policy action used below
@@ -119,7 +121,9 @@ func (d catalogDeps) baseEnv() []string {
 	return os.Environ()
 }
 
-// ListModels returns the models positively known to accept image input.
+// ListModels returns the models positively known to accept image input. For OpenCode, that
+// requires explicit image input on an effective route whose protocol natively carries images in
+// tool results (Responses, Messages or Interactions).
 //
 // The catalogs are deliberately partial evidence, not entitlement checks. Claude has no model
 // listing command, so only its documented portable aliases are known and no alias is marked as
@@ -127,7 +131,8 @@ func (d catalogDeps) baseEnv() []string {
 // catalog. Absence from either list therefore must not be treated by stale-model fallback as
 // proof that a user-selected model is invalid. OpenCode's plain `models` output is authoritative
 // for the provider/model IDs available to this installation but carries no capabilities, so each
-// ID is admitted only when fresh models.dev metadata positively verifies image input.
+// ID is admitted only when fresh models.dev metadata positively verifies image input on a native
+// tool-result route.
 //
 // OpenCode has no one-shot native model.list API suitable here: a cold standalone server can
 // answer before its catalog loads, and querying it still starts that server. Instead `models
@@ -560,18 +565,320 @@ func parseOpenCodeIDs(data []byte) ([]openCodeID, error) {
 }
 
 type openCodeProviderMetadata struct {
+	ID     string                           `json:"id"`
 	Models map[string]openCodeModelMetadata `json:"models"`
 }
 
+// openCodeModelMetadata decodes the v2 catalog fields needed to prove one chat route. A model
+// entry that fails its own shape checks is omitted without discarding the rest of the catalog,
+// matching OpenCode's per-model decode (packages/core/src/models-dev.ts:218-300).
 type openCodeModelMetadata struct {
-	Name         string              `json:"name"`
-	Attachment   bool                `json:"attachment"`
-	Modalities   *openCodeModalities `json:"modalities"`
-	Capabilities json.RawMessage     `json:"capabilities"`
+	ID             string
+	Name           string
+	Type           string
+	Modalities     *openCodeModalities
+	Routes         []openCodeAPIRoute
+	RecommendedAPI json.RawMessage
+	valid          bool
 }
 
 type openCodeModalities struct {
-	Input []string `json:"input"`
+	Input []string
+}
+
+// openCodeAPIRoute preserves the catalog's API key order. v2 defines the first API entry as the
+// model's default (packages/core/src/models-dev.ts:120), so a Go map would lose route order.
+type openCodeAPIRoute struct {
+	protocol string
+	entry    openCodeAPIEntry
+}
+
+type openCodeAPIEntry struct {
+	SDK        openCodeAPISDK
+	Modalities *openCodeModalities
+}
+
+type openCodeAPISDK struct {
+	AISDK      string
+	OpenCodeAI string
+}
+
+type strictJSONObject struct {
+	keys   []string
+	values map[string]json.RawMessage
+}
+
+func (o strictJSONObject) raw(key string) (json.RawMessage, bool) {
+	value, ok := o.values[key]
+	return value, ok
+}
+
+// decodeStrictJSONObject reads one complete object, preserving key order and rejecting duplicate
+// keys. The metadata fields it guards decide route selection, so ambiguity must fail closed.
+func decodeStrictJSONObject(raw json.RawMessage) (strictJSONObject, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return strictJSONObject{}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return strictJSONObject{}, false
+	}
+	if open, ok := tok.(json.Delim); !ok || open != '{' {
+		return strictJSONObject{}, false
+	}
+	obj := strictJSONObject{values: make(map[string]json.RawMessage)}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return strictJSONObject{}, false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return strictJSONObject{}, false
+		}
+		if _, duplicate := obj.values[key]; duplicate {
+			return strictJSONObject{}, false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return strictJSONObject{}, false
+		}
+		obj.keys = append(obj.keys, key)
+		obj.values[key] = value
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return strictJSONObject{}, false
+	}
+	if closeObject, ok := tok.(json.Delim); !ok || closeObject != '}' || dec.InputOffset() != int64(len(raw)) {
+		return strictJSONObject{}, false
+	}
+	return obj, true
+}
+
+func decodeJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func decodeJSONStringArray(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, false
+	}
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		value, ok := decodeJSONString(item)
+		if !ok {
+			return nil, false
+		}
+		values = append(values, value)
+	}
+	return values, true
+}
+
+func decodeOpenCodeModalities(raw json.RawMessage, requireOutput bool) (*openCodeModalities, bool) {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return nil, false
+	}
+	inputRaw, ok := obj.raw("input")
+	if !ok {
+		return nil, false
+	}
+	input, ok := decodeJSONStringArray(inputRaw)
+	if !ok {
+		return nil, false
+	}
+	if outputRaw, present := obj.raw("output"); present {
+		if _, ok := decodeJSONStringArray(outputRaw); !ok {
+			return nil, false
+		}
+	} else if requireOutput {
+		return nil, false
+	}
+	return &openCodeModalities{Input: input}, true
+}
+
+func decodeJSONBool(raw json.RawMessage) (bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
+		return false, false
+	}
+	return bytes.Equal(trimmed, []byte("true")), true
+}
+
+func validateOpenCodeCapabilities(raw json.RawMessage) bool {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return false
+	}
+	if toolsRaw, present := obj.raw("tools"); present {
+		tools, ok := decodeStrictJSONObject(toolsRaw)
+		if !ok {
+			return false
+		}
+		if freeformRaw, present := tools.raw("freeform"); present {
+			if _, ok := decodeJSONStringArray(freeformRaw); !ok {
+				return false
+			}
+		}
+	}
+	for _, key := range []string{"effort_updates", "system_updates"} {
+		if value, present := obj.raw(key); present {
+			if _, ok := decodeJSONBool(value); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateOpenCodeCompatibility(raw json.RawMessage) bool {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return false
+	}
+	for _, key := range []string{"reasoning_field", "max_tokens_field", "media_input"} {
+		if value, present := obj.raw(key); present {
+			if _, ok := decodeJSONString(value); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func decodeOpenCodeAPISDK(raw json.RawMessage) (openCodeAPISDK, bool) {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return openCodeAPISDK{}, false
+	}
+	var sdk openCodeAPISDK
+	for _, field := range []struct {
+		key    string
+		target *string
+	}{{"aisdk", &sdk.AISDK}, {"opencodeai", &sdk.OpenCodeAI}} {
+		value, present := obj.raw(field.key)
+		if !present {
+			continue
+		}
+		text, ok := decodeJSONString(value)
+		if !ok {
+			return openCodeAPISDK{}, false
+		}
+		*field.target = text
+	}
+	return sdk, true
+}
+
+func decodeOpenCodeAPIEntry(raw json.RawMessage) (openCodeAPIEntry, bool) {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return openCodeAPIEntry{}, false
+	}
+	var entry openCodeAPIEntry
+	if baseURLRaw, present := obj.raw("base_url"); present {
+		if _, ok := decodeJSONString(baseURLRaw); !ok {
+			return openCodeAPIEntry{}, false
+		}
+	}
+	if capabilitiesRaw, present := obj.raw("capabilities"); present {
+		if !validateOpenCodeCapabilities(capabilitiesRaw) {
+			return openCodeAPIEntry{}, false
+		}
+	}
+	if compatibilityRaw, present := obj.raw("compatibility"); present {
+		if !validateOpenCodeCompatibility(compatibilityRaw) {
+			return openCodeAPIEntry{}, false
+		}
+	}
+	if sdkRaw, present := obj.raw("sdk"); present {
+		sdk, ok := decodeOpenCodeAPISDK(sdkRaw)
+		if !ok {
+			return openCodeAPIEntry{}, false
+		}
+		entry.SDK = sdk
+	}
+	if modalitiesRaw, present := obj.raw("modalities"); present {
+		modalities, ok := decodeOpenCodeModalities(modalitiesRaw, false)
+		if !ok {
+			return openCodeAPIEntry{}, false
+		}
+		entry.Modalities = modalities
+	}
+	return entry, true
+}
+
+func decodeOpenCodeAPIRoutes(raw json.RawMessage) ([]openCodeAPIRoute, bool) {
+	obj, ok := decodeStrictJSONObject(raw)
+	if !ok {
+		return nil, false
+	}
+	routes := make([]openCodeAPIRoute, 0, len(obj.keys))
+	for _, protocol := range obj.keys {
+		entry, ok := decodeOpenCodeAPIEntry(obj.values[protocol])
+		if !ok {
+			return nil, false
+		}
+		routes = append(routes, openCodeAPIRoute{protocol: protocol, entry: entry})
+	}
+	return routes, true
+}
+
+func (m *openCodeModelMetadata) UnmarshalJSON(data []byte) error {
+	*m = openCodeModelMetadata{}
+	obj, ok := decodeStrictJSONObject(data)
+	if !ok {
+		return nil
+	}
+	idRaw, idOK := obj.raw("id")
+	nameRaw, nameOK := obj.raw("name")
+	typeRaw, typeOK := obj.raw("type")
+	modalitiesRaw, modalitiesOK := obj.raw("modalities")
+	apiRaw, apiOK := obj.raw("api")
+	if !idOK || !nameOK || !typeOK || !modalitiesOK || !apiOK {
+		return nil
+	}
+	id, ok := decodeJSONString(idRaw)
+	if !ok {
+		return nil
+	}
+	name, ok := decodeJSONString(nameRaw)
+	if !ok {
+		return nil
+	}
+	kind, ok := decodeJSONString(typeRaw)
+	if !ok {
+		return nil
+	}
+	modalities, ok := decodeOpenCodeModalities(modalitiesRaw, true)
+	if !ok {
+		return nil
+	}
+	routes, ok := decodeOpenCodeAPIRoutes(apiRaw)
+	if !ok {
+		return nil
+	}
+	m.ID, m.Name, m.Type, m.Modalities, m.Routes = id, name, kind, modalities, routes
+	if recommended, present := obj.raw("recommended_api"); present {
+		m.RecommendedAPI = append(json.RawMessage(nil), recommended...)
+	}
+	m.valid = true
+	return nil
 }
 
 func openCodeMetadataUnavailable(reason string) error {
@@ -662,11 +969,11 @@ func intersectOpenCodeModels(ids []openCodeID, metadata map[string]openCodeProvi
 	out := make([]core.ModelInfo, 0, len(ids))
 	for _, id := range ids {
 		provider, ok := metadata[id.provider]
-		if !ok {
+		if !ok || provider.ID != id.provider {
 			continue
 		}
 		model, ok := provider.Models[id.model]
-		if !ok || !openCodeModelHasImageInput(model) {
+		if !ok || model.ID != id.model || !openCodeModelSupportsVision(id.provider, model) {
 			continue
 		}
 		name := sanitizeDiag(model.Name)
@@ -678,63 +985,116 @@ func intersectOpenCodeModels(ids []openCodeID, metadata map[string]openCodeProvi
 	return out
 }
 
-// openCodeModelHasImageInput requires positive metadata. Explicit input evidence is decisive:
-// text-only modalities or capabilities override attachment=true, because attachment is ambiguous
-// in older models.dev data. If no input modality/capability evidence exists at all, attachment is
-// the positive signal required by the phase contract.
-func openCodeModelHasImageInput(m openCodeModelMetadata) bool {
-	positive := false
-	if m.Modalities != nil && m.Modalities.Input != nil {
-		if !hasImageInput(m.Modalities.Input) {
-			return false
-		}
-		positive = true
+// openCodeModelSupportsVision requires positive evidence from the v2 catalog: the model and the
+// selected route (when it carries its own modalities) both list explicit image input, and that
+// route uses a native protocol that carries tool-result images. This excludes
+// opencode-go/kimi-k3.1-pro: its metadata lists image/jpeg and image/png, but its only route is
+// chat-completions. That protocol's lowerToolMessages puts only text in the tool message and
+// moves file parts into a later user message (packages/ai/src/protocols/openai-chat.ts:548-567,
+// 637-691); in the observed real opencode-go/kimi-k3.1-pro run the screenshot tool succeeded but
+// the assistant reported the image unreadable and asked for an image-enabled model.
+// muse-ember-1.1 stays because its route is
+// responses, which keeps media in function_call_output (open-responses.ts:574-594).
+// Native carriers: anthropic-messages.ts:643-655 and 872; google-interactions.ts:446-452.
+// MCP image content reaches these as inline file parts (packages/core/src/tool/mcp.ts:292-299).
+func openCodeModelSupportsVision(providerID string, m openCodeModelMetadata) bool {
+	if !m.valid || m.Type != "chat" || m.Modalities == nil || !hasImageInput(m.Modalities.Input) {
+		return false
 	}
-	if capPositive, present := openCodeCapabilityImage(m.Capabilities); present {
-		if !capPositive {
-			return false
-		}
-		positive = true
+	route, ok := openCodeEffectiveRoute(providerID, m)
+	if !ok {
+		return false
 	}
-	if positive {
-		return true
+	if route.entry.Modalities != nil && !hasImageInput(route.entry.Modalities.Input) {
+		return false
 	}
-	return m.Attachment
+	return openCodeNativeToolImageEntrypoints[route.protocol][route.entry.SDK.OpenCodeAI]
 }
 
-func openCodeCapabilityImage(raw json.RawMessage) (positive, present bool) {
-	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return false, false
+// openCodeEffectiveRoute mirrors route() in packages/core/src/models-dev.ts:320-382 for chat
+// models, conservatively: when recommended_api is present it must be a string naming a readable,
+// eligible route; unknown, malformed or ineligible recommendations omit the model instead of
+// falling through to another route. Without recommended_api, the first eligible API in catalog
+// order is used. google-vertex ignores recommended_api (prefer=false at line 238). Eligibility
+// is sdk.opencodeai or sdk.aisdk at line 348. We only admit sdk.opencodeai entries whose exact
+// native entrypoint is known below: AI SDK-only routes need AISDKNative.native's host-specific
+// mapping (aisdk-native.ts:120-202) and may fall back to the generic AI SDK adapter, so they are
+// omitted rather than guessed. Unknown or mismatched routes are omitted.
+func openCodeEffectiveRoute(providerID string, m openCodeModelMetadata) (openCodeAPIRoute, bool) {
+	eligible := func(route openCodeAPIRoute) bool {
+		return route.entry.SDK.OpenCodeAI != "" || route.entry.SDK.AISDK != ""
 	}
-	var capabilities struct {
-		Input json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(raw, &capabilities) != nil {
-		// A present but malformed capabilities value is negative evidence, not absent evidence:
-		// attachment=true is too ambiguous to override it.
-		return false, true
-	}
-	input := bytes.TrimSpace(capabilities.Input)
-	if len(input) == 0 || bytes.Equal(input, []byte("null")) {
-		return false, false
-	}
-	switch input[0] {
-	case '[':
-		var values []string
-		if json.Unmarshal(input, &values) != nil {
-			return false, true
+	recommendedRaw := bytes.TrimSpace(m.RecommendedAPI)
+	var recommended string
+	if len(recommendedRaw) > 0 {
+		var ok bool
+		recommended, ok = decodeJSONString(recommendedRaw)
+		if !ok {
+			return openCodeAPIRoute{}, false
 		}
-		return hasImageInput(values), true
-	case '{':
-		var values map[string]bool
-		if json.Unmarshal(input, &values) != nil {
-			return false, true
-		}
-		image, ok := values["image"]
-		return ok && image, true
-	default:
-		return false, true
 	}
+	if providerID != "google-vertex" && len(recommendedRaw) > 0 {
+		for _, route := range m.Routes {
+			if route.protocol == recommended {
+				if !eligible(route) {
+					return openCodeAPIRoute{}, false
+				}
+				return route, true
+			}
+		}
+		return openCodeAPIRoute{}, false
+	}
+	for _, route := range m.Routes {
+		if eligible(route) {
+			return route, true
+		}
+	}
+	return openCodeAPIRoute{}, false
+}
+
+// openCodeNativeToolImageEntrypoints are OpenCode v2.5's built-in entrypoints for the three
+// protocols that lower tool-result media as provider-native content instead of stringifying it
+// or detaching it into a user message. Each value is an actual provider entrypoint under
+// packages/ai/src/providers (or an alias exported by packages/core/src/provider.ts). Generic
+// entrypoints whose model() dispatches by modelID across protocols (cloudflare-ai-gateway) are
+// ambiguous and omitted; unknown entrypoints are omitted conservatively.
+var openCodeNativeToolImageEntrypoints = map[string]map[string]bool{
+	"responses": {
+		"@opencode/ai/providers/alibaba/responses":               true,
+		"@opencode/ai/providers/amazon-bedrock/mantle/responses": true,
+		"@opencode/ai/providers/azure/responses":                 true,
+		"@opencode/ai/providers/digitalocean/responses":          true,
+		"@opencode/ai/providers/google-vertex/responses":         true,
+		"@opencode/ai/providers/meta/responses":                  true,
+		"@opencode/ai/providers/minimax/responses":               true,
+		"@opencode/ai/providers/moonshot/responses":              true,
+		"@opencode/ai/providers/openai-compatible/responses":     true,
+		"@opencode/ai/providers/openai-compatible-responses":     true,
+		"@opencode/ai/providers/openai/responses":                true,
+		"@opencode/ai/providers/openrouter/responses":            true,
+		"@opencode/ai/providers/venice/responses":                true,
+		"@opencode/ai/providers/vercel-ai-gateway/responses":     true,
+		"@opencode/ai/providers/xai":                             true,
+		"@opencode/ai/providers/zai-coding-plan/responses":       true,
+	},
+	"messages": {
+		"@opencode/ai/providers/alibaba/messages":               true,
+		"@opencode/ai/providers/amazon-bedrock/mantle/messages": true,
+		"@opencode/ai/providers/anthropic":                      true,
+		"@opencode/ai/providers/anthropic-compatible":           true,
+		"@opencode/ai/providers/azure/messages":                 true,
+		"@opencode/ai/providers/google-vertex/messages":         true,
+		"@opencode/ai/providers/google-vertex-messages":         true,
+		"@opencode/ai/providers/meta/messages":                  true,
+		"@opencode/ai/providers/minimax/messages":               true,
+		"@opencode/ai/providers/moonshot/messages":              true,
+		"@opencode/ai/providers/vercel-ai-gateway/messages":     true,
+		"@opencode/ai/providers/zai-coding-plan/messages":       true,
+	},
+	"interactions": {
+		"@opencode/ai/providers/google/interactions":        true,
+		"@opencode/ai/providers/google-vertex/interactions": true,
+	},
 }
 
 func hasImageInput(values []string) bool {

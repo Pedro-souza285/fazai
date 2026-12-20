@@ -36,7 +36,7 @@ Start with `fazai doctor`. It reads your settings and checks the selected agent 
 
 ## Models and effort
 
-**The OpenCode model list says image-capable models cannot be verified.** The list needs fresh metadata from models.dev to prove image input. Check the network connection and try again. If the metadata answer is malformed, too large or incomplete, try again later or update fazai. The list fails closed rather than guessing. This is a model-list error, not proof that the selected model or default can't run.
+**The OpenCode model list says image-capable models cannot be verified.** The list needs the fixed public models.dev v2 catalog request to prove both explicit image input and an effective route that carries images in tool results. Check the network connection and try again. If the metadata answer is malformed, too large or incomplete, try again later or update fazai. The list fails closed rather than guessing. This is a model-list error, not proof that the selected model or default can't run.
 
 **A model is missing from the list.** The list is deliberately positive-only: unknown image capability is left out. Absence doesn't prove the model is invalid or unavailable to your account, but an unlisted model may not be able to read screenshots. Prefer a listed model or leave **Model** empty.
 
