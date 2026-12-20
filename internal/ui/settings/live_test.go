@@ -1197,8 +1197,12 @@ func requireModelMarks(t *testing.T, p *Page) {
 			t.Errorf("model row %q has no %q selection mark", r.id, copybook.Text(copybook.SettingsSelectedMark))
 			continue
 		}
-		if (mark.Opacity() == 1) != on {
-			t.Errorf("model row %q selection mark opacity %v, want visible=%v", r.id, mark.Opacity(), on)
+		if on {
+			if mark.Opacity() != 1 {
+				t.Errorf("model row %q selection mark opacity %v, want 1", r.id, mark.Opacity())
+			}
+		} else if mark.Opacity() != 0 {
+			t.Errorf("model row %q selection mark opacity %v, want exactly 0", r.id, mark.Opacity())
 		}
 		if !mark.Visible() {
 			t.Errorf("model row %q selection mark slot is not visible", r.id)
@@ -1239,10 +1243,12 @@ func requireMarkContrast(t *testing.T, c desktop.Capture, p *Page, row *modelPic
 		t.Fatalf("selected model row %q mark opacity %v, want 1", row.id, mark.Opacity())
 	}
 	br := boundsIn(t, p, row.btn)
-	requireFill(t, c, "selected row "+row.id+" fill", desktop.Point{X: br.X + br.W - 12, Y: br.Y + br.H/2}, fill)
+	requireFill(t, c, "selected row "+row.id+" fill", desktop.Point{X: br.X + br.W - float64(style.Space12), Y: br.Y + br.H/2}, fill)
 	mr := boundsIn(t, p, mark)
-	if got := strongest(t, c, mr, rgba(fill)); got < 3 {
-		t.Errorf("model row %q selection mark reaches %.2f:1 on its selected fill, want 3", row.id, got)
+	got := strongest(t, c, mr, rgba(fill))
+	t.Logf("model row %q selection mark %.2f:1 on selected fill", row.id, got)
+	if got < uitest.MinComponentContrast {
+		t.Errorf("model row %q selection mark reaches %.2f:1 on its selected fill, want %.1f", row.id, got, uitest.MinComponentContrast)
 	}
 }
 
