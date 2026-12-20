@@ -21,6 +21,7 @@ const (
 	HUDTakeoverOff Key = "Takeover detection is off"
 	// HUDEntryPrompt is the placeholder in the text entry.
 	HUDEntryPrompt Key = "Type a request…"
+	HUDYolo        Key = "Yolo mode"
 
 	// Action names on buttons. HUDClose doubles as the close button's accessible name.
 	HUDAllow    Key = "Allow"

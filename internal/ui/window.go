@@ -74,15 +74,26 @@ func (a *App) openSetup() {
 	a.win.OpenSetup()
 }
 
-// applySettings carries a saved settings change to the HUD and the overlay on the GTK main
-// thread. Both setters keep what is unchanged, so a save that touched neither changes
-// nothing on screen. Capture hiding does not depend on either.
+// applySettings carries a settings snapshot to the HUD and the overlay on the GTK main
+// thread. Successful saves and EvSettings echoes share it, and settingsSync applies only
+// effective changes so the local echo cannot move, clear or redraw anything twice. The
+// Yolo change itself is painted by the EvSettings flush every successful save publishes;
+// adding another refresh here would defeat that coalescing. Capture hiding does not depend
+// on any of these values.
 func (a *App) applySettings(s core.Settings) {
-	if a.ctl == nil || a.hud == nil {
+	if a.ctl == nil || a.model == nil || a.hud == nil {
 		return
 	}
-	a.hud.SetEdge(hudEdge(s))
-	a.surfaces.SetShowOverlay(s.ShowOverlay)
+	change := a.settings.apply(s)
+	if change.edgeChanged {
+		a.hud.SetEdge(change.edge)
+	}
+	if change.overlayChanged {
+		a.surfaces.SetShowOverlay(change.overlay)
+	}
+	if change.yoloChanged {
+		a.model.SetYolo(change.yolo)
+	}
 }
 
 // hudEdge is the HUD edge for s; an unset edge is the default one.

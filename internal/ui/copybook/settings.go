@@ -54,10 +54,12 @@ const (
 	// Approvals group: when fazai asks before acting, and whether it may act unwatched.
 	SettingsGroupApprovals   Key = "Approvals"
 	SettingsApprovals        Key = "Ask before"
-	SettingsApprovalsHint    Key = "Commands always ask first."
+	SettingsApprovalsHint    Key = "Fazai asks before running shell commands in every mode except Yolo."
 	SettingsApproveImportant Key = "Important steps"
 	SettingsApproveEvery     Key = "Every change"
 	SettingsApproveCommands  Key = "Commands only"
+	SettingsApproveYolo      Key = "Yolo"
+	SettingsYoloWarning      Key = "Yolo runs every action, even shell commands, without asking."
 	SettingsTakeover         Key = "Require takeover detection"
 	SettingsTakeoverHint     Key = "Act only while fazai can tell when you touch the mouse or keyboard."
 

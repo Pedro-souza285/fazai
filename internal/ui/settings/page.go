@@ -48,6 +48,8 @@ type Page struct {
 	agent, effort, approvals, edge *choice
 	takeover, overlay              *gtk.Switch
 	picker                         *modelPicker
+	approvalWarning                *gtk.Label
+	approvalWarningShown           bool // cached by refresh: the draft is Yolo
 	effortShown                    bool // cached by refresh: the effort row is visible
 	effortRow                      *gtk.Box
 	effortSep                      *gtk.Box
@@ -209,9 +211,9 @@ func (p *Page) buildStrips() *gtk.ScrolledWindow {
 // hairline without disturbing the picker.
 func (p *Page) buildAgent() *gtk.Box {
 	p.agent = p.newChoice(copybook.SettingsAgent, copybook.SettingsAgentHint, []option{
-		{string(core.AgentClaude), copybook.AgentName(core.AgentClaude)},
-		{string(core.AgentCodex), copybook.AgentName(core.AgentCodex)},
-		{string(core.AgentOpenCode), copybook.AgentName(core.AgentOpenCode)},
+		{value: string(core.AgentClaude), label: copybook.AgentName(core.AgentClaude)},
+		{value: string(core.AgentCodex), label: copybook.AgentName(core.AgentCodex)},
+		{value: string(core.AgentOpenCode), label: copybook.AgentName(core.AgentOpenCode)},
 	}, func(f *Form, v string) {
 		if p.st.setAgent(core.AgentKind(v)) {
 			p.syncAgentSearch()
@@ -220,12 +222,12 @@ func (p *Page) buildAgent() *gtk.Box {
 	})
 	p.picker = newModelPicker(p)
 	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, []option{
-		{"", copybook.SettingsEffortDefault},
-		{"low", copybook.SettingsEffortLow},
-		{"medium", copybook.SettingsEffortMedium},
-		{"high", copybook.SettingsEffortHigh},
-		{"xhigh", copybook.SettingsEffortXHigh},
-		{"max", copybook.SettingsEffortMax},
+		{value: "", label: copybook.SettingsEffortDefault},
+		{value: "low", label: copybook.SettingsEffortLow},
+		{value: "medium", label: copybook.SettingsEffortMedium},
+		{value: "high", label: copybook.SettingsEffortHigh},
+		{value: "xhigh", label: copybook.SettingsEffortXHigh},
+		{value: "max", label: copybook.SettingsEffortMax},
 	}, func(f *Form, v string) { f.Effort = v })
 
 	g := gtk.NewBox(gtk.OrientationVertical, style.LabelGap)
@@ -244,15 +246,20 @@ func (p *Page) buildAgent() *gtk.Box {
 }
 
 func (p *Page) buildApprovals() *gtk.Box {
+	p.approvalWarning = newWrapped(copybook.Text(copybook.SettingsYoloWarning), style.ClassStrong)
 	p.approvals = p.newChoice(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, []option{
-		{string(core.ApproveConsequential), copybook.SettingsApproveImportant},
-		{string(core.ApproveEverything), copybook.SettingsApproveEvery},
-		{string(core.ApproveNothing), copybook.SettingsApproveCommands},
+		{value: string(core.ApproveConsequential), label: copybook.SettingsApproveImportant},
+		{value: string(core.ApproveEverything), label: copybook.SettingsApproveEvery},
+		{value: string(core.ApproveNothing), label: copybook.SettingsApproveCommands},
+		{value: string(core.ApproveYolo), label: copybook.SettingsApproveYolo, detail: copybook.SettingsYoloWarning},
 	}, func(f *Form, v string) { f.Approvals = core.ApprovalMode(v) })
 	p.takeover = p.newSwitch(copybook.SettingsTakeover, copybook.SettingsTakeoverHint,
 		func(f *Form, on bool) { f.NeedTakeover = on })
+	approvalControl := gtk.NewBox(gtk.OrientationVertical, style.Space8)
+	approvalControl.Append(p.approvals.box)
+	approvalControl.Append(p.approvalWarning)
 	return group(copybook.SettingsGroupApprovals,
-		stackedRow(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, p.approvals.box),
+		stackedRow(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, approvalControl),
 		inlineRow(copybook.SettingsTakeover, copybook.SettingsTakeoverHint, p.takeover))
 }
 
@@ -270,8 +277,8 @@ func (p *Page) buildScreen() *gtk.Box {
 	p.overlay = p.newSwitch(copybook.SettingsOverlay, copybook.SettingsOverlayHint,
 		func(f *Form, on bool) { f.ShowOverlay = on })
 	p.edge = p.newChoice(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, []option{
-		{"top", copybook.SettingsEdgeTop},
-		{"bottom", copybook.SettingsEdgeBottom},
+		{value: "top", label: copybook.SettingsEdgeTop},
+		{value: "bottom", label: copybook.SettingsEdgeBottom},
 	}, func(f *Form, v string) { f.HUDEdge = v })
 	return group(copybook.SettingsGroupScreen,
 		inlineRow(copybook.SettingsOverlay, copybook.SettingsOverlayHint, p.overlay),
@@ -334,10 +341,12 @@ func (p *Page) newSwitch(title, hint copybook.Key, set func(*Form, bool)) *gtk.S
 	return s
 }
 
-// option is one segment of a choice: the value it stores and its label.
+// option is one segment of a choice: the value it stores, its label and any extra copy its
+// accessible description needs beyond the row's shared title and hint.
 type option struct {
-	value string
-	label copybook.Key
+	value  string
+	label  copybook.Key
+	detail copybook.Key
 }
 
 // choice is an inline segmented choice for a short enum: a row of grouped toggle buttons,
@@ -373,7 +382,11 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 		text.SetEllipsize(pango.EllipsizeEnd)
 		inner.Append(text)
 		b.SetChild(inner)
-		describe(b, copybook.Text(o.label), about)
+		optionAbout := about
+		if o.detail != "" {
+			optionAbout += " " + copybook.Text(o.detail)
+		}
+		describe(b, copybook.Text(o.label), optionAbout)
 
 		press := gtk.NewGestureClick()
 		press.SetName(selectOnPress)
@@ -508,6 +521,7 @@ func (p *Page) render() {
 	p.status.SetVisible(p.st.saved)
 
 	p.renderStrips()
+	setShown(p.approvalWarning, p.approvalWarningShown)
 
 	hint := copybook.Text(copybook.SettingsSetupLinkHint)
 	if p.st.hex != "" {
@@ -542,6 +556,7 @@ func (p *Page) refresh() {
 	} else {
 		p.picker.refresh(p.st.catalogView(agent))
 	}
+	p.approvalWarningShown = p.st.form != nil && p.st.form.Approvals == core.ApproveYolo
 	p.effortShown = p.st.effortVisible()
 	if !p.effortShown {
 		for _, b := range p.effort.buttons {

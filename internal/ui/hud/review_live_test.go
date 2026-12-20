@@ -63,6 +63,14 @@ func stateScenes() []reviewScene {
 			view:  hudmodel.View{Visible: true, State: core.StateThinking},
 			check: checkIsland, breaks: func(s *layout.Scene) { s.Label = "" },
 			wants: []string{"status label is hidden", "status label has no ink"}},
+		{name: "hud-yolo-idle",
+			view:  hudmodel.View{Visible: false, State: core.StateIdle, Yolo: true},
+			check: checkYoloIdle, breaks: func(s *layout.Scene) { s.Yolo = false },
+			wants: []string{"yolo marker is hidden", "yolo marker has no ink"}},
+		{name: "hud-yolo-thinking",
+			view:  hudmodel.View{Visible: true, State: core.StateThinking, Yolo: true},
+			check: checkYoloBusy, breaks: func(s *layout.Scene) { s.Yolo = false },
+			wants: []string{"yolo marker is hidden", "yolo marker has no ink"}},
 		{name: "hud-acting",
 			view: hudmodel.View{Visible: true, State: core.StateActing, HasStep: true,
 				Step: hudmodel.Step{ID: "s2", Title: "Opening the browser"}, StepCount: 2},
@@ -80,6 +88,11 @@ func panelScenes() []reviewScene {
 		return hudmodel.View{Visible: true, State: core.StateThinking, Turn: 3,
 			AssistantMessage: reviewLines(lines), Expanded: expanded}
 	}
+	question := hudmodel.View{Visible: true, State: core.StateWaiting, Turn: 4, Yolo: true,
+		HasApproval: true, Approval: hudmodel.Approval{
+			ID: "a-yolo", Title: "Run a command?", Risk: "Changes files",
+			Detail: "rm -rf ./build && make all",
+		}}
 	return []reviewScene{
 		{name: "hud-listening-tentative",
 			view: hudmodel.View{Visible: true, State: core.StateListening, Level: 0.6,
@@ -98,6 +111,10 @@ func panelScenes() []reviewScene {
 			view:  hudmodel.View{Visible: true, State: core.StateError, Error: "The browser closed before the page loaded"},
 			check: checkError, breaks: func(s *layout.Scene) { s.Error = "" },
 			wants: []string{"error text shows", "error text has no ink"}},
+		{name: "hud-yolo-approval",
+			view:  question,
+			check: checkYoloApproval, breaks: func(s *layout.Scene) { s.Yolo = false },
+			wants: []string{"yolo marker is hidden", "yolo marker has no ink"}},
 	}
 }
 
@@ -192,6 +209,21 @@ func TestLiveHUDControls(t *testing.T) {
 	}
 	if q.paints == 0 || !q.ticking {
 		t.Errorf("control busy island: the observer saw %d after-paints, ticking %v: it is blind", q.paints, q.ticking)
+	}
+
+	l.show(layout.Present(hudmodel.View{Visible: false, State: core.StateIdle, Yolo: true}), nil)
+	l.iterate("yolo idle at rest", func() bool { return l.h.tickID == 0 })
+	q = l.quiet(clock, quietWindow, 100*time.Millisecond)
+	t.Logf("control yolo idle with a 100 ms probe timer: %v", q)
+	if q.err != nil {
+		t.Errorf("control yolo idle: %v", q.err)
+	}
+	if q.paints != 0 || q.ticking {
+		t.Errorf("control yolo idle: %d after-paints, tick callback seen %v: the static marker still renders", q.paints, q.ticking)
+	}
+	if q.hits == 0 || q.dispatches < q.hits || q.wakeups < q.dispatches {
+		t.Errorf("control yolo idle: %d probe hits, %d dispatches, %d wakeups: the counter is blind",
+			q.hits, q.dispatches, q.wakeups)
 	}
 
 	l.hide(clock)

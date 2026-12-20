@@ -427,8 +427,8 @@ func TestAppSavedSettingsMoveHUDAndOverlayOnly(t *testing.T) {
 	unset := same
 	unset.HUDEdge = ""
 	r.onMain(t, func() { w.hooks.applied(unset) })
-	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"top", "bottom", "top"}) {
-		t.Fatalf("SetEdge calls = %v, want [top bottom top]", got)
+	if got := h.setEdgeCalls(); !slices.Equal(got, []string{"bottom", "top"}) {
+		t.Fatalf("SetEdge calls = %v, want only the effective changes [bottom top]", got)
 	}
 	if got := r.ov.Annotate(rectAnn(10, 10, 20, 20, 0)); got == "" {
 		t.Fatal("Annotate after turning the overlay back on returned empty")
@@ -460,7 +460,7 @@ func TestAppSavedSettingsMoveHUDAndOverlayOnly(t *testing.T) {
 	}
 }
 
-func TestAppActivationSettingsHoldUntilASave(t *testing.T) {
+func TestAppActivationSettingsSeedSurvivesWindowOpen(t *testing.T) {
 	st := idleStatus()
 	st.Settings.HUDEdge = "bottom"
 	st.Settings.ShowOverlay = false
@@ -468,27 +468,17 @@ func TestAppActivationSettingsHoldUntilASave(t *testing.T) {
 	stop := r.start(t)
 	h := r.loop.currentHUD()
 
-	// The stored settings change behind the UI's back; only a save may move the HUD.
-	changed := core.DefaultSettings()
-	if err := r.ctl.UpdateSettings(changed); err != nil {
-		t.Fatalf("UpdateSettings: %v", err)
-	}
-	r.ctl.mu.Lock()
-	r.ctl.status.Settings = changed
-	r.ctl.mu.Unlock()
-
 	r.showWindow(t)
 	r.showWindow(t)
-	r.sync(t, "after-show")
 
 	if _, _, edge, _, _ := h.snapshot(); edge != "bottom" {
 		t.Fatalf("edge = %q, want the activation edge bottom", edge)
 	}
 	if got := h.setEdgeCalls(); len(got) != 0 {
-		t.Fatalf("SetEdge calls without a save = %v, want none", got)
+		t.Fatalf("SetEdge calls without a settings change = %v, want none", got)
 	}
 	if got := r.ov.Annotate(rectAnn(10, 10, 20, 20, 0)); got != "" {
-		t.Fatalf("Annotate = %q, want empty: the overlay stays off until a save", got)
+		t.Fatalf("Annotate = %q, want empty: the activation overlay stays off", got)
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
