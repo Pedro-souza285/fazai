@@ -42,6 +42,11 @@ type pendingApply struct {
 	done    func(error)
 	timings *gdk.FrameTimings
 	queued  bool
+
+	// popupClose is true for the whole synchronous acquisition-time popup
+	// dismissal, including callbacks it reenters, so none of those callbacks
+	// can start the confirming parent commit early.
+	popupClose bool
 }
 
 // Participant is the GTK half of one capture.Surface pointer participant. It is not
@@ -143,11 +148,25 @@ func (p *Participant) apply(ignore bool, done func(error)) {
 	p.syncLayoutHook(ignore)
 	p.finishPending(nil)
 
-	p.pending = &pendingApply{ignore: ignore, done: done}
+	pending := &pendingApply{ignore: ignore, done: done}
+	p.pending = pending
 	p.armTimer()
+	if ignore {
+		p.dismissPopups(pending)
+	}
+	p.continueApply(pending)
+}
+
+// continueApply starts the region commit only after any acquisition-time popup
+// dismissal has locally unmapped every popup native. If the participant was
+// torn down or the apply was superseded reentrantly, the stale continuation is inert.
+func (p *Participant) continueApply(pending *pendingApply) {
+	if p.closed || p.pending != pending || pending.popupClose {
+		return
+	}
 	mapped := p.surface != nil && p.surface.Mapped()
 	if p.surface != nil && !mapped {
-		if err := p.writeRegion(ignore); err != nil {
+		if err := p.writeRegion(pending.ignore); err != nil {
 			p.finishPending(err)
 			return
 		}
@@ -341,7 +360,7 @@ func (p *Participant) writeRegion(ignore bool) error {
 
 func (p *Participant) commitPending() {
 	pending := p.pending
-	if pending == nil || pending.queued || p.surface == nil || !p.surface.Mapped() {
+	if pending == nil || pending.queued || pending.popupClose || p.surface == nil || !p.surface.Mapped() {
 		return
 	}
 	if p.wayland == nil {
