@@ -684,12 +684,27 @@ func TestPrepareCodexLaunchIsolatedConfigEnvAndAuthSymlink(t *testing.T) {
 		`[mcp_servers.fazai]`,
 		`args = ["mcp"]`,
 		`enabled = true`,
+		`default_tools_approval_mode = "approve"`,
 		`omit_tools_from = ["code_mode", "deferred"]`,
 		`required = true`,
 		`startup_readiness = "connection"`,
 		`tool_timeout_sec = 600.0`,
 	} {
 		requireLine(t, cfg, line)
+	}
+	top := codexTOMLAssignments(t, cfg, "")
+	if got := top["approval_policy"]; got != `"never"` {
+		t.Errorf("top-level approval_policy = %q, want never", got)
+	}
+	fazaiMCP := codexTOMLAssignments(t, cfg, "[mcp_servers.fazai]")
+	if got := fazaiMCP["default_tools_approval_mode"]; got != `"approve"` {
+		t.Errorf("[mcp_servers.fazai].default_tools_approval_mode = %q, want approve", got)
+	}
+	if count := strings.Count(cfg, "approval_policy ="); count != 1 {
+		t.Errorf("config contains %d approval_policy assignments, want exactly one", count)
+	}
+	if count := strings.Count(cfg, "default_tools_approval_mode ="); count != 1 {
+		t.Errorf("config contains %d default_tools_approval_mode assignments, want exactly one", count)
 	}
 	if !strings.Contains(cfg, "\n[agents]\nenabled = false\n") {
 		t.Errorf("config does not keep [agents] enabled = false")
