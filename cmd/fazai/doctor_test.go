@@ -465,6 +465,7 @@ func TestDoctorCheckerSelectsAgentWithoutRunningIt(t *testing.T) {
 	for _, c := range cases {
 		t.Run(string(c.agent), func(t *testing.T) {
 			t.Setenv("PATH", t.TempDir())
+			t.Setenv("HOME", t.TempDir()) // the per-user install folders must be empty too
 			s := core.DefaultSettings()
 			s.Agent = c.agent
 			var probes []health.Probe

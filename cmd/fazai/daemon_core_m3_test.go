@@ -152,6 +152,7 @@ func TestDaemonCheckerUsesSelectedAgentProbe(t *testing.T) {
 	// No install under the real profile (Windows per-user folders) may answer for the CLI either.
 	isolateProfile(t)
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", t.TempDir()) // the per-user install folders must be empty too
 	for _, tc := range []struct {
 		kind    core.AgentKind
 		label   string

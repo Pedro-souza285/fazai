@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -66,11 +65,11 @@ func resolveExecutable(name, fallback string) (string, error) {
 		}
 		return abs, nil
 	}
-	p, err := exec.LookPath(name)
+	p, err := lookPath(name)
 	if err != nil {
 		return "", fmt.Errorf("find %s: %w", name, err)
 	}
-	return filepath.Abs(p)
+	return p, nil
 }
 
 // mcpConfig is the --mcp-config JSON: one stdio server, the fazai binary in `mcp` mode. The
