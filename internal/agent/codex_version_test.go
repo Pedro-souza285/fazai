@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
 func TestCodexVersionSupported(t *testing.T) {
@@ -253,5 +255,57 @@ func TestCheckCodexVersionContextDeadlineIsPreserved(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("version cancellation took %v", elapsed)
+	}
+}
+
+// The launch's cleanup hands the login back and removes the private tree. It must not run while
+// the probe's processes may still be alive, and must run once after every other failure.
+func TestPreflightCodexVersionCleanup(t *testing.T) {
+	notDrained := &tools.GroupKillError{Err: fmt.Errorf("end the processes: %w", winsys.ErrJobNotDrained)}
+	killFailed := &tools.GroupKillError{Err: errors.New("operation not permitted")}
+	cleanErr := errors.New("cleanup failed")
+	good := "codex-cli " + CodexMinimumVersion + "\n"
+	for _, tc := range []struct {
+		name     string
+		stdout   string
+		runErr   error
+		cleanErr error
+		cleanups int
+		want     []error // identities the error must keep; none means success
+		refused  bool
+	}{
+		{name: "not drained", stdout: good, runErr: notDrained, want: []error{notDrained, winsys.ErrJobNotDrained}, refused: true},
+		{name: "not drained after a cancel", runErr: errors.Join(context.Canceled, notDrained),
+			want: []error{context.Canceled, notDrained, winsys.ErrJobNotDrained}, refused: true},
+		{name: "other kill failure", runErr: killFailed, cleanups: 1, want: []error{killFailed}},
+		{name: "cleanup failure is reported", runErr: killFailed, cleanErr: cleanErr, cleanups: 1, want: []error{killFailed, cleanErr}},
+		{name: "success keeps the launch", stdout: good},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := codexVersionTestSpec(t)
+			cleanups := 0
+			spec.cleanup = func() error { cleanups++; return tc.cleanErr }
+			err := preflightCodexVersion(context.Background(), spec, func(context.Context, tools.Cmd) (tools.CmdResult, error) {
+				// Fresh bytes every time: checkCodexVersion zeroes the output it was given.
+				return tools.CmdResult{Stdout: []byte(tc.stdout)}, tc.runErr
+			})
+			if cleanups != tc.cleanups {
+				t.Errorf("cleanup ran %d times, want %d", cleanups, tc.cleanups)
+			}
+			if (err == nil) != (len(tc.want) == 0) {
+				t.Fatalf("err = %v, want identities %v", err, tc.want)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("err = %v, want it to keep %v", err, want)
+				}
+			}
+			if got := errors.Is(err, errCleanupRefused); got != tc.refused {
+				t.Errorf("kept-files warning = %v, want %v: %v", got, tc.refused, err)
+			}
+			if err != nil && strings.Contains(err.Error(), spec.cwd) {
+				t.Errorf("error names the private folder: %v", err)
+			}
+		})
 	}
 }
