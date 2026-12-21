@@ -14,6 +14,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop/win32"
+	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
 // HUD is fazai's face on Windows: the capsule on its own locked OS thread, with the overlay
@@ -31,6 +32,8 @@ type HUD struct {
 	// UI-thread state; a sandbox test reads it through q.post.
 	plat *winPlatform
 	loop *hudLoop
+
+	notif *winTray // nil without a tray; Run reads it once the UI thread ended
 }
 
 // New makes the HUD. It touches no window: the overlay exists at once, so the core can hold
@@ -88,7 +91,11 @@ func (h *HUD) Run(ctx context.Context, ctl core.Controller) error {
 		runtime.LockOSThread()
 		errc <- h.run(ctx, ctl)
 	}()
-	return <-errc
+	err := <-errc
+	if h.notif != nil {
+		h.notif.join()
+	}
+	return err
 }
 
 // shutdownEarly releases overlay waiters when the UI thread never starts: the queue's done
@@ -134,6 +141,9 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 		helpers sync.WaitGroup
 	)
 	defer func() {
+		if h.notif != nil {
+			h.notif.stop() // Run joins it, off this thread
+		}
 		close(stopAll)
 		if unsub != nil {
 			unsub()
@@ -167,9 +177,15 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	// Subscribe before reading Status so no event falls between the seed and the stream.
 	ch, stop := ctl.Subscribe()
 	unsub = stop
-	if err := l.start(ctl.Status()); err != nil {
+	st := ctl.Status()
+	if err := l.start(st); err != nil {
 		return err
 	}
+	h.notif = h.startTray(ctl, st, func() {
+		if qerr := t.signalQuit(); qerr != nil {
+			record(qerr)
+		}
+	})
 	pump := &eventPump{post: h.q.post, apply: l.apply, fail: fail, ended: func() {
 		// A stream that closes as the daemon shuts down is expected; otherwise the HUD would
 		// sit on stale state, so it stops.
@@ -183,6 +199,34 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 		pump.run(ch, stopAll)
 	}()
 	return t.run(h.q.drain, l.settle, l.timer)
+}
+
+// startTray puts fazai in the notification area, on the UI thread. The HUD works the same
+// without it, so a failure is only logged. quit runs on the UI thread.
+func (h *HUD) startTray(ctl core.Controller, st core.Status, quit func()) *winTray {
+	m, err := newTrayModel(trayModelDeps{
+		Ctl: ctl,
+		Quit: func() {
+			if err := h.q.post(quit); err != nil {
+				slog.Debug("winhud: quit from the tray", "err", err)
+			}
+		},
+		Gate:    h.ov.menuGate,
+		Refused: refusalNotice(h.q.post, h.loop.apply),
+	}, st)
+	if err != nil {
+		slog.Warn("winhud: tray unavailable", "err", err)
+		return nil
+	}
+	w := newWinTray(m)
+	h.ov.attachMenu(w.shell)
+	h.loop.trayChanged = func(s tray.Snapshot) {
+		if m.setSnapshot(s) {
+			w.shell.refresh()
+		}
+	}
+	go w.run()
+	return w
 }
 
 // newPassive makes a passive window for the overlay, on the UI thread.

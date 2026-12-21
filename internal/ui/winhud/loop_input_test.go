@@ -242,19 +242,19 @@ func TestStampsAcrossLongUptimeAndTheDWORDWrap(t *testing.T) {
 
 	// Across the DWORD wrap: the stamp's low bits restart near zero.
 	r.plat.clock = 1<<32 - 1
-	if got := r.l.stampTime(uint32(r.plat.clock)); got != r.plat.clock {
+	if got := stampTime(r.plat.clock, uint32(r.plat.clock)); got != r.plat.clock {
 		t.Fatalf("stamp now read as %d", got)
 	}
 	r.plat.clock = 1<<32 + 5
-	if got := r.l.stampTime(1<<32 - 3); got != 1<<32-3 {
+	if got := stampTime(r.plat.clock, 1<<32-3); got != 1<<32-3 {
 		t.Fatalf("a stamp from before the wrap read as %d", got)
 	}
-	if got := r.l.stampTime(5); got != 1<<32+5 {
+	if got := stampTime(r.plat.clock, 5); got != 1<<32+5 {
 		t.Fatalf("a stamp after the wrap read as %d", got)
 	}
 	// A stamp ahead of the clock (never sent by Windows) is ancient, not new.
 	r.plat.clock = 100
-	if got := r.l.stampTime(200); got != 0 {
+	if got := stampTime(r.plat.clock, 200); got != 0 {
 		t.Fatalf("a future stamp read as %d", got)
 	}
 }

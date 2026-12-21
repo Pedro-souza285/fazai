@@ -257,6 +257,9 @@ func (o *overlay) acquire(k guardKind, s *barrier) {
 		return
 	}
 	o.held[k] = true
+	if o.menu != nil {
+		o.menu.hold(k, true)
+	}
 	var err error
 	if k == guardCapture {
 		err = o.suppressCapture()
@@ -270,11 +273,19 @@ func (o *overlay) acquire(k guardKind, s *barrier) {
 	o.flushAndRecheck(k, s, 1)
 }
 
-// flushAndRecheck waits for the compositor off the UI thread, then queues a recheck pass that
-// finishes s once nothing changed during the flush. Waiters are bounded by their ctx, the loop
-// and close; a stale completion only settles a barrier nobody waits on.
+// flushAndRecheck waits off the UI thread for the tray menu to close and then for the
+// compositor, and queues a recheck pass that finishes s once nothing changed meanwhile. Waiters
+// are bounded by their ctx, the loop and close; a stale completion only settles a barrier nobody
+// waits on.
 func (o *overlay) flushAndRecheck(k guardKind, s *barrier, round int) {
+	menu := o.menu
 	go func() {
+		if menu != nil {
+			if err := menu.awaitClosed(); err != nil {
+				o.finish(s, fmt.Errorf("winhud: close the tray menu before %s guard: %w", k, err))
+				return
+			}
+		}
 		if err := o.d.Platform.flush(); err != nil {
 			o.finish(s, fmt.Errorf("winhud: flush before %s guard: %w", k, err))
 			return
@@ -352,6 +363,9 @@ func (o *overlay) retryOwed() (owed bool, err error) {
 // unhold lifts k's holds from every surface and brings each back to its latest intent.
 func (o *overlay) unhold(k guardKind) error {
 	o.held[k] = false
+	if o.menu != nil {
+		o.menu.hold(k, false)
+	}
 	o.mu.Lock()
 	o.inputGen++
 	o.mu.Unlock()

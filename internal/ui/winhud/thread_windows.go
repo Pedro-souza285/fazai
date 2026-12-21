@@ -236,9 +236,9 @@ func (t *uiThread) stopTimer() error { return t.killTimer() }
 // inputClock is the 64-bit uptime in milliseconds (GetTickCount64, which x/sys exposes as
 // DurationSinceBoot). A message's stamp (GetMessageTime) is the low DWORD of the same count;
 // the loop rebuilds its full value from this clock (stampTime).
-func (t *uiThread) inputClock() uint64 {
-	return uint64(windows.DurationSinceBoot() / time.Millisecond)
-}
+func (t *uiThread) inputClock() uint64 { return bootMillis() }
+
+func bootMillis() uint64 { return uint64(windows.DurationSinceBoot() / time.Millisecond) }
 
 // messageTime is the stamp of the message being handled.
 func messageTime() uint32 {

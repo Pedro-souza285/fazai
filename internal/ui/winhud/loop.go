@@ -8,6 +8,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
+	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
 // pointerKind is what a HUD window reports of the mouse.
@@ -109,6 +110,10 @@ type hudLoop struct {
 
 	model    *hudmodel.Model
 	settings hudSettings
+	// trayChanged hears the state and Yolo mode on screen whenever they change; nil without a
+	// tray.
+	trayChanged func(tray.Snapshot)
+	traySeen    tray.Snapshot
 
 	scr       screen
 	sc        scale
@@ -240,6 +245,7 @@ func (l *hudLoop) settle() {
 func (l *hudLoop) step() error {
 	l.inside = true
 	defer func() { l.inside = false }()
+	l.syncTray()
 	l.checkGuard()
 	l.runClick()
 	if l.displaysDirty {
@@ -257,6 +263,19 @@ func (l *hudLoop) step() error {
 		return err
 	}
 	return l.rearm()
+}
+
+// syncTray tells the tray what the HUD now shows, before anything is redrawn, so a menu
+// offering an older state is void first.
+func (l *hudLoop) syncTray() {
+	if l.trayChanged == nil {
+		return
+	}
+	now := tray.Snapshot{State: l.model.View().State, Yolo: l.settings.yolo}
+	if now != l.traySeen {
+		l.traySeen = now
+		l.trayChanged(now)
+	}
 }
 
 // reloadDisplays reads the monitors, tells the overlay, and remakes the fonts when the HUD's

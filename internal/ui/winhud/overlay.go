@@ -63,6 +63,7 @@ type overlay struct {
 	hideAll  bool             // the capture in effect hides every surface: exclusion was incomplete
 	surfaces []*surfaceRef
 	draw     drawState
+	menu     transientMenu // the tray menu, nil without a tray
 }
 
 var _ core.Overlay = (*overlay)(nil)
@@ -136,15 +137,37 @@ func (o *overlay) isClosed() bool {
 func (o *overlay) inputAllowed() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed {
-		return false
-	}
+	return o.openLocked() && !o.held[guardCapture] && !o.held[guardPointer]
+}
+
+// openLocked reports the overlay open with no guard held, being acquired or owed a restoration.
+// The caller holds o.mu.
+func (o *overlay) openLocked() bool {
 	for k := range o.guards {
-		if o.guards[k].active > 0 || o.guards[k].owed || o.held[k] {
+		if o.guards[k].active > 0 || o.guards[k].owed {
 			return false
 		}
 	}
-	return true
+	return !o.closed
+}
+
+// menuGate is inputGeneration and whether no guard holds, read together, for the tray thread: it
+// takes only the locked state, from any goroutine. A guard's hold on the surfaces lasts no
+// longer than its callers and the restoration they owe, so those cover it.
+func (o *overlay) menuGate() (generation uint64, open bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.inputGen, o.openLocked()
+}
+
+// attachMenu puts the tray menu under the guards, including any already in effect. UI thread.
+func (o *overlay) attachMenu(m transientMenu) {
+	o.menu = m
+	for k := range guardKinds {
+		if o.held[k] {
+			m.hold(k, true)
+		}
+	}
 }
 
 // inputGeneration changes when any guard starts, when its last caller leaves and when its

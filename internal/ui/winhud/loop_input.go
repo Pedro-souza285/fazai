@@ -26,7 +26,7 @@ func (l *hudLoop) pointer(tg *target, k pointerKind, x, y int, at uint32) {
 		}
 		return
 	}
-	if when := l.stampTime(at); when <= l.inputSince || when <= tg.since {
+	if when := stampTime(l.plat.inputClock(), at); when <= l.inputSince || when <= tg.since {
 		if l.press.tg == tg {
 			l.press = pressState{}
 		}
@@ -46,12 +46,11 @@ func (l *hudLoop) pointer(tg *target, k pointerKind, x, y int, at uint32) {
 	}
 }
 
-// stampTime is when input stamped at happened on the 64-bit input clock. A stamp is the clock's
-// low 32 bits, and a queued message is always younger than the 49.7 days they span, so its age
-// is the stamp's distance back from now modulo 2^32. A stamp ahead of now (never sent by
-// Windows) reads as almost 50 days old: dropped.
-func (l *hudLoop) stampTime(at uint32) uint64 {
-	now := l.plat.inputClock()
+// stampTime is when input stamped at happened on the 64-bit input clock, which reads now. A
+// stamp is the clock's low 32 bits, and a queued message is always younger than the 49.7 days
+// they span, so its age is the stamp's distance back from now modulo 2^32. A stamp ahead of now
+// (never sent by Windows) reads as almost 50 days old: dropped.
+func stampTime(now uint64, at uint32) uint64 {
 	age := uint64(uint32(now) - at)
 	if age > now {
 		return 0
