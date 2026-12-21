@@ -29,7 +29,7 @@ func fixedProbe(rs ...health.Result) health.Probe {
 func TestDoctorAllWorkingExitsClean(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
 		fixedProbe(health.Result{Check: health.Claude, Required: true, Status: health.OK, Summary: "Logged in with a Claude subscription"}),
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Skipped, Summary: "Accessibility bus isn't checked in this build"}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Skipped, Summary: a11ySkippedText}),
 	}}
 	var out bytes.Buffer
 	if err := doctor(context.Background(), &out, ck); err != nil {
@@ -37,7 +37,7 @@ func TestDoctorAllWorkingExitsClean(t *testing.T) {
 	}
 	want := "fazai doctor\n\n" +
 		"  ok    Claude Code        Logged in with a Claude subscription\n" +
-		"  skip  Accessibility bus  Accessibility bus isn't checked in this build\n" +
+		a11ySkippedLine +
 		"\nEverything fazai needs is working.\n"
 	if out.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out.String(), want)
@@ -48,7 +48,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
 		fixedProbe(health.Result{Check: health.Hex, Required: true, Status: health.Failed, Summary: "Hex isn't running", Fix: "Start Hex, then check again.", Detail: "not found"}),
 		fixedProbe(health.Result{Check: health.Claude, Required: true, Status: health.Failed, Summary: "Claude Code isn't logged in", Fix: "Run claude auth login and choose your Claude subscription."}),
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: "The accessibility bus isn't available", Fix: "Optional."}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: a11yMissingText, Fix: "Optional."}),
 	}}
 	var out bytes.Buffer
 	err := doctor(context.Background(), &out, ck)
@@ -62,7 +62,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 		"  fail  Hex                Hex isn't running\n",
 		"                           Start Hex, then check again.\n",
 		"                           (not found)\n",
-		"  warn  Accessibility bus  The accessibility bus isn't available\n",
+		a11yMissingLine,
 		"\n2 problems to fix.\n",
 	} {
 		if !strings.Contains(got, want) {
@@ -79,7 +79,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 
 func TestDoctorOptionalFailureAloneIsNotAnError(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: "The accessibility bus isn't available"}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: a11yMissingText}),
 	}}
 	var out bytes.Buffer
 	if err := doctor(context.Background(), &out, ck); err != nil {

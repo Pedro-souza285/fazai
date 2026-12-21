@@ -13,6 +13,15 @@ import (
 	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
+// The accessibility check's texts from internal/health on Windows and the exact lines doctor prints
+// for them, title column included. The lines are spelled out so a changed title or layout fails.
+const (
+	a11ySkippedText = "UI Automation isn't checked in this build"
+	a11yMissingText = "UI Automation isn't available"
+	a11ySkippedLine = "  skip  UI Automation      UI Automation isn't checked in this build\n"
+	a11yMissingLine = "  warn  UI Automation      UI Automation isn't available\n"
+)
+
 // posixOnly skips a test whose fixtures are POSIX: shell scripts posing as an agent CLI, /home
 // paths, Linux desktop helpers or the AT-SPI backend. The Windows behavior has tests of its own.
 func posixOnly(t *testing.T) {
