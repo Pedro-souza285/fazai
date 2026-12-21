@@ -45,7 +45,11 @@ repo=$(cd -- "$script_dir/../../.." && pwd -P)
 
 if [[ -z ${FAZAI_AGENTS_LIVE_BOUND:-} ]]; then
 	export FAZAI_AGENTS_LIVE_BOUND=1
-	exec timeout --signal=TERM --kill-after=10s 1200s "$script_dir/live-agents-niri.sh" "$@"
+	# A parent may start us with SIGTERM blocked (agent shells do), and the mask is inherited: then
+	# timeout, our TERM trap and dbus-run-session's stop of its dbus-daemon would never take effect,
+	# leaving private daemons behind. Unblock it for this whole tree before anything starts.
+	exec python3 -I -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT}); os.execvp(sys.argv[1], sys.argv[1:])' \
+		timeout --signal=TERM --kill-after=10s 1200s "$script_dir/live-agents-niri.sh" "$@"
 fi
 (($# == 0)) || die "usage: cmd/fazai/testdata/live-agents-niri.sh (select with FAZAI_LIVE_AGENT)"
 

@@ -3,15 +3,13 @@
 package health
 
 import (
-	"os/exec"
-
 	"github.com/nathabonfim59/fazai/internal/agent"
 )
 
-// lookupAgent finds an agent CLI in the daemon's PATH, as before the Windows port. env is unused
-// on Linux.
+// lookupAgent finds an agent CLI the way sessions do: the daemon's PATH, then the per-user install
+// folders a systemd --user service's PATH usually lacks. env is unused on Linux.
 func lookupAgent(name string, _ []string) (agentProgram, error) {
-	p, err := exec.LookPath(name)
+	p, err := agent.LookPath(name)
 	if err != nil {
 		return agentProgram{}, err
 	}
