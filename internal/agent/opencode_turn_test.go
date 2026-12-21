@@ -52,7 +52,7 @@ func waitOpenCodeTurnOutcome(t *testing.T, out <-chan openCodeTurnOutcome) openC
 }
 
 func openCodeEOFKillProcessStarter(ctx context.Context, launch rpcLaunch) (*rpcProcess, error) {
-	return startRPCProcessWithKill(ctx, launch, func(int) error { return nil })
+	return startRPCProcessWithKill(ctx, launch, func(*procGroup) error { return nil })
 }
 
 func startOpenCodeTurnFakeEOFKill(t *testing.T, scenario string, mutate func(*Options)) openCodeFakeStart {
@@ -378,7 +378,7 @@ func TestOpenCodeTurnOrderedNativePermissionDenialAndCleanup(t *testing.T) {
 	// this proves write ordering without a delay or a signal race.
 	started := startOpenCodeFakeWithProcessStarter(t, "turn-permission-native", nil, nil,
 		func(ctx context.Context, launch rpcLaunch) (*rpcProcess, error) {
-			return startRPCProcessWithKill(ctx, launch, func(int) error { return nil })
+			return startRPCProcessWithKill(ctx, launch, func(*procGroup) error { return nil })
 		})
 	if started.err != nil {
 		t.Fatalf("newOpenCode: %v", started.err)
