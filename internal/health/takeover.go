@@ -3,7 +3,6 @@ package health
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 
 	"github.com/nathabonfim59/fazai/internal/takeover"
@@ -72,11 +71,9 @@ func checkTakeover(ctx context.Context, w Watcher, required bool) Result {
 		}
 		return res(OK, "Keyboard and mouse can be watched", "", "")
 	}
-	permission := errors.Is(err, takeover.ErrPermission) || strings.Contains(strings.ToLower(first.Fault), "permission denied")
 	switch {
-	case permission:
-		return res(Failed, "Can't read the keyboard and mouse",
-			"Add your user to the input group (sudo usermod -aG input $USER), then log out and back in.", first.Fault)
+	case platformTakeover.permission(err, first.Fault):
+		return res(Failed, platformTakeover.permissionSummary, platformTakeover.permissionFix, first.Fault)
 	case errors.Is(err, takeover.ErrNoDevices):
 		return res(Failed, "No physical keyboard and mouse found to watch",
 			"Connect a keyboard and mouse. Takeover detection can be turned off in Settings.", first.Fault)
@@ -85,5 +82,17 @@ func checkTakeover(ctx context.Context, w Watcher, required bool) Result {
 	if detail == "" && err != nil {
 		detail = err.Error()
 	}
-	return res(Failed, "Takeover detection isn't working", "", detail)
+	return res(Failed, "Takeover detection isn't working", platformTakeover.otherFix(err, first.Fault), detail)
+}
+
+// takeoverHints is what the takeover check says about failures that depend on the platform: the
+// evdev watcher on Linux, the low-level input hooks on Windows.
+type takeoverHints struct {
+	// permission reports whether the watcher was refused access to the input devices or hooks.
+	permission func(err error, fault string) bool
+
+	permissionSummary, permissionFix string
+
+	// otherFix is the fix for any other failure; "" when there is nothing specific to do.
+	otherFix func(err error, fault string) string
 }

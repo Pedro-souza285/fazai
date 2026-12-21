@@ -1,7 +1,8 @@
 // Package health runs fazai's setup checks: Claude Code, Hex, takeover, compositor input and
-// capture protocols, the accessibility bus and the optional browser extension. The checks are
-// shared by `fazai doctor` and by the daemon's Recheck. They never change anything: no model
-// calls, no recording, no virtual input, no screenshots, and no credentials in their output.
+// capture protocols (the interactive desktop on Windows), the accessibility bus (UI Automation on
+// Windows) and the optional browser extension. The checks are shared by `fazai doctor` and by the
+// daemon's Recheck. They never change anything: no model calls, no recording, no virtual input,
+// no kept screenshots, and no credentials in their output.
 package health
 
 import (
@@ -45,7 +46,7 @@ func (c Check) Title() string {
 	case Capture:
 		return "Screen capture"
 	case A11y:
-		return "Accessibility bus"
+		return platformA11yTitle
 	case Browser:
 		return "Browser extension"
 	}

@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,51 +102,119 @@ func TestCheckerLateOKKeepsResultLabel(t *testing.T) {
 	}
 }
 
-func TestPreparePrivateDirFailsClosedWithoutVerifiedBase(t *testing.T) {
-	if dir, err := preparePrivateDirIn(nil); err == nil || dir != "" || !strings.Contains(err.Error(), "no verified tmpfs/ramfs") {
-		t.Fatalf("no candidates: dir=%q err=%v", dir, err)
-	}
-	if dir, err := preparePrivateDirIn([]string{filepath.Join(t.TempDir(), "missing")}); err == nil || dir != "" || !strings.Contains(err.Error(), "no verified tmpfs/ramfs") {
-		t.Fatalf("missing base: dir=%q err=%v", dir, err)
-	}
-	if dir, err := preparePrivateDirIn([]string{"relative/dir"}); err == nil || dir != "" || !strings.Contains(err.Error(), "not an absolute path") {
-		t.Fatalf("relative base: dir=%q err=%v", dir, err)
-	}
-	file := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := preparePrivateDirIn([]string{file}); err == nil || dir != "" || !strings.Contains(err.Error(), "not a directory") {
-		t.Fatalf("file base: dir=%q err=%v", dir, err)
-	}
-	realDir := t.TempDir()
-	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(realDir, link); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := preparePrivateDirIn([]string{link}); err == nil || dir != "" || !strings.Contains(err.Error(), "is a symlink") {
-		t.Fatalf("symlink base: dir=%q err=%v", dir, err)
-	}
-	unsafe := t.TempDir()
-	if err := os.Chmod(unsafe, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(unsafe, 0o700) })
-	if dir, err := preparePrivateDirIn([]string{unsafe}); err == nil || dir != "" || !strings.Contains(err.Error(), "shared writable directory without sticky bit") {
-		t.Fatalf("unsafe base: dir=%q err=%v", dir, err)
-	}
-}
-
 func TestPreparePrivateDirKeepsInjectedMkdirTemp(t *testing.T) {
-	dir, err := preparePrivateDir([]string{filepath.Join(t.TempDir(), "missing")}, func(string, string) (string, error) {
-		return t.TempDir(), nil
+	injected := privateTestDir(t)
+	tree, err := preparePrivateDir([]string{filepath.Join(t.TempDir(), "missing")}, func(string, string) (string, error) {
+		return injected, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer removePrivateDir(dir)
-	if !filepath.IsAbs(dir) {
-		t.Fatalf("injected dir not absolute: %q", dir)
+	if !filepath.IsAbs(tree.Root()) || tree.Root() != filepath.Clean(injected) {
+		t.Fatalf("injected root %q, want %q", tree.Root(), injected)
+	}
+	sub, err := tree.Mkdir("cwd")
+	if err != nil || sub != filepath.Join(injected, "cwd") {
+		t.Fatalf("mkdir: %q %v", sub, err)
+	}
+	if err := tree.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(injected); !os.IsNotExist(err) {
+		t.Fatalf("tree left behind: %v", err)
+	}
+}
+
+// The injected folder is refused, before anything in it changes, when it isn't empty; the
+// refused folder and what it holds are left exactly as they were.
+func TestInjectedNonEmptyFolderIsRefusedUntouched(t *testing.T) {
+	dir := privateTestDir(t)
+	sentinel := filepath.Join(dir, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := preparePrivateDir(nil, func(string, string) (string, error) { return dir, nil })
+	if !errors.Is(err, errInjectedNotEmpty) || tree != nil {
+		t.Fatalf("tree %v err %v, want refusal", tree, err)
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "keep me" {
+		t.Fatalf("sentinel changed: %q %v", got, err)
+	}
+	after, err := os.Stat(dir)
+	if err != nil || after.Mode() != before.Mode() {
+		t.Fatalf("folder changed: %v -> %v (%v)", before.Mode(), after, err)
+	}
+}
+
+// An empty or relative injected path is refused by the guard alone, before any file access.
+func TestInjectedPathMustBeAbsolute(t *testing.T) {
+	for _, dir := range []string{"", "relative", filepath.Join("a", "b")} {
+		tree, err := preparePrivateDir(nil, func(string, string) (string, error) { return dir, nil })
+		if !errors.Is(err, errInjectedNotAbs) || tree != nil {
+			t.Fatalf("%q: tree %v err %v", dir, tree, err)
+		}
+	}
+}
+
+// A check that worked but left its private folder behind fails; a failure keeps its own summary
+// and fix and adds every failed cleanup to its detail. The folder's path is never in the message.
+func TestCleanupFailureIsReported(t *testing.T) {
+	const profile = "sentinel-profile-7f3a"
+	gone := &os.PathError{Op: "remove", Path: filepath.Join(os.TempDir(), profile, "x"), Err: fs.ErrPermission}
+	tree := &privateTree{root: "r", remove: func() error { return gone }}
+	handBack := cleanupStep{what: "hand back the login", err: errors.New("refused"), fix: "Log in again."}
+
+	ok := withCleanup(agentResult("OpenCode", OK, "Logged in", "", ""), "OpenCode", handBack, removeStep(tree))
+	if ok.Status != Failed || !ok.Required || !strings.Contains(ok.Summary, "clean up") || ok.Fix != "Log in again." {
+		t.Fatalf("%+v", ok)
+	}
+	if !strings.Contains(ok.Detail, "hand back the login: ") || !strings.Contains(ok.Detail, "remove the private folder: ") ||
+		!strings.Contains(ok.Detail, "permission denied") || strings.Contains(ok.Detail, profile) {
+		t.Fatalf("both cleanups must be reported without the path: %q", ok.Detail)
+	}
+	if only := withCleanup(agentResult("OpenCode", OK, "Logged in", "", ""), "OpenCode", removeStep(tree)); only.Fix != cleanupFix {
+		t.Fatalf("%+v", only)
+	}
+	bad := withCleanup(agentResult("OpenCode", Failed, "OpenCode isn't logged in", "fix", "d"), "OpenCode", removeStep(tree))
+	if bad.Summary != "OpenCode isn't logged in" || bad.Fix != "fix" || !strings.HasPrefix(bad.Detail, "d; cleanup: remove the private folder: ") {
+		t.Fatalf("%+v", bad)
+	}
+	if same := withCleanup(agentResult("OpenCode", OK, "Logged in", "", ""), "OpenCode", cleanupStep{what: "x"}); same.Status != OK {
+		t.Fatalf("%+v", same)
+	}
+}
+
+// Program prefixes (an npm shim's script on Windows) go before the check's own arguments and are
+// never shared between calls.
+func TestAgentProgramPrefixesArguments(t *testing.T) {
+	var got [][]string
+	run := func(_ context.Context, exe string, args, _ []string, _ string) ([]byte, []byte, error) {
+		got = append(got, append([]string{exe}, args...))
+		return nil, nil, nil
+	}
+	p := agentProgram{exe: "node", pre: []string{"cli.js"}}
+	bound := p.capture(run)
+	_, _, _ = bound(context.Background(), p.exe, []string{"--version"}, nil, "")
+	_, _, _ = bound(context.Background(), p.exe, []string{"login", "status"}, nil, "")
+	if !slices.Equal(got[0], []string{"node", "cli.js", "--version"}) || !slices.Equal(got[1], []string{"node", "cli.js", "login", "status"}) {
+		t.Fatalf("%q", got)
+	}
+	if !slices.Equal(p.pre, []string{"cli.js"}) {
+		t.Fatalf("prefix changed: %q", p.pre)
+	}
+}
+
+// setEnv drops every duplicate of the key it sets. Which duplicate envValue reads is per platform
+// (runner_unix_test.go, agent_windows_test.go).
+func TestSetEnvReplacesEveryDuplicate(t *testing.T) {
+	env := []string{"A=1", "HOME=/first", "HOME=/last"}
+	out := setEnv(env, "HOME", "/x")
+	if !slices.Equal(out, []string{"A=1", "HOME=/x"}) {
+		t.Fatalf("setEnv %q", out)
 	}
 }
 
@@ -195,61 +264,5 @@ func TestVersionAtLeast(t *testing.T) {
 		if got := versionAtLeast(c.v, [3]int{2, 2, 6}); got != c.want {
 			t.Errorf("%q: got %v want %v", c.v, got, c.want)
 		}
-	}
-}
-
-func writeNamedScript(t *testing.T, name, body string) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-// runCapture is the shared runner for Codex/OpenCode: both streams are captured, both are
-// bounded, stderr is not discarded, exit status is reported with output, and output past the cap
-// is never trusted.
-func TestRunCaptureStreamsAndExitStatus(t *testing.T) {
-	script := writeNamedScript(t, "agent", `echo "out=$FAZAI_TEST_ONLY"; echo "err-secret" >&2; exit 3`)
-	dir := t.TempDir()
-	out, errOut, err := runCapture(context.Background(), script, nil,
-		[]string{"FAZAI_TEST_ONLY=1", "PATH=/usr/bin:/bin"}, dir)
-	var ee *ExitStatusError
-	if !errors.As(err, &ee) || ee.Code != 3 {
-		t.Fatalf("err %v", err)
-	}
-	if strings.TrimSpace(string(out)) != "out=1" || strings.TrimSpace(string(errOut)) != "err-secret" {
-		t.Fatalf("out=%q errOut=%q", out, errOut)
-	}
-}
-
-func TestRunCaptureBoundsStderr(t *testing.T) {
-	fixture := filepath.Join(t.TempDir(), "big.txt")
-	if err := os.WriteFile(fixture, []byte(strings.Repeat("y", 3*maxCapture)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	script := writeNamedScript(t, "agent", `echo ok; cat `+fixture+` >&2`)
-	out, errOut, err := runCapture(context.Background(), script, nil,
-		[]string{"PATH=/usr/bin:/bin"}, t.TempDir())
-	if !errors.Is(err, ErrOutputIncomplete) {
-		t.Fatalf("err %v, want ErrOutputIncomplete", err)
-	}
-	if len(errOut) != maxCapture || strings.TrimSpace(string(out)) != "ok" {
-		t.Fatalf("out=%q errOut len=%d", out, len(errOut))
-	}
-}
-
-func TestRunCaptureStopsAtDeadline(t *testing.T) {
-	script := writeNamedScript(t, "agent", `exec sleep 30`)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, _, err := runCapture(ctx, script, nil, []string{"PATH=/usr/bin:/bin"}, t.TempDir())
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err %v, want deadline", err)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("took %v", d)
 	}
 }
