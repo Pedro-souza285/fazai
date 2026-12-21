@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,39 @@ var privateParent = []string{"fazai", "private"}
 // tree can be re-verified relative to it without following reparse points.
 type privateBase struct {
 	trusted string
+	// id is the root's identity since it was made, so a directory that takes its place is never
+	// deleted.
+	id dirID
+}
+
+// dirID identifies a directory on this machine, whatever its path.
+type dirID struct {
+	volume, indexHigh, indexLow uint32
+}
+
+// readDirID reads the identity of the directory at path itself from an open handle, closed
+// again on return. It refuses reparse points without following them, and asks only for
+// attribute access, so it neither needs read rights nor conflicts with other open handles.
+func readDirID(path string) (dirID, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return dirID{}, &fs.PathError{Op: "open", Path: path, Err: err}
+	}
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return dirID{}, &fs.PathError{Op: "open", Path: path, Err: err}
+	}
+	var info windows.ByHandleFileInformation
+	err = windows.GetFileInformationByHandle(h, &info)
+	if err := errors.Join(err, windows.CloseHandle(h)); err != nil {
+		return dirID{}, &fs.PathError{Op: "identify", Path: path, Err: err}
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return dirID{}, fmt.Errorf("%s is not a plain directory", path)
+	}
+	return dirID{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
 }
 
 // newPrivateDir creates a fresh private tree under LOCALAPPDATA\fazai\private. LOCALAPPDATA
@@ -135,7 +169,11 @@ func makePrivateRoot(trusted, prefix string) (*privateDir, error) {
 		return nil, fmt.Errorf("create private directory: %w", err)
 	}
 	d := &privateDir{root: dir, base: privateBase{trusted: trusted}}
-	if err := d.verifyRoot(); err != nil {
+	err = d.verifyRoot()
+	if err == nil {
+		d.base.id, err = readDirID(dir)
+	}
+	if err != nil {
 		if rerr := os.Remove(dir); rerr != nil {
 			err = errors.Join(err, fmt.Errorf("remove unverified private directory: %w", rerr))
 		}
@@ -183,9 +221,27 @@ func (d *privateDir) mkdirPlatform(name string) (string, error) {
 }
 
 // verifyBeforeRemove refuses to delete a root that is no longer the private directory this
-// process made: a reparse point or foreign DACL in its place is left alone and reported. A
-// root that is already gone reports fs.ErrNotExist. Inside a verified root, os.RemoveAll
-// deletes a junction or symlink a child left behind without descending into its target.
+// process made: a reparse point, foreign DACL or other directory in its place is left alone
+// and reported. A root that is already gone reports fs.ErrNotExist. Inside a verified root,
+// os.RemoveAll deletes a junction or symlink a child left behind without descending into its
+// target.
 func (d *privateDir) verifyBeforeRemove() error {
-	return d.verifyRoot()
+	if err := d.verifyRoot(); err != nil {
+		return err
+	}
+	id, err := readDirID(d.root)
+	if err != nil {
+		return err
+	}
+	if id != d.base.id {
+		return errors.New("another directory took its place")
+	}
+	return nil
+}
+
+// rootHeld reports whether err says the root itself, not something inside it, is still open in
+// another process. RemoveAll removes the root last, so by then the tree is empty.
+func (d *privateDir) rootHeld(err error) bool {
+	var pe *fs.PathError
+	return errors.As(err, &pe) && strings.EqualFold(pe.Path, d.root) && errors.Is(pe.Err, windows.ERROR_SHARING_VIOLATION)
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 // privateDir is a unique directory tree only the current user can reach. Agent children get
@@ -62,11 +63,43 @@ func (d *privateDir) remove() error {
 		}
 		return fmt.Errorf("remove private directory %s: %w", d.root, err)
 	}
-	if err := os.RemoveAll(d.root); err != nil {
+	err := os.RemoveAll(d.root)
+	if err != nil {
+		err = retryHeldRemove(err, d.rootHeld, d.verifyBeforeRemove, func() error { return os.Remove(d.root) })
+	}
+	if err != nil {
 		return fmt.Errorf("remove private directory %s: %w", d.root, err)
 	}
 	d.gone = true
 	return nil
+}
+
+// A child that just exited can keep its working directory open for a moment on Windows.
+const (
+	heldRemoveLimit = 500 * time.Millisecond
+	heldRemoveStep  = 25 * time.Millisecond
+)
+
+// retryHeldRemove retries remove while held says the last error means the emptied root is still
+// open elsewhere, for at most heldRemoveLimit. check runs before every try. A refused check or
+// any other error stops at once and is reported together with the error that was being retried.
+func retryHeldRemove(err error, held func(error) bool, check, remove func() error) error {
+	for start := time.Now(); held(err) && time.Since(start) < heldRemoveLimit; {
+		time.Sleep(heldRemoveStep)
+		next := check()
+		if next == nil {
+			next = remove()
+			if held(next) {
+				err = next
+				continue
+			}
+		}
+		if next == nil || errors.Is(next, fs.ErrNotExist) {
+			return nil
+		}
+		return errors.Join(err, next)
+	}
+	return err
 }
 
 // PrivateTree is the exported face of privateDir for other packages (health probes) that must
