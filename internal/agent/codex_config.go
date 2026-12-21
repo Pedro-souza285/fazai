@@ -3,12 +3,9 @@ package agent
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -23,7 +20,10 @@ const (
 // transport (added later) owns starting and reaping the process; cleanup removes the private
 // tree, including the auth symlink and generated config, without touching the user's files.
 type codexLaunchSpec struct {
-	exe     string
+	exe string
+	// lead holds the fixed leading arguments of a resolved Windows npm shim (the Node script);
+	// args already starts with them. Empty on Linux.
+	lead    []string
 	args    []string
 	env     []string
 	cwd     string
@@ -31,14 +31,15 @@ type codexLaunchSpec struct {
 	secrets []string
 }
 
-// prepareCodexLaunch prepares Codex's isolated configuration and memory-backed directory tree.
-// It never starts the process and never reads auth.json: only its path is symlinked into the
-// fresh CODEX_HOME so the ChatGPT login stays in the user's own file.
+// prepareCodexLaunch prepares Codex's isolated configuration and private directory tree. It
+// never starts the process. On Linux it never reads auth.json: only its path is symlinked into
+// the fresh CODEX_HOME so the ChatGPT login stays in the user's own file. On Windows a verified
+// private copy is used and written back by cleanup (see CodexLogin).
 //
 // The config fields are restricted to the installed 0.177.4 schema
 // (codex-rs/core/config.schema.json): no unknown keys may be introduced when --strict-config is
 // passed to app-server.
-func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
+func prepareCodexLaunch(opts Options) (_ *codexLaunchSpec, retErr error) {
 	kind := NormalizeKind(opts.Kind)
 	if kind != core.AgentCodex {
 		return nil, fmt.Errorf("agent: %s isn't supported by the Codex backend", kind)
@@ -47,11 +48,16 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 		return nil, err
 	}
 
+	baseEnv := opts.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+
 	// Resolve executables before any private working directory exists, so a relative
 	// executable or PATH lookup can never change meaning once the child has a new cwd.
-	codexExe, err := ResolveCodexExecutable(opts.Executable)
+	codexArgv, err := ResolveCodexCommand(opts.Executable, baseEnv)
 	if err != nil {
-		return nil, err
+		return nil, codexSessionResolveError(err)
 	}
 	mcpExe := opts.MCPExecutable
 	if mcpExe == "" {
@@ -66,11 +72,7 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 		return nil, err
 	}
 
-	baseEnv := opts.Env
-	if baseEnv == nil {
-		baseEnv = os.Environ()
-	}
-	authSrc, err := codexAuthSource(baseEnv)
+	authSrc, err := CodexAuthSource(baseEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -79,11 +81,18 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() error { return priv.remove() }
+	// cleanup runs only after the app-server (or the version probe) has been reaped: a Windows
+	// login copy is written back first, then the private tree is removed whatever that returned.
+	var login *CodexLogin
+	cleanup := func() error { return errors.Join(login.Finish(), priv.remove()) }
 	success := false
 	defer func() {
 		if !success {
-			_ = cleanup()
+			// A failed write-back or removal is reported with the error that caused it, never
+			// dropped: either may leave a login or private files behind.
+			if cerr := cleanup(); cerr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("remove Codex private state: %w", cerr))
+			}
 		}
 	}()
 
@@ -112,57 +121,24 @@ func prepareCodexLaunch(opts Options) (*codexLaunchSpec, error) {
 	if err := writeCodexConfig(configPath, mcpExe, opts.Socket, opts.SessionCapability); err != nil {
 		return nil, err
 	}
-	authDst := filepath.Join(codexHome, "auth.json")
-	if err := os.Symlink(authSrc, authDst); err != nil {
-		return nil, fmt.Errorf("link Codex login into private home: %w", err)
-	}
-	if got, err := os.Readlink(authDst); err != nil {
-		return nil, fmt.Errorf("verify Codex login link: %w", err)
-	} else if got != authSrc {
-		return nil, fmt.Errorf("agent: Codex login link points to %q, want %q", got, authSrc)
+	if login, err = linkCodexLoginFrom(authSrc, codexHome); err != nil {
+		return nil, err
 	}
 
 	childEnv := CodexIsolatedEnv(baseEnv, priv.root)
 	secrets := append([]string{opts.SessionCapability}, secretValues(childEnv)...)
 
 	success = true
+	lead := append([]string(nil), codexArgv[1:]...)
 	return &codexLaunchSpec{
-		exe:     codexExe,
-		args:    []string{"app-server", "--strict-config", "--stdio"},
+		exe:     codexArgv[0],
+		lead:    lead,
+		args:    append(append([]string(nil), lead...), "app-server", "--strict-config", "--stdio"),
 		env:     childEnv,
 		cwd:     cwd,
 		cleanup: cleanup,
 		secrets: secrets,
 	}, nil
-}
-
-// codexAuthSource locates the user's existing Codex login. It only stats auth.json: the file is
-// never opened or copied, so no credentials leave the user's CODEX_HOME.
-func codexAuthSource(baseEnv []string) (string, error) {
-	codexHome := envValue(baseEnv, "CODEX_HOME")
-	if codexHome == "" {
-		home := envValue(baseEnv, "HOME")
-		if home == "" {
-			return "", fmt.Errorf("agent: cannot find Codex login: neither CODEX_HOME nor HOME is set")
-		}
-		codexHome = filepath.Join(home, ".codex")
-	}
-	absHome, err := filepath.Abs(codexHome)
-	if err != nil {
-		return "", fmt.Errorf("resolve Codex home: %w", err)
-	}
-	auth := filepath.Join(absHome, "auth.json")
-	st, err := os.Stat(auth)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("agent: Codex isn't logged in: no auth.json in %s", absHome)
-		}
-		return "", fmt.Errorf("agent: cannot access Codex login %s: %w", auth, err)
-	}
-	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("agent: Codex login %s is not a regular file", auth)
-	}
-	return auth, nil
 }
 
 type codexDirs struct {
@@ -198,33 +174,17 @@ func codexEnvDropped(key string) bool {
 // codexChildEnv derives the minimal Codex environment from the sanitized base environment and
 // points every writable root (HOME, XDG, CODEX_HOME, TMPDIR) at the private memory tree.
 func codexChildEnv(baseEnv []string, dirs codexDirs) []string {
-	kept := map[string]string{}
-	for _, kv := range sanitizedEnv(baseEnv) {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" || codexEnvDropped(k) {
-			continue
-		}
-		kept[k] = v
-	}
-	kept["HOME"] = dirs.home
-	kept["XDG_CONFIG_HOME"] = dirs.config
-	kept["XDG_DATA_HOME"] = dirs.data
-	kept["XDG_STATE_HOME"] = dirs.state
-	kept["XDG_CACHE_HOME"] = dirs.cache
-	kept["XDG_RUNTIME_DIR"] = dirs.runtime
-	kept["CODEX_HOME"] = dirs.codexHome
-	kept["TMPDIR"] = dirs.tmp
-
-	keys := make([]string, 0, len(kept))
-	for k := range kept {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+kept[k])
-	}
-	return out
+	kept := newEnvSet(sanitizedEnv(baseEnv), func(k string) bool { return !codexEnvDropped(k) })
+	kept.set("HOME", dirs.home)
+	kept.set("XDG_CONFIG_HOME", dirs.config)
+	kept.set("XDG_DATA_HOME", dirs.data)
+	kept.set("XDG_STATE_HOME", dirs.state)
+	kept.set("XDG_CACHE_HOME", dirs.cache)
+	kept.set("XDG_RUNTIME_DIR", dirs.runtime)
+	kept.set("CODEX_HOME", dirs.codexHome)
+	kept.set("TMPDIR", dirs.tmp)
+	kept.setProfileDirs(dirs.home, dirs.config, dirs.data, dirs.tmp)
+	return kept.list()
 }
 
 // tomlQuote encodes a TOML basic string. Quotes, backslashes and control characters are escaped
@@ -434,41 +394,13 @@ tool_timeout_sec = %.1f
 	return b.String(), nil
 }
 
-// writeCodexConfig creates config.toml exclusively with mode 0600 and verifies the resulting
-// regular file before returning. The caller's private directory cleanup removes it on error.
+// writeCodexConfig creates config.toml exclusively as a private file (0600 on Linux, a
+// user-only DACL on Windows) and verifies it before returning. The caller's private directory
+// cleanup removes it on error.
 func writeCodexConfig(path, mcpExe, socket, capability string) error {
 	content, err := codexConfigTOML(mcpExe, socket, capability)
 	if err != nil {
 		return fmt.Errorf("build Codex config: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create Codex config: %w", err)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("secure Codex config: %w", err)
-	}
-	if _, err := io.WriteString(f, content); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write Codex config: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close Codex config: %w", err)
-	}
-	st, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("verify Codex config: %w", err)
-	}
-	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
-		return fmt.Errorf("Codex config has mode %v, want regular 0600", st.Mode())
-	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("Codex config owner information unavailable")
-	}
-	if int(sys.Uid) != os.Geteuid() {
-		return fmt.Errorf("Codex config is owned by uid %d, want %d", sys.Uid, os.Geteuid())
-	}
-	return nil
+	return writeCodexConfigFile(path, content)
 }
