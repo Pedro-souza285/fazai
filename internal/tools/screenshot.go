@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
 	"math"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -176,9 +178,18 @@ func inventory(outs []desktop.Output, imaged desktop.Output, ib image.Rectangle)
 }
 
 // scaleDown returns src unchanged when its long edge already fits, else an aspect-preserving
-// downscale to maxEdge by area averaging over independent x/y source ratios, with sampling
-// bounded to the source rect. Checks ctx once per row so a cancel aborts promptly.
+// downscale to maxEdge by area averaging (see scaleTo). It fails on a canceled ctx, an invalid src
+// or a nonpositive maxEdge even when no resize is needed, so a canceled call never succeeds.
 func scaleDown(ctx context.Context, src *image.RGBA, maxEdge int) (*image.RGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if maxEdge <= 0 {
+		return nil, fmt.Errorf("scale: invalid max edge %d", maxEdge)
+	}
+	if !validRGBA(src) {
+		return nil, errInvalidRGBA
+	}
 	b := src.Bounds()
 	sw, sh := b.Dx(), b.Dy()
 	long := max(sw, sh)
@@ -186,50 +197,213 @@ func scaleDown(ctx context.Context, src *image.RGBA, maxEdge int) (*image.RGBA, 
 		return src, nil
 	}
 	f := float64(maxEdge) / float64(long)
+	// f < 1, so both rounded sizes stay within the source and scaleTo never upscales.
 	dw := max(1, int(math.Round(float64(sw)*f)))
 	dh := max(1, int(math.Round(float64(sh)*f)))
-	// Independent ratios: rounded odd dimensions make sw/dw and sh/dh differ slightly from f.
+	return scaleTo(ctx, src, dw, dh)
+}
+
+var errInvalidRGBA = errors.New("scale: invalid source image")
+
+// scaleTo downscales src to exactly dw x dh by area averaging over independent x/y source ratios,
+// with sampling bounded to the source rect. Equal dimensions return src itself, keeping its
+// origin; larger or nonpositive ones are an error. A scaled result is a new image at (0,0).
+//
+// Every destination pixel sums the same terms in the same order as the straightforward filter
+// (rows of the footprint, then columns; w = wx*wy, then channel*w), so the bytes do not depend on
+// the number of workers. Column footprints depend only on x and are computed once; rows are
+// claimed by up to maxScaleWorkers goroutines, each writing only its own rows of dst.
+//
+// ctx is checked before any work, during the column precomputation, before every row, every
+// scaleCheckTerms source terms across a row's footprints, every scaleCheckTerms/width source rows
+// inside one footprint at least that large, and after the workers join: a canceled call returns
+// ctx.Err() and never a partial image. One source row is never split, and the row budget restarts
+// before a footprint is summed, so the longest unpolled run is at most
+// 2*max(scaleCheckTerms, source width) terms.
+func scaleTo(ctx context.Context, src *image.RGBA, dw, dh int) (*image.RGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !validRGBA(src) {
+		return nil, errInvalidRGBA
+	}
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if dw <= 0 || dh <= 0 || dw > sw || dh > sh {
+		return nil, fmt.Errorf("scale: cannot scale %dx%d to %dx%d", sw, sh, dw, dh)
+	}
+	if dw == sw && dh == sh {
+		return src, nil
+	}
+	// Independent ratios: rounded odd dimensions make sw/dw and sh/dh differ slightly.
 	rx := float64(sw) / float64(dw)
 	ry := float64(sh) / float64(dh)
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	for y := 0; y < dh; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		y0, y1 := float64(y)*ry, math.Min(float64(y+1)*ry, float64(sh))
-		sy0, sy1 := int(math.Floor(y0)), min(int(math.Ceil(y1)), sh)
-		for x := 0; x < dw; x++ {
-			x0, x1 := float64(x)*rx, math.Min(float64(x+1)*rx, float64(sw))
-			sx0, sx1 := int(math.Floor(x0)), min(int(math.Ceil(x1)), sw)
-			var rr, gg, bb, aa, tot float64
-			for sy := sy0; sy < sy1; sy++ {
-				wy := math.Min(y1, float64(sy+1)) - math.Max(y0, float64(sy))
-				if wy <= 0 {
-					continue
-				}
-				for sx := sx0; sx < sx1; sx++ {
-					wx := math.Min(x1, float64(sx+1)) - math.Max(x0, float64(sx))
-					w := wx * wy
-					if w <= 0 {
-						continue
-					}
-					c := src.RGBAAt(b.Min.X+sx, b.Min.Y+sy)
-					rr += float64(c.R) * w
-					gg += float64(c.G) * w
-					bb += float64(c.B) * w
-					aa += float64(c.A) * w
-					tot += w
-				}
+
+	// One fixed-size span per destination column, whatever the aspect ratio or footprint width.
+	cols := make([]span, dw)
+	for x := range cols {
+		if x%scaleCheckCols == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if tot > 0 {
-				dst.SetRGBA(x, y, color.RGBA{
-					R: uint8(rr/tot + 0.5),
-					G: uint8(gg/tot + 0.5),
-					B: uint8(bb/tot + 0.5),
-					A: uint8(aa/tot + 0.5),
-				})
+		}
+		x0, x1 := float64(x)*rx, math.Min(float64(x+1)*rx, float64(sw))
+		cols[x] = footprint(x0, x1, sw)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// dw*dh*4 cannot overflow: dw <= sw, dh <= sh, and validRGBA bounded sw*4*sh by len(src.Pix).
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	var next atomic.Int64
+	var stop atomic.Bool
+	work := func() {
+		for !stop.Load() {
+			y := int(next.Add(1) - 1)
+			if y >= dh {
+				return
+			}
+			if !scaleRow(ctx, src, dst, y, ry, cols) {
+				stop.Store(true)
+				return
 			}
 		}
 	}
+	workers := min(runtime.GOMAXPROCS(0), dh, maxScaleWorkers)
+	var wg sync.WaitGroup
+	for range workers - 1 {
+		wg.Go(work)
+	}
+	work()
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return dst, nil
+}
+
+const (
+	// maxScaleWorkers caps the goroutines one scale uses: past a few, memory bandwidth rather than
+	// arithmetic limits the filter, and the rest of the desktop keeps its CPUs.
+	maxScaleWorkers = 8
+	// scaleCheckCols and scaleCheckTerms bound the work between two ctx checks.
+	scaleCheckCols  = 4096
+	scaleCheckTerms = 1 << 18
+)
+
+// scaleRow filters destination row y of dst from src, reporting false if ctx was canceled.
+func scaleRow(ctx context.Context, src, dst *image.RGBA, y int, ry float64, cols []span) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	sh := src.Rect.Dy()
+	y0, y1 := float64(y)*ry, math.Min(float64(y+1)*ry, float64(sh))
+	r := footprint(y0, y1, sh)
+	out := dst.Pix[y*dst.Stride : y*dst.Stride+len(cols)*4]
+	origin := src.Rect.Min
+	terms := 0
+	for x, c := range cols {
+		// c.n <= sw and r.n <= sh, so the product is at most the source pixel count.
+		if terms += c.n * r.n; terms >= scaleCheckTerms {
+			terms = 0
+			if ctx.Err() != nil {
+				return false
+			}
+		}
+		// A footprint past the budget (a huge source behind few destination pixels) is also polled
+		// every pollRows source rows while it is summed; ordinary footprints skip this entirely.
+		pollRows := 0
+		if c.n*r.n >= scaleCheckTerms {
+			pollRows = max(1, scaleCheckTerms/c.n)
+		}
+		var rr, gg, bb, aa, tot float64
+		for j := range r.n {
+			if pollRows > 0 && j > 0 && j%pollRows == 0 && ctx.Err() != nil {
+				return false
+			}
+			wy := r.weight(j)
+			if wy <= 0 {
+				continue
+			}
+			line := src.Pix[src.PixOffset(origin.X, origin.Y+r.first+j):]
+			for i := range c.n {
+				w := c.weight(i) * wy
+				if w <= 0 {
+					continue
+				}
+				o := (c.first + i) * 4
+				p := line[o : o+4 : o+4]
+				rr += float64(p[0]) * w
+				gg += float64(p[1]) * w
+				bb += float64(p[2]) * w
+				aa += float64(p[3]) * w
+				tot += w
+			}
+		}
+		if tot > 0 {
+			q := out[x*4 : x*4+4 : x*4+4]
+			q[0] = uint8(rr/tot + 0.5)
+			q[1] = uint8(gg/tot + 0.5)
+			q[2] = uint8(bb/tot + 0.5)
+			q[3] = uint8(aa/tot + 0.5)
+		}
+	}
+	return true
+}
+
+// span is the source footprint of one destination column or row: n source indices from first.
+// Only the two end weights are stored. For an interior index s, floor(a0) < s and s+1 < ceil(a1)
+// give s >= a0 and s+1 <= a1, so the overlap min(a1, s+1) - max(a0, s) is exactly (s+1) - s = 1
+// (indices are far below 2^53), and storage stays constant however wide the footprint is.
+type span struct {
+	first, n int
+	w0, wn   float64
+}
+
+// footprint is the per-pixel weight computation of the area filter: the overlap of [s, s+1) with
+// [a0, a1), for s from floor(a0) to ceil(a1) bounded to n.
+func footprint(a0, a1 float64, n int) span {
+	s0, s1 := int(math.Floor(a0)), min(int(math.Ceil(a1)), n)
+	sp := span{first: s0, n: max(0, s1-s0)}
+	if sp.n > 0 {
+		sp.w0 = math.Min(a1, float64(s0+1)) - math.Max(a0, float64(s0))
+		sp.wn = math.Min(a1, float64(s1)) - math.Max(a0, float64(s1-1))
+	}
+	return sp
+}
+
+// weight is the overlap weight of source index first+i, for 0 <= i < n.
+func (sp span) weight(i int) float64 {
+	switch i {
+	case 0:
+		return sp.w0
+	case sp.n - 1:
+		return sp.wn
+	}
+	return 1
+}
+
+// validRGBA reports whether src is non-nil, has a non-empty Rect whose size does not overflow, a
+// stride that holds a row, and a Pix long enough for its last row, so code may index Pix directly.
+// Offsets are relative to Pix[0], as image.RGBA.PixOffset computes them, so any origin qualifies.
+func validRGBA(src *image.RGBA) bool {
+	// Empty first: an inverted Rect can wrap Dx/Dy positive.
+	if src == nil || src.Rect.Empty() {
+		return false
+	}
+	w := src.Rect.Max.X - src.Rect.Min.X
+	h := src.Rect.Max.Y - src.Rect.Min.Y
+	// Max > Min here, so a difference past MaxInt wraps negative.
+	if w <= 0 || h <= 0 || w > math.MaxInt/4 {
+		return false
+	}
+	row := w * 4
+	if src.Stride < row {
+		return false
+	}
+	if h-1 > (math.MaxInt-row)/src.Stride {
+		return false
+	}
+	return (h-1)*src.Stride+row <= len(src.Pix)
 }

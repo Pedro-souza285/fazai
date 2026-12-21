@@ -23,11 +23,7 @@ func init() {
 }
 
 func main() {
-	args := os.Args[1:]
-	cmd := "daemon"
-	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
-		cmd, args = args[0], args[1:]
-	}
+	cmd, args := splitCommand(os.Args[1:])
 	var err error
 	switch cmd {
 	case "daemon":
@@ -55,12 +51,22 @@ func main() {
 	}
 }
 
+// splitCommand picks the subcommand and its arguments: the first argument unless it is a flag,
+// else the daemon. A browser launch on Windows (the extension origin first) is browser-host, with
+// the origin kept in its arguments for the host to check.
+func splitCommand(args []string) (string, []string) {
+	switch {
+	case isBrowserHostLaunch(args):
+		return "browser-host", args
+	case len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-':
+		return args[0], args[1:]
+	}
+	return "daemon", args
+}
+
 const usage = `usage: fazai [command]
 
-  daemon            run fazai (default)
-    --demo          scripted demo turn, no Hex/Claude/compositor input
-    --headless      no GTK UI (events logged to stderr)
-  ctl talk          start listening, or stop and send if listening (bind to a key)
+` + platformDaemonUsage + `  ctl talk          start listening, or stop and send if listening (bind to a key)
   ctl talk start|stop|cancel
   ctl ask <text>    send a typed request
   ctl cancel        stop the current turn
@@ -70,9 +76,5 @@ const usage = `usage: fazai [command]
   ctl yolo on|off|toggle  toggle approvals between yolo (ask for nothing) and the default
   ctl status        print the current state as JSON
   mcp               MCP stdio server for the selected agent (fazai starts it)
-  doctor            check Hex, the selected agent, niri, input group, protocols
-  browser install [--browser chrome|chromium|helium|brave|all]
-                    let the fazai browser extension reach fazai (writes native host files)
-  browser-host      native messaging host (the browser starts it)
-  version
+` + platformCommandsUsage + `  version
 `

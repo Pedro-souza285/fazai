@@ -61,8 +61,9 @@ func (g *procGroup) abandon(cmd *exec.Cmd, werr error) {
 	}
 }
 
-// release has nothing to free on POSIX: the group ends with its last process.
-func (g *procGroup) release() error { return nil }
+// release has nothing to free on POSIX: the group ends with its last process, and the
+// straggler kill before the reap already covers it, as it always has. Cleanup is never gated.
+func (g *procGroup) release() (drained bool, err error) { return true, nil }
 
 // kill SIGKILLs the whole process group. The caller guarantees the leader is still unreaped,
 // so the group id cannot name anyone else.

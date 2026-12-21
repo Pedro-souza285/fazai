@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 
@@ -272,6 +274,173 @@ func TestPrivateDirWindowsRemoveOfVanishedRoot(t *testing.T) {
 	}
 	if err := d.remove(); err != nil {
 		t.Fatalf("remove of a vanished root = %v, want nil", err)
+	}
+}
+
+// holdTestDir opens dir as a process's working directory is held: without delete sharing.
+func holdTestDir(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(p, windows.FILE_LIST_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() {
+		if err := windows.CloseHandle(h); err != nil {
+			t.Errorf("release %s: %v", dir, err)
+		}
+	})
+	t.Cleanup(release)
+	return release
+}
+
+func TestPrivateDirWindowsRemoveWaitsForHeldRoot(t *testing.T) {
+	d, err := newPrivateDirIn([]string{testLocalAppData(t)}, "fazai-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.root, "left"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	release := holdTestDir(t, d.root)
+	timer := time.AfterFunc(100*time.Millisecond, release)
+	t.Cleanup(func() { timer.Stop() })
+	if err := d.remove(); err != nil {
+		t.Fatalf("remove = %v, want the root removed once released", err)
+	}
+	if _, err := os.Lstat(d.root); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("root survived remove: %v", err)
+	}
+}
+
+func TestPrivateDirWindowsRemoveReportsHeldRoot(t *testing.T) {
+	d, err := newPrivateDirIn([]string{testLocalAppData(t)}, "fazai-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdTestDir(t, d.root)
+	if err := d.remove(); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("remove of a held root = %v, want a sharing violation", err)
+	}
+	release()
+	if err := d.remove(); err != nil {
+		t.Fatalf("remove after release = %v", err)
+	}
+}
+
+// A directory that took the root's place is never deleted, even when it is itself private,
+// whether it was swapped in before the first removal or after a failed one.
+func TestPrivateDirWindowsRemoveRefusesReplacedRoot(t *testing.T) {
+	for _, name := range []string{"before first remove", "after failed remove"} {
+		t.Run(name, func(t *testing.T) {
+			d, err := newPrivateDirIn([]string{testLocalAppData(t)}, "fazai-test-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "after failed remove" {
+				release := holdTestDir(t, d.root)
+				if err := d.remove(); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+					t.Fatalf("remove of a held root = %v, want a sharing violation", err)
+				}
+				release()
+			}
+			// Renamed, not removed: both directories exist, so their identities must differ.
+			if err := os.Rename(d.root, d.root+"-old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(d.root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			keep := filepath.Join(d.root, "keep")
+			if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 { // a refusal must not adopt the newcomer
+				if err := d.remove(); err == nil || !strings.Contains(err.Error(), "took its place") {
+					t.Fatalf("remove of a replaced root = %v, want refused", err)
+				}
+			}
+			if _, err := os.Lstat(keep); err != nil {
+				t.Fatalf("replacement was touched: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadDirIDWindows(t *testing.T) {
+	base := t.TempDir()
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	for _, dir := range []string{a, b} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idA, err := readDirID(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := readDirID(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idA == idB {
+		t.Fatalf("two directories share identity %v", idA)
+	}
+	moved := filepath.Join(base, "moved")
+	if err := os.Rename(a, moved); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := readDirID(moved); err != nil || id != idA {
+		t.Fatalf("identity after a rename = %v, %v; want %v", id, err, idA)
+	}
+	if _, err := readDirID(a); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing directory = %v, want not exist", err)
+	}
+	if _, err := readDirID("x\x00y"); err == nil {
+		t.Fatal("path with NUL accepted")
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDirID(file); err == nil {
+		t.Fatal("a file was identified as a directory")
+	}
+	t.Run("link", func(t *testing.T) {
+		link := filepath.Join(base, "link")
+		if err := os.Symlink(b, link); errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+			t.Skip("this account can't create symlinks")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readDirID(link); err == nil {
+			t.Fatal("a link was identified as its target")
+		}
+	})
+}
+
+// Only the root itself is retried: a held subdirectory is reported as it is.
+func TestPrivateDirWindowsRemoveDoesNotRetryHeldChild(t *testing.T) {
+	d, err := newPrivateDirIn([]string{testLocalAppData(t)}, "fazai-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := d.mkdir("cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdTestDir(t, cwd)
+	err = d.remove()
+	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || d.rootHeld(err) {
+		t.Fatalf("remove with a held child = %v, want the child's sharing violation", err)
+	}
+	release()
+	if err := d.remove(); err != nil {
+		t.Fatalf("remove after release = %v", err)
 	}
 }
 

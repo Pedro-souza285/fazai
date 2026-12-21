@@ -366,24 +366,95 @@ func TestCodexAuthSourceWindowsRejectsUnsafeHomesBeforeDisk(t *testing.T) {
 	}
 }
 
+// A Codex home reached through a reparse point is refused. The junction case needs no privilege,
+// so it always runs; the symlink case runs only where the account may create symlinks.
 func TestCodexAuthSourceWindowsRefusesLinkedHome(t *testing.T) {
-	f := newCodexAuthWinFixture(t)
-	linked := filepath.Join(t.TempDir(), "linked-codex")
-	if err := os.Symlink(f.srcHome, linked); err != nil {
-		if errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
-			t.Skipf("this account may not create symlinks: %v", err)
+	t.Run("junction", func(t *testing.T) {
+		f := newCodexAuthWinFixture(t)
+		linked := filepath.Join(t.TempDir(), "linked-codex")
+		openCodeJunctionForTest(t, linked, f.srcHome)
+		requireLinkedCodexHomeRefused(t, f, linked)
+	})
+	t.Run("symlink", func(t *testing.T) {
+		f := newCodexAuthWinFixture(t)
+		linked := filepath.Join(t.TempDir(), "linked-codex")
+		if err := os.Symlink(f.srcHome, linked); err != nil {
+			if errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+				t.Skipf("this account may not create symlinks: %v", err)
+			}
+			t.Fatalf("create directory symlink: %v", err)
 		}
-		t.Fatalf("create directory symlink: %v", err)
+		requireLinkedCodexHomeRefused(t, f, linked)
+	})
+}
+
+// requireLinkedCodexHomeRefused checks that both the lookup and the copy-in refuse linked as a
+// Codex home with the plain-folder check, that the link's target is left exactly as it was, and,
+// as a positive control, that the same unlinked home is accepted and copied.
+func requireLinkedCodexHomeRefused(t *testing.T, f *codexAuthWinFixture, linked string) {
+	t.Helper()
+	const refusal = "is not a plain folder"
+	daclBefore := testDACLString(t, f.src)
+	// The link really resolves to the user's home: a refusal is about the link, not a dead path.
+	if !sameFileForTest(t, filepath.Join(linked, "auth.json"), f.src) {
+		t.Fatalf("%s does not lead to %s", linked, f.src)
 	}
-	if _, err := CodexAuthSource([]string{"CODEX_HOME=" + linked}); err == nil || errors.Is(err, ErrCodexNotLoggedIn) {
-		t.Fatalf("CodexAuthSource through a linked home = %v, want refused", err)
+
+	_, err := CodexAuthSource([]string{"CODEX_HOME=" + linked})
+	if err == nil || errors.Is(err, ErrCodexNotLoggedIn) || !strings.Contains(err.Error(), refusal) {
+		t.Fatalf("CodexAuthSource through a linked home = %v, want %q", err, refusal)
 	}
-	if _, err := linkCodexLoginFrom(filepath.Join(linked, "auth.json"), f.codexHome); err == nil {
-		t.Fatal("copy-in through a linked home succeeded")
+	requireNoLoginData(t, "lookup error", err.Error())
+	_, err = linkCodexLoginFrom(filepath.Join(linked, "auth.json"), f.codexHome)
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Fatalf("copy-in through a linked home = %v, want %q", err, refusal)
 	}
+	requireNoLoginData(t, "copy-in error", err.Error())
 	if _, err := os.Lstat(f.copyPath()); !os.IsNotExist(err) {
 		t.Fatalf("private copy exists after a refusal: %v", err)
 	}
+
+	// The target is untouched: still a plain folder holding only the original login, same DACL.
+	st, err := os.Lstat(f.srcHome)
+	if err != nil || !st.IsDir() || st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		t.Fatalf("target home = %v, %v; want a plain folder", st, err)
+	}
+	entries, err := os.ReadDir(f.srcHome)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "auth.json" {
+		t.Fatalf("target home entries = %v, %v; want only auth.json", entries, err)
+	}
+	requireFileBytes(t, f.src, testAuthOriginal)
+	if got := testDACLString(t, f.src); got != daclBefore {
+		t.Fatalf("target DACL = %s, want %s", got, daclBefore)
+	}
+
+	// Positive control: the same home, unlinked, is found and copied.
+	src, err := CodexAuthSource([]string{"CODEX_HOME=" + f.srcHome})
+	if err != nil || !strings.EqualFold(src, f.src) {
+		t.Fatalf("CodexAuthSource(unlinked) = %q, %v; want %s", src, err, f.src)
+	}
+	login, err := linkCodexLoginFrom(src, f.codexHome)
+	if err != nil {
+		t.Fatalf("copy-in from the unlinked home: %v", err)
+	}
+	requireFileBytes(t, f.copyPath(), testAuthOriginal)
+	if err := login.Finish(); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	requireFileBytes(t, f.src, testAuthOriginal)
+}
+
+func sameFileForTest(t *testing.T, a, b string) bool {
+	t.Helper()
+	sa, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(sa, sb)
 }
 
 func TestCodexLoginWindowsRemovedSourceIsNotRecreated(t *testing.T) {

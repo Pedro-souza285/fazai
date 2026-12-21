@@ -3,12 +3,15 @@ package agent
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/nathabonfim59/fazai/internal/winsys"
 )
@@ -192,14 +195,19 @@ func TestProcWindowsJobEndsDescendants(t *testing.T) {
 			t.Fatal(err)
 		}
 		child := readChildPID(t, rec)
-		if processGone(child) {
-			t.Fatal("the idle child ended on its own")
+		h := holdJobChild(t, s, child)
+		cwd := readRecord(t, rec).Cwd
+		requireLiveWorkDir(t, cwd)
+		err := s.Close()
+		// Checked first, and also when Close failed: it tells a child that outlived the job's
+		// end from a directory held by something else.
+		requireChildEnded(t, h, child)
+		if err != nil {
+			t.Errorf("Close = %v", err)
 		}
-		if err := s.Close(); err != nil {
-			t.Fatal(err)
-		}
-		waitGone(t, readRecord(t, rec).PID)
-		waitGone(t, child)
+		// Done waits for the job to be seen empty before cleanup: by now every process is
+		// gone and the private directory it worked in is removed.
+		requireJobCleanedUp(t, rec, child, cwd)
 	})
 	t.Run("lifetime cancel", func(t *testing.T) {
 		exe, rec := newFake(t, "mcpchild")
@@ -214,11 +222,90 @@ func TestProcWindowsJobEndsDescendants(t *testing.T) {
 		}
 		t.Cleanup(func() { s.Close() })
 		child := readChildPID(t, rec)
+		h := holdJobChild(t, s, child)
+		cwd := readRecord(t, rec).Cwd
+		requireLiveWorkDir(t, cwd)
 		cancel()
 		waitDone(t, s)
-		waitGone(t, readRecord(t, rec).PID)
-		waitGone(t, child)
+		requireChildEnded(t, h, child)
+		requireJobCleanedUp(t, rec, child, cwd)
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close after the lifetime ended = %v", err)
+		}
 	})
+}
+
+// holdJobChild opens the fake's idle child and keeps the handle until the test ends, so its pid
+// cannot be reused and its exit can be read from the process object itself. Before anything is
+// shut down it requires the child to be running inside the session's own job, next to the fake
+// that started it: otherwise ending the job could never end the child.
+func holdJobChild(t *testing.T, s *Session, pid int) windows.Handle {
+	t.Helper()
+	if pid <= 0 || uint64(pid) > math.MaxUint32 {
+		t.Fatalf("invalid child pid %d", pid)
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		t.Fatalf("open idle child %d: %v", pid, err)
+	}
+	t.Cleanup(func() { _ = windows.CloseHandle(h) })
+	ev, err := windows.WaitForSingleObject(h, 0)
+	if err != nil || ev != uint32(windows.WAIT_TIMEOUT) {
+		t.Fatalf("idle child %d before shutdown: wait = %#x, %v; want it running", pid, ev, err)
+	}
+	job := s.group.proc.Job()
+	active, err := job.ActiveProcesses()
+	if err != nil {
+		t.Fatalf("count the session's job: %v", err)
+	}
+	inJob, err := job.Contains(h)
+	if err != nil {
+		t.Fatalf("look up idle child %d in the session's job: %v", pid, err)
+	}
+	t.Logf("before shutdown: leader %d, child %d, active processes %d, child in job %v", s.group.pid, pid, active, inJob)
+	if active < 2 || !inJob {
+		t.Fatalf("active processes %d, child in job %v; want at least 2 and true", active, inJob)
+	}
+	return h
+}
+
+// requireChildEnded logs and checks, without waiting, that the held child has exited.
+func requireChildEnded(t *testing.T, h windows.Handle, pid int) {
+	t.Helper()
+	ev, err := windows.WaitForSingleObject(h, 0)
+	t.Logf("after shutdown: child %d wait = %#x, %v", pid, ev, err)
+	if err != nil || ev != windows.WAIT_OBJECT_0 {
+		t.Errorf("idle child %d after shutdown: wait = %#x, %v; want it signaled", pid, ev, err)
+	}
+}
+
+// requireLiveWorkDir checks the fake's recorded working directory before the session ends, so
+// the removal checked afterwards cannot pass on an empty, relative or never-created path.
+func requireLiveWorkDir(t *testing.T, cwd string) {
+	t.Helper()
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		t.Fatalf("recorded working directory %q is not an absolute path", cwd)
+	}
+	st, err := os.Stat(cwd)
+	if err != nil || !st.IsDir() {
+		t.Fatalf("recorded working directory %s: stat = %v, %v; want an existing directory", cwd, st, err)
+	}
+}
+
+// requireJobCleanedUp checks the state Done promises once the session is over: the fake and its
+// child have exited (no waiting: release saw the job empty) and the private working directory
+// is gone.
+func requireJobCleanedUp(t *testing.T, rec string, child int, cwd string) {
+	t.Helper()
+	if pid := readRecord(t, rec).PID; !processGone(pid) {
+		t.Errorf("the fake claude %d is still running after Done", pid)
+	}
+	if !processGone(child) {
+		t.Errorf("the idle child %d is still running after Done", child)
+	}
+	if _, err := os.Stat(cwd); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("private working directory %s: stat = %v, want it removed", cwd, err)
+	}
 }
 
 func TestProcWindowsPrivateDirRemovedOnStartFailure(t *testing.T) {

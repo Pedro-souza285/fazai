@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/nathabonfim59/fazai/internal/winsys"
 	"golang.org/x/sys/windows"
 )
 
@@ -79,6 +80,23 @@ func isolateProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv(kv.key, dir)
+	}
+}
+
+// wantPrivateDir fails the test unless path is a directory, not a reparse point, owned by this
+// user (or the system) and with no allow ACE for an untrusted account; winsys.VerifyPrivate
+// accepts the user, SYSTEM and Administrators.
+func wantPrivateDir(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Errorf("%s is %v, want a directory", path, info.Mode())
+	}
+	if err := winsys.VerifyPrivate(path); err != nil {
+		t.Errorf("%s is not private: %v", path, err)
 	}
 }
 

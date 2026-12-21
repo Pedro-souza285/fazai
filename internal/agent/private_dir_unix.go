@@ -35,6 +35,9 @@ func (d *privateDir) mkdirPlatform(name string) (string, error) {
 // directory no one else can swap, so removal needs no extra check.
 func (d *privateDir) verifyBeforeRemove() error { return nil }
 
+// rootHeld is always false: Linux removes a directory that is still some process's cwd.
+func (d *privateDir) rootHeld(error) bool { return false }
+
 // newPrivateDir creates a private root under the first verified memory root: the user's
 // XDG_RUNTIME_DIR from env (when it is an absolute path) and then /dev/shm. It fails closed if
 // neither is a real directory on tmpfs or ramfs.

@@ -20,6 +20,12 @@ import (
 // errShellProgram refuses cmd.exe started any other way than through an approved shell line.
 var errShellProgram = errors.New("cmd.exe runs only approved shell lines")
 
+// jobDrain waits for a command's job to hold no running process (winsys.Job.Drain).
+type jobDrain func(*winsys.Process) (drained bool, err error)
+
+// drainJob is the production jobDrain.
+func drainJob(p *winsys.Process) (bool, error) { return p.Job().Drain() }
+
 // runProcess is execRunner's Windows half. The process-group guarantee is a Job Object:
 // winsys.Start creates the command suspended, puts it in a job of its own and only then resumes
 // it, so nothing it starts ever runs outside that job. A timeout, a cancel and (with ReapGroup)
@@ -27,10 +33,21 @@ var errShellProgram = errors.New("cmd.exe runs only approved shell lines")
 // once the command is reaped, so on Windows no descendant of a managed command outlives it; a
 // Detached one (Cmd.Detached) leaves a launched program running.
 //
+// TerminateJobObject is asynchronous: a process it ended may still hold its working directory and
+// files for a moment. Before Run returns, a Contained job, and a Detached one that was terminated,
+// is drained (seen empty, survivors terminated again, bounded), so a caller may remove the
+// directory the command ran in at once. A job that does not empty is a GroupKillError.
+//
 // Waiting and terminating go through handles fazai holds (the leader's and the job's), never a
 // pid, so a reused pid can never be reached. The mutex still orders the context watcher against
 // the reap, as on POSIX, so the outcome (killed or exited) is decided once.
 func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
+	return runProcessWithDrain(ctx, c, drainJob)
+}
+
+// runProcessWithDrain is runProcess with the drain passed in, so failure tests inject their own
+// without touching shared state.
+func runProcessWithDrain(ctx context.Context, c Cmd, drain jobDrain) (CmdResult, error) {
 	path, args, cmdLine, err := resolveProgram(c.Argv, c.Env)
 	if err != nil {
 		return CmdResult{}, fmt.Errorf("start %s: %w", c.Argv[0], err)
@@ -114,6 +131,17 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 	exitErr := cmd.Wait()
 	close(watchEnd)
 	watchWG.Wait()
+	// The watcher has stopped: killed and werr say whether anything terminated the job. A
+	// Detached command that simply exited keeps what it launched, so it is not drained.
+	if mode == winsys.Contained || killed || werr != nil {
+		drained, err := drain(proc)
+		switch {
+		case err != nil:
+			killErrs = append(killErrs, fmt.Errorf("end the processes of %s: %w", c.Argv[0], err))
+		case !drained:
+			killErrs = append(killErrs, fmt.Errorf("end the processes of %s: %w", c.Argv[0], winsys.ErrJobNotDrained))
+		}
+	}
 	// Closing a Contained job ends what is still in it: a failure there may leave descendants
 	// running, like a failed termination. A Detached job only leaks its handle, which is still
 	// reported with whatever else went wrong.

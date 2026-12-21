@@ -80,6 +80,8 @@ func runDaemon(args []string) (retErr error) {
 		}
 	}
 	defer func() { retErr = errors.Join(retErr, c.Close()) }()
+	// Before anything can drive the controller, so the trace sees the whole run.
+	defer traceDaemon(c.Controller(), os.Getenv)()
 
 	srv := &ipc.Server{}
 	registerCtl(srv, c.Controller(), ui)
