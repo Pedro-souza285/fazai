@@ -5,6 +5,8 @@ package orchestrator
 // the other modes.
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -104,36 +106,259 @@ func TestYoloStillRecordsSteps(t *testing.T) {
 	}
 }
 
-// Switching to yolo mid-turn takes effect on the next call; a call already answered keeps its
-// resolution.
+// withApprovals returns the current settings with only the approval mode replaced.
+func (h *harness) withApprovals(m core.ApprovalMode) core.Settings {
+	set := h.c.Settings()
+	set.Approvals = m
+	return set
+}
+
+// wantYoloRefused checks that turning yolo on is refused and leaves the settings alone.
+func (h *harness) wantYoloRefused(t *testing.T) {
+	t.Helper()
+	before := h.c.Settings()
+	if err := h.c.UpdateSettings(h.withApprovals(core.ApproveYolo)); !errors.Is(err, ErrYoloDuringTurn) {
+		t.Fatalf("yolo during a turn: error %v, want ErrYoloDuringTurn", err)
+	}
+	if got := h.c.Settings(); got != before {
+		t.Fatalf("refused update changed the settings to %+v, want %+v", got, before)
+	}
+}
+
+// Turning yolo on mid-turn is refused: the running turn keeps asking as it did when the user
+// started it.
 func TestYoloSwitchMidTurn(t *testing.T) {
 	h := newHarness(t) // consequential default
 	a, ft := h.startTurn("send it")
-	out := h.call(a, "r1", "send")
-	ap := h.untilKind(core.EvApprovalRequested).Approval
-	h.c.Answer(ap.ID, true)
-	if r := h.result(out); r.err != nil || r.res.IsError {
-		t.Fatalf("call %+v", r)
-	}
-	set := h.c.Settings()
-	set.Approvals = core.ApproveYolo
-	if err := h.c.UpdateSettings(set); err != nil {
-		t.Fatal(err)
-	}
-	h.untilKind(core.EvSettings)
-	out2 := h.call(a, "r2", "command")
+	h.wantYoloRefused(t)
+	out := h.call(a, "r1", "command")
 	evs := h.until(func(e core.Event) bool {
 		return e.Kind == core.EvApprovalRequested || e.Kind == core.EvStepStarted
 	})
-	if last := evs[len(evs)-1]; last.Kind != core.EvStepStarted {
-		t.Fatalf("yolo mid-turn still asked: %s", seq(evs))
+	last := evs[len(evs)-1]
+	if last.Kind != core.EvApprovalRequested {
+		t.Fatalf("command ran without asking after a refused switch: %s", seq(evs))
 	}
-	if r := h.result(out2); r.err != nil || r.res.IsError {
-		t.Fatalf("call %+v", r)
-	}
-	h.wantEffects("send", "command")
+	h.c.Answer(last.Approval.ID, false)
+	h.result(out)
+	h.wantEffects()
 	h.finish(ft, agent.Result{}, nil)
 	h.untilState(core.StateDone)
+}
+
+// A refused update is refused whole: the other fields it carries are not applied, and nothing
+// is announced, probed, restarted or saved.
+func TestYoloRefusedMidTurnHasNoSideEffects(t *testing.T) {
+	for _, mode := range []core.ApprovalMode{core.ApproveConsequential, core.ApproveEverything, core.ApproveNothing} {
+		t.Run(string(mode), func(t *testing.T) {
+			fst := newFakeStore()
+			fc := newFakeChecker()
+			h := newHarness(t, withStore(fst), withChecker(fc), withSettings(func(s *core.Settings) { s.Approvals = mode }))
+			before := h.c.Settings()
+			a, ft := h.startTurn("q")
+
+			set := h.withApprovals(core.ApproveYolo)
+			set.Agent = core.AgentCodex
+			set.Model = "other-model"
+			set.Effort = "low"
+			set.NeedTakeover = !before.NeedTakeover
+			set.ContinueWithin = before.ContinueWithin + time.Minute
+			set.Language = "pt-BR"
+			set.ShowOverlay = !before.ShowOverlay
+			set.HUDEdge = "bottom"
+			set.SpeakReplies = !before.SpeakReplies
+			if err := h.c.UpdateSettings(set); !errors.Is(err, ErrYoloDuringTurn) {
+				t.Fatalf("yolo during a turn: error %v, want ErrYoloDuringTurn", err)
+			}
+			if got := h.c.Settings(); got != before {
+				t.Fatalf("settings %+v, want %+v", got, before)
+			}
+			if got := h.c.Status().Settings; got != before {
+				t.Fatalf("status settings %+v, want %+v", got, before)
+			}
+
+			// Events are ordered, so anything the update published comes before the turn's end.
+			h.finish(ft, agent.Result{}, nil)
+			for _, e := range h.untilState(core.StateDone) {
+				switch e.Kind {
+				case core.EvSettings, core.EvHealth, core.EvNotice, core.EvError:
+					t.Fatalf("refused update published %s", e.Kind)
+				}
+			}
+			// The selection is unchanged too: the follow-up runs on the same process.
+			h.c.Submit("again")
+			h.finish(h.nextTurn(a), agent.Result{}, nil)
+			h.untilState(core.StateDone)
+
+			// Close flushes the store and joins the probes, so these counts are final. No event is
+			// read from here on, so nothing Close does can reach the event check above.
+			if err := h.c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			fst.set(func(s *fakeStore) {
+				if len(s.settings) != 0 {
+					t.Errorf("refused update saved %+v", s.settings)
+				}
+			})
+			if n := fc.count.Load(); n != 0 {
+				t.Errorf("refused update started %d health probes", n)
+			}
+		})
+	}
+}
+
+// A turn is active from its first moment to its last, whatever it is waiting for.
+func TestYoloRefusedInEveryActiveState(t *testing.T) {
+	cases := []struct {
+		state core.State
+		enter func(*testing.T, *harness)
+	}{
+		{core.StateListening, func(_ *testing.T, h *harness) {
+			h.setVoice(newFakeDict("x"), nil, nil)
+			h.c.Listen()
+			h.started()
+		}},
+		{core.StateTranscribing, func(t *testing.T, h *harness) {
+			d := newFakeDict("x")
+			d.finishGate = make(chan struct{}) // Hex holds the transcript back
+			t.Cleanup(func() { close(d.finishGate) })
+			h.setVoice(d, nil, nil)
+			h.c.Listen()
+			h.started()
+			h.c.StopListening()
+		}},
+		{core.StateThinking, func(_ *testing.T, h *harness) { h.startTurn("q") }},
+		{core.StateWaiting, func(_ *testing.T, h *harness) {
+			a, _ := h.startTurn("q")
+			h.call(a, "r1", "command")
+			h.untilKind(core.EvApprovalRequested)
+		}},
+		{core.StateActing, func(t *testing.T, h *harness) {
+			block := make(chan struct{})
+			t.Cleanup(func() { close(block) })
+			h.tools.setBlock("click", block, false)
+			a, _ := h.startTurn("q")
+			h.call(a, "r1", "click")
+			h.mustRun(t, "click")
+		}},
+		{core.StatePaused, func(_ *testing.T, h *harness) {
+			h.startTurn("q")
+			h.c.HandleTakeover(takeover.Event{Kind: takeover.Pointer})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.state), func(t *testing.T) {
+			h := newHarness(t)
+			tc.enter(t, h)
+			before := h.c.Status()
+			if before.State != tc.state {
+				t.Fatalf("state %s, want %s", before.State, tc.state)
+			}
+			h.wantYoloRefused(t)
+			after := h.c.Status()
+			if after.State != before.State || (after.Pending == nil) != (before.Pending == nil) {
+				t.Fatalf("refused update moved the turn from %s to %s", before.State, after.State)
+			}
+			// Once the turn is over the same change goes through.
+			h.c.Cancel()
+			if err := h.c.UpdateSettings(h.withApprovals(core.ApproveYolo)); err != nil {
+				t.Errorf("yolo after the turn was cancelled: %v", err)
+			}
+		})
+	}
+}
+
+// With yolo already on, a turn neither blocks other settings nor turning yolo off; turning it
+// back on has to wait like any other switch to yolo.
+func TestYoloChangesAllowedMidTurn(t *testing.T) {
+	h := newHarness(t, withSettings(func(s *core.Settings) { s.Approvals = core.ApproveYolo }))
+	a, ft := h.startTurn("q")
+	set := h.c.Settings()
+	set.HUDEdge = "bottom"
+	set.Language = "pt-BR"
+	if err := h.c.UpdateSettings(set); err != nil {
+		t.Fatalf("unrelated change with yolo on: %v", err)
+	}
+	if got := h.c.Settings(); got != set {
+		t.Fatalf("settings %+v, want %+v", got, set)
+	}
+	if err := h.c.UpdateSettings(h.withApprovals(core.ApproveConsequential)); err != nil {
+		t.Fatalf("turning yolo off: %v", err)
+	}
+	h.wantYoloRefused(t)
+	out := h.call(a, "r1", "command")
+	evs := h.until(func(e core.Event) bool {
+		return e.Kind == core.EvApprovalRequested || e.Kind == core.EvStepStarted
+	})
+	last := evs[len(evs)-1]
+	if last.Kind != core.EvApprovalRequested {
+		t.Fatalf("command ran without asking after yolo was turned off: %s", seq(evs))
+	}
+	h.c.Answer(last.Approval.ID, false)
+	h.result(out)
+	h.wantEffects()
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+}
+
+// Between turns yolo can be turned on, is announced and saved, and applies to the next turn.
+func TestYoloEnabledWhenIdle(t *testing.T) {
+	fst := newFakeStore()
+	h := newHarness(t, withStore(fst))
+	enable := func(when string) {
+		t.Helper()
+		if err := h.c.UpdateSettings(h.withApprovals(core.ApproveYolo)); err != nil {
+			t.Fatalf("yolo %s: %v", when, err)
+		}
+		h.untilKind(core.EvSettings)
+	}
+	enable("before any turn")
+	if err := h.c.UpdateSettings(h.withApprovals(core.ApproveConsequential)); err != nil {
+		t.Fatal(err)
+	}
+	h.untilKind(core.EvSettings)
+	a, ft := h.startTurn("q")
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+	enable("after a finished turn")
+
+	h.c.Submit("run it")
+	ft = h.nextTurn(a)
+	if r := h.result(h.call(a, "r1", "command")); r.err != nil || r.res.IsError {
+		t.Fatalf("call %+v", r)
+	}
+	h.wantEffects("command")
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+	if err := h.c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fst.set(func(s *fakeStore) {
+		if n := len(s.settings); n == 0 || s.settings[n-1].Approvals != core.ApproveYolo {
+			t.Errorf("saved settings %+v, want yolo last", s.settings)
+		}
+	})
+}
+
+// Callers that don't import this package recognize the refusal by its method, wrapped or not.
+func TestYoloRefusalIsRecognizable(t *testing.T) {
+	h := newHarness(t)
+	h.startTurn("q")
+	err := h.c.UpdateSettings(h.withApprovals(core.ApproveYolo))
+	if !errors.Is(err, ErrYoloDuringTurn) {
+		t.Fatalf("yolo during a turn: error %v, want ErrYoloDuringTurn", err)
+	}
+	if got, want := err.Error(), "Wait for the current turn to finish before turning on Yolo"; got != want {
+		t.Errorf("refusal text %q, want %q", got, want)
+	}
+	wrapped := fmt.Errorf("save settings: %w", err)
+	if !errors.Is(wrapped, ErrYoloDuringTurn) {
+		t.Errorf("wrapped refusal %v is not ErrYoloDuringTurn", wrapped)
+	}
+	var idle interface{ YoloRequiresIdle() bool }
+	if !errors.As(wrapped, &idle) || !idle.YoloRequiresIdle() {
+		t.Errorf("wrapped refusal %v doesn't report YoloRequiresIdle", wrapped)
+	}
 }
 
 // Yolo skips approvals only: a takeover pauses and later calls refuse, and Esc ends the turn.

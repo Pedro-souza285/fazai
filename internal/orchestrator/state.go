@@ -143,7 +143,9 @@ func (c *Controller) Settings() core.Settings {
 // UpdateSettings validates and applies s in memory at once, then saves it in the background
 // (latest wins; a failed save is a notice). Approval mode and takeover requirement apply from
 // the next step; a model or effort change replaces the Claude process at the next turn, which
-// gets the conversation as text-only continuity.
+// gets the conversation as text-only continuity. Turning yolo on while a turn is active (from
+// dictation to its end, paused or not) refuses the whole update with ErrYoloDuringTurn; leaving
+// yolo is always allowed.
 func (c *Controller) UpdateSettings(s core.Settings) error {
 	if err := config.Validate(s); err != nil {
 		return err
@@ -154,6 +156,9 @@ func (c *Controller) UpdateSettings(s core.Settings) error {
 		return ErrClosed
 	}
 	old := c.settings
+	if c.cur != nil && s.Approvals == core.ApproveYolo && old.Approvals != core.ApproveYolo {
+		return ErrYoloDuringTurn
+	}
 	oldAgent := agent.NormalizeKind(old.Agent)
 	newAgent := agent.NormalizeKind(s.Agent)
 	if newAgent != oldAgent || s.Model != old.Model || s.Effort != old.Effort {
