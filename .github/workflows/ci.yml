@@ -57,6 +57,8 @@ jobs:
           GIT_CONFIG_VALUE_0: 'false'
         with:
           persist-credentials: false
+      - name: Sync script tests
+        run: ./scripts/windows/sync-upstream.test.ps1
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
