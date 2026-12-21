@@ -1,12 +1,16 @@
-// Package config stores fazai's settings under the XDG config directory
-// ($XDG_CONFIG_HOME/fazai/settings.json, default ~/.config) and conversation history
-// under the XDG state directory ($XDG_STATE_HOME/fazai/history/, default
-// ~/.local/state). Files are 0600 inside a 0700 directory, and writes go through a temp
-// file + rename: a symlinked file is replaced, never written through, and a crash
-// never leaves a half-written file. Symlinks are never followed: a symlinked file
-// is rejected on load (alongside FIFOs and other non-regular files, without blocking) and
-// replaced on save, and a symlinked final dir makes the save fail rather than write
-// outside the configured location.
+// Package config stores fazai's settings and conversation history. On Linux and other Unix
+// systems settings live under the XDG config directory ($XDG_CONFIG_HOME/fazai/settings.json,
+// default ~/.config) and history under the XDG state directory ($XDG_STATE_HOME/fazai/history/,
+// default ~/.local/state). Files are 0600 inside a 0700 directory, and writes go through a temp
+// file + rename: a symlinked file is replaced, never written through, and a crash never leaves
+// a half-written file. Symlinks are never followed: a symlinked file is rejected on load
+// (alongside FIFOs and other non-regular files, without blocking) and replaced on save, and a
+// symlinked final dir makes the save fail rather than write outside the configured location.
+//
+// On Windows settings roam with the profile (%APPDATA%\fazai) and history stays on this
+// computer (%LOCALAPPDATA%\fazai\history). Every directory fazai keeps there has a protected
+// DACL granting only the current user, every read and write walks it without following
+// reparse points, and anything shared with another account is refused rather than trusted.
 package config
 
 import (
@@ -16,9 +20,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"syscall"
 	"unicode"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -29,10 +31,41 @@ const settingsFile = "settings.json"
 // maxSettingsSize bounds a plausible settings file; bigger means corrupt, not more settings.
 const maxSettingsSize = 1 << 20
 
-// Dirs overrides the directories a Store uses. An empty field resolves to its XDG default.
+// Dirs overrides the directories a Store uses. An empty field resolves to its platform
+// default: the XDG directory on Unix, the profile folder on Windows.
 type Dirs struct {
-	Config string // settings; default $XDG_CONFIG_HOME/fazai or ~/.config/fazai
-	State  string // history; default $XDG_STATE_HOME/fazai or ~/.local/state/fazai
+	Config string // settings; default $XDG_CONFIG_HOME/fazai or ~/.config/fazai (Windows: %APPDATA%\fazai)
+	State  string // history; default $XDG_STATE_HOME/fazai or ~/.local/state/fazai (Windows: %LOCALAPPDATA%\fazai)
+}
+
+// dirRole names where one Store directory comes from on each platform. An absolute XDG
+// variable wins everywhere; otherwise Unix falls back under $HOME and Windows to the profile
+// folder variable.
+type dirRole struct {
+	xdgEnv     string // XDG_CONFIG_HOME or XDG_STATE_HOME
+	homeSuffix string // Unix fallback under $HOME
+	profileEnv string // Windows fallback: APPDATA (roams) or LOCALAPPDATA (stays on this computer)
+}
+
+var (
+	configRole = dirRole{xdgEnv: "XDG_CONFIG_HOME", homeSuffix: ".config", profileEnv: "APPDATA"}
+	stateRole  = dirRole{xdgEnv: "XDG_STATE_HOME", homeSuffix: ".local/state", profileEnv: "LOCALAPPDATA"}
+)
+
+// privatePath names a file inside a Store directory: base (configDir or stateDir), then the
+// sub-directories, then the file name. The platform code checks the whole chain from base on.
+type privatePath struct {
+	base string
+	sub  []string
+	name string
+}
+
+func (p privatePath) dir() string {
+	return filepath.Join(append([]string{p.base}, p.sub...)...)
+}
+
+func (p privatePath) path() string {
+	return filepath.Join(p.dir(), p.name)
 }
 
 // Store keeps fazai's on-disk state. Store is not safe for concurrent use; the
@@ -43,39 +76,36 @@ type Store struct {
 }
 
 // New resolves dirs to the directories the Store will use. An injected dir must be
-// absolute; a relative XDG environment value is ignored, as the spec requires.
+// absolute; a relative XDG or profile environment value is ignored, as the spec requires.
 func New(dirs Dirs) (*Store, error) {
-	cfg, err := xdgDir(dirs.Config, "XDG_CONFIG_HOME", ".config")
+	cfg, err := resolveDir(dirs.Config, configRole)
 	if err != nil {
 		return nil, err
 	}
-	st, err := xdgDir(dirs.State, "XDG_STATE_HOME", ".local/state")
+	st, err := resolveDir(dirs.State, stateRole)
 	if err != nil {
 		return nil, err
 	}
 	return &Store{configDir: cfg, stateDir: st}, nil
 }
 
-func xdgDir(injected, env, fallback string) (string, error) {
+func resolveDir(injected string, role dirRole) (string, error) {
 	if injected != "" {
 		if !filepath.IsAbs(injected) {
 			return "", fmt.Errorf("config: directory %q is not absolute", injected)
 		}
 		return filepath.Clean(injected), nil
 	}
-	if base := os.Getenv(env); filepath.IsAbs(base) {
-		return filepath.Join(base, "fazai"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("config: cannot resolve %s (set it or $HOME): %w", env, err)
-	}
-	return filepath.Join(home, fallback, "fazai"), nil
+	return defaultDir(role)
 }
 
 // SettingsPath is the file LoadSettings and SaveSettings use.
 func (s *Store) SettingsPath() string {
-	return filepath.Join(s.configDir, settingsFile)
+	return s.settingsFile().path()
+}
+
+func (s *Store) settingsFile() privatePath {
+	return privatePath{base: s.configDir, name: settingsFile}
 }
 
 // LoadSettings reads settings.json, applying each present field over core.DefaultSettings:
@@ -85,7 +115,7 @@ func (s *Store) SettingsPath() string {
 // file and the problem.
 func (s *Store) LoadSettings() (core.Settings, error) {
 	path := s.SettingsPath()
-	data, err := readPrivateFile(path, maxSettingsSize)
+	data, err := readPrivateFile(s.settingsFile(), maxSettingsSize)
 	if errors.Is(err, fs.ErrNotExist) {
 		return core.DefaultSettings(), nil
 	}
@@ -100,36 +130,6 @@ func (s *Store) LoadSettings() (core.Settings, error) {
 		return core.DefaultSettings(), fmt.Errorf("config: %s: %w", path, err)
 	}
 	return set, nil
-}
-
-// readPrivateFile reads path without following symlinks and without ever blocking:
-// O_NOFOLLOW rejects a symlinked file outright, O_NONBLOCK keeps a FIFO open from
-// waiting on a writer, and the regular-file check plus the bounded reader keep races and
-// growth from escaping the size cap.
-func readPrivateFile(path string, limit int64) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return nil, fmt.Errorf("config: %s is a symlink", path)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("config: %s is not a regular file", path)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("config: %s: %w", path, err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("config: %s is too large (limit %d bytes)", path, limit)
-	}
-	return data, nil
 }
 
 func decodeSettings(data []byte, set *core.Settings) error {
@@ -152,12 +152,11 @@ func decodeSettings(data []byte, set *core.Settings) error {
 	return nil
 }
 
-// SaveSettings validates set, then writes it atomically and privately: a 0600 temp file in
-// the config dir is synced, renamed over settings.json (replacing any symlink rather than
-// writing through it), and the directory is synced. The config dir itself must be a real
-// directory — a symlink or other non-directory is rejected so writes cannot land outside
-// the configured location. A body that would exceed maxSettingsSize is rejected before
-// anything on disk changes.
+// SaveSettings validates set, then writes it atomically and privately (see writePrivateFile):
+// a private temp file in the config dir is synced and renamed over settings.json, replacing
+// any symlink rather than writing through it. The config dir itself must be a real directory,
+// so writes cannot land outside the configured location. A body that would exceed
+// maxSettingsSize is rejected before anything on disk changes.
 func (s *Store) SaveSettings(set core.Settings) error {
 	if err := Validate(set); err != nil {
 		return err
@@ -170,71 +169,7 @@ func (s *Store) SaveSettings(set core.Settings) error {
 	if len(data) > maxSettingsSize {
 		return fmt.Errorf("config: encoded settings are %d bytes, over the %d-byte limit", len(data), maxSettingsSize)
 	}
-	return writePrivateFile(s.configDir, s.SettingsPath(), ".settings-*.tmp", "settings", data)
-}
-
-// writePrivateFile writes data to path atomically and privately: a 0600 temp file in dir
-// is synced, renamed over path (replacing any symlink rather than writing through it), and
-// the directory is synced. dir itself must be a real directory — a symlink or other
-// non-directory is rejected so writes cannot land outside the configured location.
-// kind ("settings", "history") names the file class in errors.
-func writePrivateFile(dir, path, tmpPattern, kind string, data []byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("config: create %s dir: %w", kind, err)
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("config: stat %s dir: %w", kind, err)
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("config: %s dir %s is a symlink; replace it with a real directory", kind, dir)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("config: %s is not a directory", dir)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return fmt.Errorf("config: secure %s dir: %w", kind, err)
-	}
-	tmp, err := os.CreateTemp(dir, tmpPattern)
-	if err != nil {
-		return fmt.Errorf("config: create temp %s file: %w", kind, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func(err error) error {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: write %s: %w", kind, err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return cleanup(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return cleanup(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return cleanup(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: write %s: %w", kind, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("config: replace %s: %w", path, err)
-	}
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("config: finish %s write: %w", kind, err)
-	}
-	return nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return writePrivateFile(s.settingsFile(), "settings", data)
 }
 
 // Validate reports the first problem in set, or nil. Empty means "use the default" only for
