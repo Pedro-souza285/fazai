@@ -11,6 +11,10 @@ import "github.com/nathabonfim59/fazai/internal/core"
 // guard, or before the window was reused for another button, is dropped. A click is a press
 // and a release on the same live button within one input generation.
 func (l *hudLoop) pointer(tg *target, k pointerKind, x, y int, at uint32) {
+	if k == pointerWheel {
+		l.pageInput(k, x, y, at)
+		return
+	}
 	if l.closed || l.inside {
 		return
 	}
@@ -69,6 +73,7 @@ func (l *hudLoop) checkGuard() {
 		l.gen, l.inputSince = gen, l.plat.inputClock()
 	}
 	l.press, l.click = pressState{}, pressState{}
+	l.pages.drop()
 	l.wantHover = nil
 }
 
@@ -141,9 +146,13 @@ func (l *hudLoop) runClick() {
 	if v := l.model.View(); v.Conversation != c.conv || v.Turn != c.turn {
 		return
 	}
-	if c.t.Action == ActionClose {
+	switch c.t.Action {
+	case ActionClose:
 		l.model.Close()
 		l.dirty = true
+		return
+	case ActionPrevious, ActionNext:
+		l.turnPage(c.t)
 		return
 	}
 	st := l.ctl.Status()
@@ -152,7 +161,10 @@ func (l *hudLoop) runClick() {
 	}
 	switch c.t.Action {
 	case ActionAllow, ActionDeny:
-		if !l.frame.Answerable(c.t.ApprovalID) || st.State != core.StateWaiting || st.Pending == nil || st.Pending.ID != c.t.ApprovalID {
+		if !l.frame.Answerable(c.t.ApprovalID) || st.State != core.StateWaiting || !answerable(st.Pending, c.t.ApprovalID, l.now()) {
+			return
+		}
+		if c.t.Action == ActionAllow && !samePayload(l.frame.Scene.Approval, l.model.View(), st.Pending) {
 			return
 		}
 		l.model.Answer(c.t.ApprovalID, c.t.Action == ActionAllow)

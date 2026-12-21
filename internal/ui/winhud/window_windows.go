@@ -369,6 +369,9 @@ func (w *hudWindow) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			w.in(pointerLeave, 0, 0, messageTime())
 		}
 		return 0, true
+	case wmHotkey, wmMouseWheel:
+		w.pageMessage(m, wp)
+		return 0, true
 	case wmDisplayChange:
 		w.notifyChanged()
 	case wmSettingChange:

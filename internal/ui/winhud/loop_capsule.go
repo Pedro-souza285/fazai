@@ -211,6 +211,7 @@ func (l *hudLoop) retire(tg *target) {
 // hideAll hides the capsule and its buttons. When they already are hidden it costs a few
 // comparisons: no allocation, no OS call.
 func (l *hudLoop) hideAll() error {
+	l.dropPageKeys()
 	var err error
 	for _, tg := range l.targets {
 		if tg.inUse {

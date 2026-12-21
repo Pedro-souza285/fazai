@@ -57,6 +57,8 @@ type overlay struct {
 	guards   [guardKinds]guardState
 	inputGen uint64
 
+	beforeGuard func() error // UI thread: must succeed before a guard's callback may run
+
 	// UI-thread state.
 	uiClosed bool
 	held     [guardKinds]bool // a guard's suppression is in effect
