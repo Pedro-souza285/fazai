@@ -1,7 +1,8 @@
 // Package wintest opens plain Win32 windows for live tests and records the messages they get, so a
 // test can send input or accessibility actions to its own window and check what arrived. It is
-// imported by tests only, and every window it opens requires winsys.LiveInputAllowed: Windows
-// Sandbox plus the explicit opt-in. It never opens a window on the user's own desktop.
+// imported by tests only, and every window it opens requires winsys.LiveInputAllowed: the explicit
+// opt-in plus Windows Sandbox or a marked disposable VM. It never opens a window on the user's own
+// desktop.
 package wintest
 
 import (
@@ -103,7 +104,8 @@ type Window struct {
 	closeErr  error
 }
 
-// RequireLiveInput skips t unless live input is allowed (Windows Sandbox and the opt-in).
+// RequireLiveInput skips t unless live input is allowed (the opt-in, and Windows Sandbox or a
+// marked disposable VM).
 func RequireLiveInput(t testing.TB) {
 	t.Helper()
 	if err := winsys.LiveInputAllowed(); err != nil {

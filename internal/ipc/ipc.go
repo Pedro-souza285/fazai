@@ -1,6 +1,8 @@
-// Package ipc is the daemon's local socket: newline-delimited JSON requests and replies over a
-// Unix socket in $XDG_RUNTIME_DIR/fazai (directory 0700), and only peers with the daemon's own uid
-// (SO_PEERCRED) are served. `fazai ctl` and `fazai mcp` are its clients.
+// Package ipc is the daemon's local socket: newline-delimited JSON requests and replies over an
+// AF_UNIX socket in a directory only the user can open, and only peers running as the daemon's
+// own user are served. On Linux that is $XDG_RUNTIME_DIR/fazai (0700) and the SO_PEERCRED uid; on
+// Windows %LOCALAPPDATA%\fazai\run (protected DACL) and the peer process's token user SID.
+// `fazai ctl` and `fazai mcp` are its clients.
 package ipc
 
 import (
@@ -11,10 +13,7 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
-	"syscall"
-	"time"
 )
 
 // Request is one call.
@@ -35,18 +34,15 @@ type Response struct {
 type Handler func(ctx context.Context, params json.RawMessage) (any, error)
 
 // ErrNotRunning means no daemon is listening.
-var ErrNotRunning = errors.New("fazai is not running (start it with `fazai` or `systemctl --user start fazai`)")
+var ErrNotRunning = errors.New(notRunningText)
 
-// SocketPath returns $XDG_RUNTIME_DIR/fazai/fazai.sock (or FAZAI_SOCKET when set).
+// SocketPath returns FAZAI_SOCKET when set, else the platform default:
+// $XDG_RUNTIME_DIR/fazai/fazai.sock on Linux, %LOCALAPPDATA%\fazai\run\fazai.sock on Windows.
 func SocketPath() string {
 	if p := os.Getenv("FAZAI_SOCKET"); p != "" {
 		return p
 	}
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("fazai-%d", os.Getuid()))
-	}
-	return filepath.Join(dir, "fazai", "fazai.sock")
+	return defaultSocketPath()
 }
 
 // Server dispatches requests to handlers.
@@ -70,24 +66,13 @@ func (s *Server) Handle(method string, h Handler) {
 	s.handlers[method] = h
 }
 
-// Listen binds the socket at path, replacing a stale one. It fails if another daemon answers.
+// Listen binds the socket at path in a directory private to the user, replacing a stale socket.
+// It fails if another daemon answers.
 func (s *Server) Listen(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	if c, err := net.DialTimeout("unix", path, 300*time.Millisecond); err == nil {
-		_ = c.Close()
-		return fmt.Errorf("ipc: another fazai is already running (%s)", path)
-	}
-	_ = os.Remove(path)
-	ln, err := net.Listen("unix", path)
+	ln, err := listenSocket(path)
 	if err != nil {
 		return err
 	}
-	_ = os.Chmod(path, 0o600)
 	s.ln = ln
 	return nil
 }
@@ -121,21 +106,6 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.serveConn(ctx, uc)
 		}()
 	}
-}
-
-func samePeer(c *net.UnixConn) bool {
-	raw, err := c.SyscallConn()
-	if err != nil {
-		return false
-	}
-	var cred *syscall.Ucred
-	var credErr error
-	if err := raw.Control(func(fd uintptr) {
-		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	}); err != nil || credErr != nil || cred == nil {
-		return false
-	}
-	return int(cred.Uid) == os.Getuid()
 }
 
 func (s *Server) serveConn(ctx context.Context, c net.Conn) {
@@ -219,6 +189,10 @@ type Client struct {
 func Dial(ctx context.Context, path string) (*Client, error) {
 	if path == "" {
 		path = SocketPath()
+	}
+	path, err := dialPath(path)
+	if err != nil {
+		return nil, err
 	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", path)

@@ -1,8 +1,9 @@
 // Conversation history lives one JSON file per conversation under
-// $XDG_STATE_HOME/fazai/history/<id>.json (default ~/.local/state/fazai/history).
-// Files hold text and step summaries only: never screenshots, audio, credentials or raw
-// Claude/MCP payloads. The same nofollow bounded read and atomic private write as
-// settings apply, so corrupt, symlinked, FIFO or oversized files are reported, not read.
+// $XDG_STATE_HOME/fazai/history/<id>.json (default ~/.local/state/fazai/history; on Windows
+// %LOCALAPPDATA%\fazai\history). Files hold text and step summaries only: never screenshots,
+// audio, credentials or raw Claude/MCP payloads. The same nofollow bounded read and atomic
+// private write as settings apply, so corrupt, symlinked, FIFO, oversized (and on Windows,
+// shared) files are reported, not read.
 package config
 
 import (
@@ -78,7 +79,11 @@ func (s *Store) HistoryDir() string {
 }
 
 func (s *Store) conversationPath(id string) string {
-	return filepath.Join(s.HistoryDir(), id+historySuffix)
+	return s.historyFile(id + historySuffix).path()
+}
+
+func (s *Store) historyFile(name string) privatePath {
+	return privatePath{base: s.stateDir, sub: []string{historyDirName}, name: name}
 }
 
 // checkConversationID accepts only path-safe opaque ids: ASCII letters, digits, '-' and
@@ -101,30 +106,19 @@ func checkConversationID(id string) error {
 	return nil
 }
 
-// checkHistoryDir verifies the history dir, when it exists, is a real directory and not a
-// symlink, so reads never escape the configured location. A missing dir is fine.
+// checkHistoryDir verifies the history dir, when it exists, is a real (on Windows, private)
+// directory and not a symlink, so reads never escape the configured location. A missing dir
+// is fine.
 func (s *Store) checkHistoryDir() error {
-	info, err := os.Lstat(s.HistoryDir())
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("config: stat history dir: %w", err)
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("config: history dir %s is a symlink; replace it with a real directory", s.HistoryDir())
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("config: %s is not a directory", s.HistoryDir())
-	}
-	return nil
+	return checkPrivateDir("history", s.stateDir, historyDirName)
 }
 
 // ListConversations returns one entry per saved conversation, newest first by Updated
 // (falling back to Started, then id for a deterministic order on ties). Turns is the true
 // count of user messages, not a guess from message count. A missing history dir yields an
 // empty list. Corrupt, unreadable or wrongly named files are skipped and their problems
-// are returned joined, so one bad file never hides the rest.
+// are returned joined, so one bad file never hides the rest. On Windows a name that is not
+// a path-safe id is reported without being opened (screenListedName).
 func (s *Store) ListConversations() ([]core.ConversationInfo, error) {
 	if err := s.checkHistoryDir(); err != nil {
 		return nil, err
@@ -144,7 +138,11 @@ func (s *Store) ListConversations() ([]core.ConversationInfo, error) {
 			continue
 		}
 		path := filepath.Join(s.HistoryDir(), name)
-		conv, err := s.loadConversationFile(path)
+		if err := screenListedName(path, name); err != nil {
+			problems = append(problems, err)
+			continue
+		}
+		conv, err := s.loadConversationFile(s.historyFile(name))
 		if err != nil {
 			problems = append(problems, err)
 			continue
@@ -195,7 +193,7 @@ func (s *Store) LoadConversation(id string) (core.Conversation, error) {
 	if err := s.checkHistoryDir(); err != nil {
 		return core.Conversation{}, err
 	}
-	conv, err := s.loadConversationFile(s.conversationPath(id))
+	conv, err := s.loadConversationFile(s.historyFile(id + historySuffix))
 	if err != nil {
 		return core.Conversation{}, err
 	}
@@ -205,8 +203,9 @@ func (s *Store) LoadConversation(id string) (core.Conversation, error) {
 	return conv, nil
 }
 
-func (s *Store) loadConversationFile(path string) (core.Conversation, error) {
-	data, err := readPrivateFile(path, maxHistorySize)
+func (s *Store) loadConversationFile(p privatePath) (core.Conversation, error) {
+	path := p.path()
+	data, err := readPrivateFile(p, maxHistorySize)
 	if err != nil {
 		return core.Conversation{}, err
 	}
@@ -237,12 +236,13 @@ func (s *Store) SaveConversation(c core.Conversation) error {
 	if len(data) > maxHistorySize {
 		return fmt.Errorf("config: encoded conversation %q is %d bytes, over the %d-byte limit", c.ID, len(data), maxHistorySize)
 	}
-	return writePrivateFile(s.HistoryDir(), s.conversationPath(c.ID), ".history-*.tmp", "history", data)
+	return writePrivateFile(s.historyFile(c.ID+historySuffix), "history", data)
 }
 
 // DeleteConversation removes the saved file for id. Deleting is idempotent: a missing
 // file is a no-op, so callers can fire-and-forget cleanup. Only a regular file is
-// removed — a symlink, directory or other non-regular file is an error and is left alone.
+// removed — a symlink, directory or other non-regular file (on Windows also a file open to
+// other accounts) is an error and is left alone.
 func (s *Store) DeleteConversation(id string) error {
 	if err := checkConversationID(id); err != nil {
 		return err
@@ -250,28 +250,7 @@ func (s *Store) DeleteConversation(id string) error {
 	if err := s.checkHistoryDir(); err != nil {
 		return err
 	}
-	path := s.conversationPath(id)
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("config: stat conversation %q: %w", id, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("config: %s is not a regular file; refusing to delete it", path)
-	}
-	if err := os.Remove(path); err != nil {
-		// An external removal between Lstat and Remove keeps the delete idempotent.
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("config: delete conversation %q: %w", id, err)
-	}
-	if err := syncDir(s.HistoryDir()); err != nil {
-		return fmt.Errorf("config: finish delete of conversation %q: %w", id, err)
-	}
-	return nil
+	return removePrivateFile(s.historyFile(id+historySuffix), fmt.Sprintf("conversation %q", id))
 }
 
 // decodeConversation parses one history file: a single JSON object in the current format

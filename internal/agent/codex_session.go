@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -254,7 +253,7 @@ func codexStartupVisibleError(err error) error {
 			return err
 		}
 	}
-	if errors.Is(err, syscall.EPIPE) {
+	if isBrokenPipe(err) {
 		return errors.Join(errors.New("Codex exited during startup. Run fazai doctor to check the installation."), err)
 	}
 	var closed *rpcClosedError

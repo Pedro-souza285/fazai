@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // Opt-in real-agent live verification. This test is never part of a normal run:
@@ -719,6 +721,14 @@ func TestCheckLiveAgentsEnv(t *testing.T) {
 }
 
 // --- GTK target helper ---------------------------------------------------------
+
+// The GTK target is selected by its own helper name from init, like the sway test's claude-live,
+// so TestMain's switch (shared with every platform) never names this Linux-only harness.
+func init() {
+	if os.Getenv("FAZAI_TEST_HELPER") == "live-target" {
+		os.Exit(runLiveTarget())
+	}
+}
 
 func targetEnv(key string) string { return os.Getenv(key) }
 

@@ -98,8 +98,8 @@ func TestWin32ClipboardOwner(t *testing.T) {
 
 var procIsWindow = user32.NewProc("IsWindow")
 
-// TestSandboxClipboardRoundTrip uses the real clipboard, so only inside Windows Sandbox with the
-// live-input opt-in.
+// TestSandboxClipboardRoundTrip uses the real clipboard, so only inside Windows Sandbox or a marked
+// disposable VM, with the live-input opt-in.
 func TestSandboxClipboardRoundTrip(t *testing.T) {
 	if err := LiveInputAllowed(); err != nil {
 		t.Skipf("real clipboard test skipped: %v", err)

@@ -58,7 +58,8 @@ func resolveExecutable(name, fallback string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("agent: no executable")
 	}
-	if strings.ContainsRune(name, os.PathSeparator) {
+	// A slash makes a path on every platform; Windows also takes its own separator.
+	if strings.ContainsRune(name, '/') || strings.ContainsRune(name, os.PathSeparator) {
 		abs, err := filepath.Abs(name)
 		if err != nil {
 			return "", fmt.Errorf("resolve %s: %w", name, err)

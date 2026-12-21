@@ -19,10 +19,12 @@ import (
 	"github.com/nathabonfim59/fazai/internal/takeover"
 )
 
-// m3Env points the XDG config and state dirs at fresh temp dirs, so a production core reads and
-// writes only there, never the user's real settings or history.
+// m3Env points the XDG config and state dirs (and, on Windows, every per-user folder) at fresh
+// temp dirs, so a production core reads and writes only there, never the user's real settings,
+// history or agent session dirs.
 func m3Env(t *testing.T) (cfg, state string) {
 	t.Helper()
+	isolateProfile(t)
 	cfg, state = t.TempDir(), t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
 	t.Setenv("XDG_STATE_HOME", state)
@@ -147,6 +149,8 @@ func TestDaemonCheckerHasNoTakeoverProbe(t *testing.T) {
 // The daemon's production checker selects the agent probe anew from the kind every run. An empty
 // PATH makes each CLI fail before it can start, so the probe's own label identifies the dispatch.
 func TestDaemonCheckerUsesSelectedAgentProbe(t *testing.T) {
+	// No install under the real profile (Windows per-user folders) may answer for the CLI either.
+	isolateProfile(t)
 	t.Setenv("PATH", t.TempDir())
 	for _, tc := range []struct {
 		kind    core.AgentKind

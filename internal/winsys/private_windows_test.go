@@ -1,7 +1,9 @@
 package winsys
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -83,15 +85,6 @@ func assertOnlyUser(t *testing.T, path, user string, flags uint8) {
 	}
 	if e := v.ACEs[0]; e.Type != aceTypeAllowed || !strings.EqualFold(e.SID, user) || e.Flags != flags || e.Mask != fileAllAccess {
 		t.Errorf("%s ACE = %+v, want full access for %s with flags %#x", path, e, user, flags)
-	}
-}
-
-// link makes a directory symlink, skipping the test where the account lacks the privilege (no
-// Developer Mode or SeCreateSymbolicLinkPrivilege).
-func link(t *testing.T, linkPath, target string) {
-	t.Helper()
-	if err := os.Symlink(target, linkPath); err != nil {
-		t.Skipf("cannot create a symlink: %v", err)
 	}
 }
 
@@ -229,20 +222,28 @@ func TestMkdirPrivateRejectsFileElement(t *testing.T) {
 }
 
 func TestMkdirPrivateRejectsReparse(t *testing.T) {
-	root := t.TempDir()
-	elsewhere := t.TempDir()
-	link(t, filepath.Join(root, "fazai"), elsewhere)
-	if _, err := MkdirPrivate(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
-		t.Fatalf("MkdirPrivate through a link = %v, want ErrReparse", err)
-	}
-	if _, err := os.Lstat(filepath.Join(elsewhere, "codex")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("created through the link: %v", err)
-	}
-	if _, err := MkdirPrivate(filepath.Join(root, "fazai"), "codex"); !errors.Is(err, ErrReparse) {
-		t.Fatalf("MkdirPrivate with a link root = %v, want ErrReparse", err)
-	}
-	if err := VerifyPrivate(filepath.Join(root, "fazai")); !errors.Is(err, ErrReparse) {
-		t.Fatalf("VerifyPrivate(link) = %v, want ErrReparse", err)
+	for _, l := range dirLinks {
+		t.Run(l.name, func(t *testing.T) {
+			root := t.TempDir()
+			elsewhere := t.TempDir()
+			seedTarget(t, elsewhere)
+			linkPath := filepath.Join(root, "fazai")
+			l.make(t, linkPath, elsewhere)
+			if _, err := MkdirPrivate(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("MkdirPrivate through a link = %v, want ErrReparse", err)
+			}
+			if _, err := VerifyPrivateDir(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("VerifyPrivateDir through a link = %v, want ErrReparse", err)
+			}
+			if _, err := MkdirPrivate(linkPath, "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("MkdirPrivate with a link root = %v, want ErrReparse", err)
+			}
+			if err := VerifyPrivate(linkPath); !errors.Is(err, ErrReparse) {
+				t.Errorf("VerifyPrivate(link) = %v, want ErrReparse", err)
+			}
+			// Nothing was created, changed or removed through the link.
+			assertTargetIntact(t, elsewhere)
+		})
 	}
 }
 
@@ -335,19 +336,190 @@ func TestWritePrivateFile(t *testing.T) {
 	assertNoTemp(t, dir)
 }
 
-func TestVerifyPrivateDenied(t *testing.T) {
-	user := userSID(t)
-	file := filepath.Join(t.TempDir(), "locked")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
+// setDACLHandle replaces the DACL of an open handle with the protected DACL in sddl. Access was
+// checked when h was opened, so it works even after the DACL stops granting it.
+func setDACLHandle(h windows.Handle, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	runtime.KeepAlive(sd)
+	return err
+}
+
+// tokenPrivilegesCap bounds the TOKEN_PRIVILEGES request; a token has a few dozen privileges at
+// most, 12 bytes each.
+const tokenPrivilegesCap = 64 << 10
+
+// backupPrivilegeEnabled reports whether the process token has SeBackupPrivilege enabled, which
+// with FILE_FLAG_BACKUP_SEMANTICS grants READ_CONTROL regardless of the DACL.
+//
+// TOKEN_PRIVILEGES on the wire: a little-endian ULONG PrivilegeCount, then PrivilegeCount
+// LUID_AND_ATTRIBUTES of 12 bytes each (LUID LowPart uint32, HighPart int32; Attributes uint32),
+// packed at 4-byte alignment on every architecture. It is decoded from bytes, without unsafe.
+func backupPrivilegeEnabled(t *testing.T) bool {
+	t.Helper()
+	const entrySize = 12
+	if size := binary.Size(windows.LUIDAndAttributes{}); size != entrySize {
+		t.Fatalf("LUID_AND_ATTRIBUTES encodes as %d bytes, want %d", size, entrySize)
+	}
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Denying FILE_READ_ATTRIBUTES (0x80) makes the verifying open fail, while the owner's
-	// implicit READ_CONTROL and WRITE_DAC keep the cleanup possible.
-	setDACL(t, file, "D:P(D;;0x80;;;"+user+")(A;;FA;;;"+user+")")
-	t.Cleanup(func() { setDACL(t, file, "D:P(A;;FA;;;"+user+")") })
-	if err := VerifyPrivate(file); !errors.Is(err, os.ErrPermission) {
+	defer tok.Close()
+	name, err := windows.UTF16PtrFromString("SeBackupPrivilege")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, name, &luid); err != nil {
+		t.Fatal(err)
+	}
+	var need uint32
+	err = windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &need)
+	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || need < 4 || need > tokenPrivilegesCap {
+		t.Fatalf("size token privileges: %d bytes, %v", need, err)
+	}
+	buf := make([]byte, need)
+	var n uint32
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &buf[0], uint32(len(buf)), &n); err != nil {
+		t.Fatal(err)
+	}
+	if n < 4 || n > need {
+		t.Fatalf("token privileges returned %d bytes for a %d-byte buffer", n, len(buf))
+	}
+	buf = buf[:n]
+	count := binary.LittleEndian.Uint32(buf)
+	if count > (n-4)/entrySize {
+		t.Fatalf("token privileges claim %d entries in %d bytes", count, n)
+	}
+	enabled := false
+	for i := uint32(0); i < count; i++ {
+		var p windows.LUIDAndAttributes
+		off := 4 + i*entrySize
+		if _, err := binary.Decode(buf[off:off+entrySize], binary.LittleEndian, &p); err != nil {
+			t.Fatalf("decode privilege %d: %v", i, err)
+		}
+		if p.Luid == luid && p.Attributes&windows.SE_PRIVILEGE_ENABLED != 0 {
+			enabled = true
+		}
+	}
+	return enabled
+}
+
+func TestVerifyPrivateDenied(t *testing.T) {
+	user := userSID(t)
+	dir, err := MkdirPrivate(t.TempDir(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owned by the current user, private from creation.
+	f, err := CreatePrivateFile(dir, "locked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "locked")
+	// The cleanup handle is opened before the DACL is restricted, so it keeps WRITE_DAC and
+	// READ_CONTROL to restore a usable DACL for t.TempDir's removal. The handle is closed even
+	// when the restore fails.
+	h, err := openAny(file, windows.WRITE_DAC|windows.READ_CONTROL, allShare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		defer windows.CloseHandle(h)
+		if err := setDACLHandle(h, "D:P(A;;FA;;;"+user+")"); err != nil {
+			t.Errorf("restore the fixture DACL: %v", err)
+		}
+	})
+	// Deny READ_CONTROL to the user's SID and to OWNER RIGHTS (S-1-3-4), which replaces the
+	// owner's implicit READ_CONTROL and WRITE_DAC; the user's ACE grants the rest.
+	if err := setDACLHandle(h, "D:P(D;;RC;;;"+user+")(D;;RC;;;S-1-3-4)(A;;FA;;;"+user+")"); err != nil {
+		t.Fatalf("restrict the fixture DACL: %v", err)
+	}
+
+	// Check the fixture independently, with the same open VerifyPrivate makes. Only an enabled
+	// backup privilege, confirmed from the token, may explain an open that succeeds.
+	probe, err := openAny(file, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, allShare)
+	if err == nil {
+		windows.CloseHandle(probe)
+		if backupPrivilegeEnabled(t) {
+			t.Skip("SeBackupPrivilege is enabled: backup semantics read the DACL despite the deny")
+		}
+		t.Fatal("the fixture DACL does not deny READ_CONTROL to this token")
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("probe open = %v, want access denied", err)
+	}
+	if _, err := windows.GetNamedSecurityInfo(file, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("reading the fixture DACL = %v, want access denied", err)
+	}
+
+	err = VerifyPrivate(file)
+	if !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("VerifyPrivate(unreadable DACL) = %v, want permission denied", err)
 	}
+	if errors.Is(err, ErrNotPrivate) || errors.Is(err, ErrReparse) {
+		t.Fatalf("VerifyPrivate(unreadable DACL) = %v, want only the access error", err)
+	}
+}
+
+// TestCreateAddsAccessItNeeds: a handle opened for writing only must still pass the kind check
+// (FILE_READ_ATTRIBUTES) and the DACL check (READ_CONTROL). Before the fix every temporary file
+// failed with "file information: Access is denied".
+func TestCreateAddsAccessItNeeds(t *testing.T) {
+	user := userSID(t)
+	dir, err := MkdirPrivate(t.TempDir(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := openPrivateDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(d.h)
+	for _, tc := range []struct {
+		name   string
+		access uint32
+	}{
+		{"write-data", windows.FILE_WRITE_DATA},
+		{"generic-write", windows.GENERIC_WRITE},
+		{"temp", tempAccess},
+	} {
+		f, err := d.create(tc.name, user, tc.access, 0)
+		if err != nil {
+			t.Fatalf("create with %s access: %v", tc.name, err)
+		}
+		if _, err := f.Write([]byte("x")); err != nil {
+			t.Errorf("write with %s access: %v", tc.name, err)
+		}
+		if err := discard(f); err != nil {
+			t.Errorf("discard with %s access: %v", tc.name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, tc.name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s file left after discard: %v", tc.name, err)
+		}
+	}
+	existing := filepath.Join(dir, "existing")
+	if err := os.WriteFile(existing, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ntCreate(d.h, "existing", windows.FILE_WRITE_DATA, allShare, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		t.Fatalf("open an existing file for writing only: %v", err)
+	}
+	windows.CloseHandle(h)
+	assertNoTemp(t, dir)
 }
 
 func TestReadFileNoFollow(t *testing.T) {
@@ -378,6 +550,26 @@ func TestReadFileNoFollow(t *testing.T) {
 			t.Errorf("ReadFileNoFollow(symlink) = %v, want ErrReparse", err)
 		}
 	}
+}
+
+// aceShape describes a DACL for test logs without leaking account SIDs: each ACE's type, flags
+// and mask, with its SID shown only as "user", "SY", "BA" or "other".
+func aceShape(v securityView, user string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "protected=%v present=%v %d ACEs", v.Protected, v.DACLPresent, len(v.ACEs))
+	for _, e := range v.ACEs {
+		who := "other"
+		switch {
+		case strings.EqualFold(e.SID, sidLocalSystem):
+			who = "SY"
+		case strings.EqualFold(e.SID, sidAdministrators):
+			who = "BA"
+		case strings.EqualFold(e.SID, user):
+			who = "user"
+		}
+		fmt.Fprintf(&b, " [type=%#x flags=%#x mask=%#x %s]", e.Type, e.Flags, e.Mask, who)
+	}
+	return b.String()
 }
 
 // replaceFixture makes target with content in a fresh directory that is private and user-only
@@ -483,23 +675,34 @@ func TestReplaceFileKeepACLRefusals(t *testing.T) {
 }
 
 func TestReplaceFileKeepACLRejectsReparse(t *testing.T) {
-	dir, target := replaceFixture(t, "old")
-	linkPath := filepath.Join(dir, "link.json")
-	if err := os.Symlink(target, linkPath); err != nil {
-		t.Skipf("cannot create a file symlink: %v", err)
-	}
-	if err := ReplaceFileKeepACL(linkPath, []byte("new"), 1<<10, func([]byte) error { return nil }); !errors.Is(err, ErrReparse) {
-		t.Fatalf("ReplaceFileKeepACL(symlink) = %v, want ErrReparse", err)
-	}
-	assertContent(t, target, "old")
+	accept := func([]byte) error { return nil }
+	t.Run("file symlink", func(t *testing.T) {
+		dir, target := replaceFixture(t, "old")
+		linkPath := filepath.Join(dir, "link.json")
+		symlink(t, linkPath, target)
+		if err := ReplaceFileKeepACL(linkPath, []byte("new"), 1<<10, accept); !errors.Is(err, ErrReparse) {
+			t.Errorf("ReplaceFileKeepACL(symlink) = %v, want ErrReparse", err)
+		}
+		assertContent(t, target, "old")
+		assertEntries(t, dir, "auth.json", "link.json")
+	})
 	// A link in place of the target's directory is refused too.
-	linkDir := filepath.Join(t.TempDir(), "d")
-	link(t, linkDir, dir)
-	if err := ReplaceFileKeepACL(filepath.Join(linkDir, "auth.json"), []byte("new"), 1<<10, func([]byte) error { return nil }); !errors.Is(err, ErrReparse) {
-		t.Fatalf("ReplaceFileKeepACL through a directory link = %v, want ErrReparse", err)
+	for _, l := range dirLinks {
+		t.Run("directory "+l.name, func(t *testing.T) {
+			dir, target := replaceFixture(t, "old")
+			before := sddlOf(t, target)
+			linkDir := filepath.Join(t.TempDir(), "d")
+			l.make(t, linkDir, dir)
+			if err := ReplaceFileKeepACL(filepath.Join(linkDir, "auth.json"), []byte("new"), 1<<10, accept); !errors.Is(err, ErrReparse) {
+				t.Errorf("ReplaceFileKeepACL through a directory link = %v, want ErrReparse", err)
+			}
+			assertContent(t, target, "old")
+			if after := sddlOf(t, target); after != before {
+				t.Errorf("DACL changed from %s to %s", before, after)
+			}
+			assertEntries(t, dir, "auth.json")
+		})
 	}
-	assertContent(t, target, "old")
-	assertNoTemp(t, dir)
 }
 
 // renameOver replaces to with from by handle, as another writer's atomic save would.
@@ -570,14 +773,45 @@ func TestReplaceFileKeepACLConflicts(t *testing.T) {
 		assertNoTemp(t, dir)
 	})
 	t.Run("DACL changed", func(t *testing.T) {
+		// The change must grant a trusted SID distinct from the user: adding SYSTEM when the
+		// test runs as SYSTEM is folded into the existing grant and changes nothing.
+		other := sidLocalSystem
+		if strings.EqualFold(user, sidLocalSystem) {
+			other = sidAdministrators
+		}
 		dir, target := replaceFixture(t, "old")
 		setDACL(t, target, "D:P(A;;FA;;;"+user+")")
+		before := securityOf(t, target)
+		t.Logf("before: %s", aceShape(before, user))
+
+		// Diagnostic only: the previous fixture's change (SY added for the user), on a scratch
+		// file, shows whether it was normalized away for this token.
+		scratch := filepath.Join(dir, "scratch")
+		if err := os.WriteFile(scratch, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setDACL(t, scratch, "D:P(A;;FA;;;"+user+")(A;;FA;;;SY)")
+		old := securityOf(t, scratch)
+		t.Logf("previous fixture change: %s, identical to before: %v", aceShape(old, user), sameDACL(old, before))
+		if err := os.Remove(scratch); err != nil {
+			t.Fatal(err)
+		}
+
+		var changed securityView
 		err := ReplaceFileKeepACL(target, []byte("new"), 1<<10, func([]byte) error {
-			setDACL(t, target, "D:P(A;;FA;;;"+user+")(A;;FA;;;SY)")
+			setDACL(t, target, "D:P(A;;FA;;;"+user+")(A;;FA;;;"+other+")")
+			changed = securityOf(t, target)
 			return nil
 		})
+		t.Logf("changed: %s", aceShape(changed, user))
+		if sameDACL(changed, before) || len(changed.ACEs) != 2 {
+			t.Fatalf("the fixture change left the DACL as it was: %s", aceShape(changed, user))
+		}
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("ReplaceFileKeepACL = %v, want ErrConflict", err)
+		}
+		if after := securityOf(t, target); !sameDACL(after, changed) {
+			t.Errorf("DACL after the conflict = %s, want the concurrent change %s", aceShape(after, user), aceShape(changed, user))
 		}
 		assertContent(t, target, "old")
 		assertNoTemp(t, dir)

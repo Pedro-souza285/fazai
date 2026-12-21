@@ -1,3 +1,7 @@
+//go:build !windows
+
+// POSIX paths, symlinked logins and XDG homes; the Windows behavior has its own tests.
+
 package health
 
 import (
@@ -696,12 +700,24 @@ func TestCodexAuthLinkFailureIsReported(t *testing.T) {
 		Exec:      fake.run,
 		MkdirTemp: func(string, string) (string, error) { return root, nil },
 	}
+	// The link itself fails when its target is taken: no login, nothing to hand back, and the
+	// symlink error as the detail.
+	hasAuth, finish, failed := linkCodexAuth(o.Env, filepath.Join(root, "codex"))
+	if hasAuth || finish != nil || failed == nil || failed.Status != Failed ||
+		!strings.Contains(failed.Summary, "Couldn't prepare a folder") || !strings.Contains(failed.Detail, "symlink") {
+		t.Fatalf("link: auth=%v finish nil=%v result %+v", hasAuth, finish == nil, failed)
+	}
+	if st, err := os.Lstat(filepath.Join(root, "codex", "auth.json")); err != nil || !st.IsDir() {
+		t.Fatalf("link target changed: %v %v", st, err)
+	}
+
+	// The whole check refuses the pre-filled injected root before linking or running anything.
 	r := checkCodex(context.Background(), o)
-	if r.Status != Failed || !strings.Contains(r.Summary, "Couldn't prepare a folder") {
+	if r.Status != Failed || !strings.Contains(r.Summary, "Couldn't prepare a folder") || r.Detail != errInjectedNotEmpty.Error() {
 		t.Fatalf("%+v", r)
 	}
 	if len(fake.calls) != 0 {
-		t.Fatalf("symlink failure must stop before running codex: %+v", fake.calls)
+		t.Fatalf("a refused root must stop before running codex: %+v", fake.calls)
 	}
 	if got, err := os.ReadFile(sourceAuth); err != nil || string(got) != "unchanged" {
 		t.Fatalf("source auth changed: %q err %v", got, err)

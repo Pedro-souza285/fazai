@@ -12,8 +12,6 @@ import (
 	"errors"
 	"image"
 	_ "image/png"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -250,13 +248,9 @@ type harnessOpts struct {
 
 func newHarness(t *testing.T, o harnessOpts) *harness {
 	t.Helper()
-	// A short path: unix socket paths are limited to ~100 bytes and t.TempDir can exceed that.
-	dir, err := os.MkdirTemp("", "fzcore")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "s.sock")
+	// A short path in a fresh run dir: AF_UNIX paths are limited to ~100 bytes and t.TempDir can
+	// exceed that.
+	sock := testSocket(t)
 
 	h := &harness{
 		t: t, screen: &fakedesk.Screen{}, input: &fakedesk.Input{}, watcher: newFakeWatcher(),

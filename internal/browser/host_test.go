@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -120,7 +119,7 @@ func hostTestStartBridge(t *testing.T, b *Bridge) (string, func()) {
 	t.Helper()
 	var srv ipc.Server
 	b.Register(&srv)
-	path := filepath.Join(t.TempDir(), "fazai.sock")
+	path := testSocketPath(t)
 	if err := srv.Listen(path); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +237,7 @@ func hostTestStartFakeDaemon(t *testing.T, attachErr error) (*hostTestDaemon, st
 		}
 		return nil, nil
 	})
-	path := filepath.Join(t.TempDir(), "fazai.sock")
+	path := testSocketPath(t)
 	if err := srv.Listen(path); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +288,7 @@ func TestHostRejectsInvalidOriginAndArguments(t *testing.T) {
 	}
 	for _, bad := range badOrigins {
 		p := newHostTestPipe()
-		err := RunHost(context.Background(), bad, p.inR, p.outW, "/nonexistent.sock")
+		err := RunHost(context.Background(), bad, p.inR, p.outW, testSocketPath(t))
 		p.close()
 		if err == nil || !strings.Contains(err.Error(), "unexpected extension origin") {
 			t.Fatalf("origin %q error = %v", bad, err)
@@ -335,7 +334,7 @@ func TestHostHelloValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			err := RunHost(context.Background(), hostTestOrigin(), io.NopCloser(bytes.NewReader(tc.data)), &out, filepath.Join(t.TempDir(), "none.sock"))
+			err := RunHost(context.Background(), hostTestOrigin(), io.NopCloser(bytes.NewReader(tc.data)), &out, testSocketPath(t))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want substring %q", err, tc.want)
 			}
@@ -346,7 +345,7 @@ func TestHostHelloValidation(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	err := RunHost(context.Background(), hostTestOrigin(), io.NopCloser(bytes.NewReader(goodFrame)), &out, filepath.Join(t.TempDir(), "none.sock"))
+	err := RunHost(context.Background(), hostTestOrigin(), io.NopCloser(bytes.NewReader(goodFrame)), &out, testSocketPath(t))
 	if err == nil || !strings.Contains(err.Error(), "connect to fazai daemon") {
 		t.Fatalf("dial failure error = %v", err)
 	}
@@ -956,8 +955,9 @@ func TestHostCancellationClosesBlockingStdio(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		done := make(chan error, 1)
+		socket := testSocketPath(t)
 		go func() {
-			done <- RunHost(ctx, hostTestOrigin(), reader, writer, "/nonexistent.sock")
+			done <- RunHost(ctx, hostTestOrigin(), reader, writer, socket)
 		}()
 		hostTestWaitChannel(t, reader.started, "host read to start")
 		cancel()
@@ -1105,8 +1105,9 @@ func TestHostNonClosableFiniteStreams(t *testing.T) {
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	var out bytes.Buffer
+	socket := testSocketPath(t)
 	go func() {
-		done <- RunHost(ctx, hostTestOrigin(), bytes.NewReader(goodHello), &out, filepath.Join(t.TempDir(), "none.sock"))
+		done <- RunHost(ctx, hostTestOrigin(), bytes.NewReader(goodHello), &out, socket)
 	}()
 	err := hostTestWait(t, done, time.Second)
 	if err == nil || !strings.Contains(err.Error(), "connect to fazai daemon") {
@@ -1117,7 +1118,7 @@ func TestHostNonClosableFiniteStreams(t *testing.T) {
 	}
 
 	badHello := framingTestRawFrame([]byte(`{"type":"hello","version":2}`))
-	if err := RunHost(context.Background(), hostTestOrigin(), bytes.NewReader(badHello), &out, filepath.Join(t.TempDir(), "none.sock")); err == nil {
+	if err := RunHost(context.Background(), hostTestOrigin(), bytes.NewReader(badHello), &out, testSocketPath(t)); err == nil {
 		t.Fatal("invalid hello accepted on non-closable stream")
 	}
 }
@@ -1334,7 +1335,8 @@ func TestHostWriteHelperPollCutoff(t *testing.T) {
 }
 
 func TestHostIPCCallTimeoutClosesBlockedConnection(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "stall.sock")
+	path := testSocketPath(t)
+	makePrivateSocketDir(t, path)
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)

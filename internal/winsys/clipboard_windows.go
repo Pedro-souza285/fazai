@@ -1,6 +1,7 @@
 package winsys
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -50,6 +51,12 @@ func ReadClipboardText(timeout time.Duration, max int) (text string, dropped int
 // invalid UTF-8 or over MaxClipboardWriteBytes is refused before the clipboard is touched.
 func WriteClipboardText(timeout time.Duration, text string) error {
 	return writeClipboard(win32Clipboard{}, timeout, text)
+}
+
+// WriteClipboardTextContext is WriteClipboardText that gives up, leaving the clipboard untouched,
+// when ctx ends before the clipboard is emptied. Once emptied, the new text is always set.
+func WriteClipboardTextContext(ctx context.Context, timeout time.Duration, text string) error {
+	return writeClipboardContext(ctx, win32Clipboard{}, timeout, text)
 }
 
 // win32Clipboard is the real clipboardOS.

@@ -17,10 +17,11 @@ import (
 	"time"
 )
 
-// The fake Codex app-server is this test binary re-executed through a shell wrapper. It speaks
+// The fake Codex app-server is this test binary re-executed through writeFakeAgent (a shell
+// wrapper on Unix, a copy of the test .exe with a test-only env sidecar on Windows). It speaks
 // only the versionless newline JSON protocol used by app-server, never touches the network and
-// never reads the auth symlink. init runs before TestMain, so no shared fake harness file needs
-// to change for this backend.
+// never reads the user's auth file. TestMain calls maybeRunFakeCodex once the fake's environment
+// is in place.
 const (
 	fakeCodexScenarioEnv = "FAZAI_FAKE_CODEX"
 	fakeCodexRecordEnv   = "FAZAI_FAKE_CODEX_REC"
@@ -36,7 +37,9 @@ const (
 		"unless `[features].multi_agent_v2` is enabled."
 )
 
-func init() {
+// maybeRunFakeCodex runs the fake and exits when this process was started as fake Codex, and
+// returns otherwise.
+func maybeRunFakeCodex() {
 	if scenario := os.Getenv(fakeCodexScenarioEnv); scenario != "" {
 		if len(os.Args) == 2 && os.Args[1] == "--version" {
 			os.Exit(runFakeCodexVersion(scenario))
@@ -83,17 +86,12 @@ func fakeCodexUserAgent(version string) string {
 
 func newFakeCodex(t *testing.T, scenario string) (exe, rec string) {
 	t.Helper()
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	rec = filepath.Join(dir, "codex-record.jsonl")
-	exe = filepath.Join(dir, "codex")
-	script := fmt.Sprintf("#!/bin/sh\n%s=%s %s=%s exec %s \"$@\"\n", fakeCodexScenarioEnv, shellQuote(scenario), fakeCodexRecordEnv, shellQuote(rec), shellQuote(self))
-	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	exe = writeFakeAgent(t, dir, "codex", []string{
+		fakeCodexScenarioEnv + "=" + scenario,
+		fakeCodexRecordEnv + "=" + rec,
+	})
 	return exe, rec
 }
 
@@ -504,7 +502,8 @@ func fakeCodexHandleThreadStart(scenario, cwd string, params map[string]any) map
 	thread := fakeCodexThreadObject(cwd, effective, threadVersion)
 	threadCwd := cwd
 	if scenario == "wrongcwd" {
-		threadCwd = "/tmp/not-the-private-cwd"
+		// A sibling of the private cwd: absolute on every platform, so only the mismatch counts.
+		threadCwd = filepath.Join(filepath.Dir(cwd), "not-the-private-cwd")
 		thread["cwd"] = threadCwd
 	}
 	switch scenario {

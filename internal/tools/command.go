@@ -20,7 +20,6 @@ const (
 	maxCommandLen         = 8 << 10  // bytes of the command line
 	maxOutputPerStream    = 32 << 10 // bytes kept of each of stdout and stderr
 	helperTimeout         = 15 * time.Second
-	defaultPath           = "/usr/local/bin:/usr/bin:/bin"
 )
 
 // Cmd is one process to run. Argv[0] is looked up in PATH; nothing here ever goes through a
@@ -221,6 +220,17 @@ var envAllowPrefix = []string{"LC_"}
 // envSecretish names are dropped even if an allowlisted prefix would admit them.
 var envSecretish = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY", "CAPABILITY", "FAZAI", "ANTHROPIC", "CLAUDE"}
 
+// platformAllow is platformEnvAllow keyed like envKey.
+var platformAllow = func() map[string]bool {
+	m := make(map[string]bool, len(platformEnvAllow))
+	for _, k := range platformEnvAllow {
+		m[envKey(k)] = true
+	}
+	return m
+}()
+
+// envAllowed matches k by envKey: exactly on POSIX, case-insensitively on Windows, where "Path"
+// is PATH and "github_token" must be refused like GITHUB_TOKEN.
 func envAllowed(k string) bool {
 	u := strings.ToUpper(k)
 	for _, s := range envSecretish {
@@ -228,18 +238,21 @@ func envAllowed(k string) bool {
 			return false
 		}
 	}
-	if envAllow[k] {
+	key := envKey(k)
+	if envAllow[key] || platformAllow[key] {
 		return true
 	}
 	for _, p := range envAllowPrefix {
-		if strings.HasPrefix(k, p) {
+		if strings.HasPrefix(key, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// sanitizeEnv keeps the allowlisted KEY=VALUE entries in order and guarantees a PATH.
+// sanitizeEnv keeps the allowlisted KEY=VALUE entries in order and guarantees a PATH. On Windows
+// a variable given more than once, in any case ("Path" and "PATH"), keeps only its last value
+// (dedupEnv), so the PATH a program is resolved in is the PATH it runs with.
 func sanitizeEnv(environ []string) []string {
 	out := make([]string, 0, len(environ)+1)
 	hasPath := false
@@ -248,13 +261,16 @@ func sanitizeEnv(environ []string) []string {
 		if !ok || k == "" || !envAllowed(k) {
 			continue
 		}
-		if k == "PATH" {
+		if envKey(k) == "PATH" {
 			hasPath = true
 		}
 		out = append(out, kv)
 	}
+	out = dedupEnv(out)
 	if !hasPath {
-		out = append(out, "PATH="+defaultPath)
+		if p := fallbackPath(); p != "" {
+			out = append(out, "PATH="+p)
+		}
 	}
 	return out
 }
@@ -262,10 +278,9 @@ func sanitizeEnv(environ []string) []string {
 func runCommandDef() *toolDef {
 	return &toolDef{
 		name: "run_command",
-		desc: "Run a shell command with /bin/sh -c and return its exit code, stdout and stderr (each truncated past 32 KiB). " +
+		desc: "Run a shell command with " + shellName + " and return its exit code, stdout and stderr (each truncated past 32 KiB). " +
 			"The user is always asked to approve the exact command first. Use it only when no other tool can do the job; " +
-			"it runs in the user's home directory and is killed, with the processes it started in its process group, after timeout_seconds " +
-			"(default 30, at most 300); background jobs in that same process group do not outlive it. To open an app or URL use launch_app or open_url instead.",
+			commandScope + " To open an app or URL use launch_app or open_url instead.",
 		args: append([]argSpec{
 			{name: "command", typ: "string", required: true, desc: "The shell command line, exactly as it should run"},
 			{name: "timeout_seconds", typ: "integer", desc: "Kill the command after this many seconds (1 to 300, default 30)"},
@@ -280,6 +295,15 @@ func runCommandDef() *toolDef {
 				return Prepared{}, fmt.Errorf("tools: run_command: command is longer than %d bytes", maxCommandLen)
 			case !utf8.ValidString(cmdline) || strings.ContainsRune(cmdline, 0):
 				return Prepared{}, errors.New("tools: run_command: command must be valid text without NUL bytes")
+			}
+			if err := checkShellLine(cmdline); err != nil {
+				return Prepared{}, fmt.Errorf("tools: run_command: %w", err)
+			}
+			// The shell is resolved now: a line that could not run is refused before it is shown
+			// for approval, and Run starts exactly this argv.
+			argv, err := shellArgv(cmdline)
+			if err != nil {
+				return Prepared{}, fmt.Errorf("tools: run_command: %w", err)
 			}
 			timeout := defaultCommandTimeout
 			if _, ok := args["timeout_seconds"]; ok {
@@ -306,7 +330,7 @@ func runCommandDef() *toolDef {
 				if err := r.verifyTarget(ctx, ground{gen: gen}); err != nil {
 					return mcp.CallResult{}, err
 				}
-				c := Cmd{Argv: []string{"/bin/sh", "-c", cmdline}, Dir: dir, Env: r.cmdEnv(),
+				c := Cmd{Argv: append([]string(nil), argv...), Dir: dir, Env: r.cmdEnv(),
 					MaxOutput: maxOutputPerStream, ReapGroup: true}
 				res, timedOut, err := r.execute(ctx, c, timeout)
 				if err != nil {

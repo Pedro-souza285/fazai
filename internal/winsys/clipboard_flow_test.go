@@ -1,6 +1,7 @@
 package winsys
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -34,6 +35,10 @@ type fakeClipboard struct {
 	threadIn int
 
 	failOwner, failOpen, failEmpty, failSet, failAlloc, failClose, failSize, failLock, failCopy, failData bool
+
+	// onSleep, onOpened and onEmpty run inside sleep, a successful open and empty: a test cancels
+	// from there.
+	onSleep, onOpened, onEmpty func()
 }
 
 func newFake() *fakeClipboard {
@@ -59,8 +64,13 @@ func (f *fakeClipboard) lockThread() func() {
 	f.threadIn++
 	return func() { f.log("unlockThread"); f.threadIn-- }
 }
-func (f *fakeClipboard) now() time.Time        { return f.clock }
-func (f *fakeClipboard) sleep(d time.Duration) { f.clock = f.clock.Add(d) }
+func (f *fakeClipboard) now() time.Time { return f.clock }
+func (f *fakeClipboard) sleep(d time.Duration) {
+	f.clock = f.clock.Add(d)
+	if f.onSleep != nil {
+		f.onSleep()
+	}
+}
 
 func (f *fakeClipboard) newOwner() (uintptr, func(), error) {
 	f.log("newOwner")
@@ -85,6 +95,9 @@ func (f *fakeClipboard) open(owner uintptr) (bool, error) {
 		return false, nil
 	}
 	f.opened, f.openOwner = true, owner
+	if f.onOpened != nil {
+		f.onOpened()
+	}
 	return true, nil
 }
 
@@ -99,6 +112,9 @@ func (f *fakeClipboard) close() error {
 
 func (f *fakeClipboard) empty() error {
 	f.log("empty")
+	if f.onEmpty != nil {
+		f.onEmpty()
+	}
 	if f.failEmpty {
 		return errFake
 	}
@@ -475,4 +491,91 @@ func TestReadClipboardEmpty(t *testing.T) {
 	if _, _, err := readClipboard(newFake(), time.Second, -1); err == nil {
 		t.Fatal("negative limit accepted")
 	}
+}
+
+// A write canceled while another program holds the clipboard must give up without touching it:
+// after a takeover the user's clipboard must not change behind their back.
+func TestWriteClipboardCanceledWhileBusyKeepsContent(t *testing.T) {
+	f := newFake()
+	f.setText("previous")
+	prev := f.content
+	f.busyOpens = 1 << 30
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.onSleep = func() {
+		cancel()
+		f.busyOpens = 0 // the clipboard frees up right after the cancel
+	}
+	err := writeClipboardContext(ctx, f, time.Second, "new")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if f.content != prev || slices.Contains(f.calls, "empty") || slices.Contains(f.calls, "setData") {
+		t.Fatalf("clipboard changed after the cancel: %v", f.calls)
+	}
+	if l := f.leaked(); len(l) != 0 {
+		t.Fatalf("leaked %v: %v", l, f.calls)
+	}
+	if !slices.Contains(f.calls, "destroyOwner") {
+		t.Fatalf("owner window not destroyed: %v", f.calls)
+	}
+	f.balanced(t)
+}
+
+func TestWriteClipboardCanceledBeforeStartTouchesNothing(t *testing.T) {
+	f := newFake()
+	f.setText("previous")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := writeClipboardContext(ctx, f, time.Second, "new"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("touched the clipboard: %v", f.calls)
+	}
+}
+
+// Once the clipboard is emptied the write finishes: stopping between EmptyClipboard and
+// SetClipboardData would lose the old content and not set the new one.
+func TestWriteClipboardCanceledAfterEmptyFinishes(t *testing.T) {
+	f := newFake()
+	f.setText("previous")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.onEmpty = cancel
+	if err := writeClipboardContext(ctx, f, time.Second, "new"); err != nil {
+		t.Fatalf("got %v, want the started transfer to finish", err)
+	}
+	if got := f.blocks[f.content]; !slices.Equal(got, append(utf16.Encode([]rune("new")), 0)) {
+		t.Fatalf("clipboard holds %x: %v", got, f.calls)
+	}
+	if l := f.leaked(); len(l) != 0 {
+		t.Fatalf("leaked %v", l)
+	}
+	f.balanced(t)
+}
+
+// A cancel that lands just after the clipboard opened still stops before EmptyClipboard: the
+// clipboard is closed again with its content intact.
+func TestWriteClipboardCanceledAfterOpenKeepsContent(t *testing.T) {
+	f := newFake()
+	f.setText("previous")
+	prev := f.content
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.onOpened = cancel
+	err := writeClipboardContext(ctx, f, time.Second, "new")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if f.content != prev || slices.Contains(f.calls, "empty") || slices.Contains(f.calls, "setData") {
+		t.Fatalf("clipboard changed after the cancel: %v", f.calls)
+	}
+	if !slices.Contains(f.calls, "close") || !slices.Contains(f.calls, "destroyOwner") {
+		t.Fatalf("clipboard or owner left behind: %v", f.calls)
+	}
+	if l := f.leaked(); len(l) != 0 {
+		t.Fatalf("leaked %v: %v", l, f.calls)
+	}
+	f.balanced(t)
 }

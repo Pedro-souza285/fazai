@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -730,6 +731,10 @@ func TestCodexStrictConfigLateDrainAtDeadline(t *testing.T) {
 func TestLiveCodexStrictConfig(t *testing.T) {
 	if os.Getenv(liveCodexStrictConfigEnv) != "1" {
 		t.Skip("set FAZAI_LIVE_CODEX=1 to run the installed-Codex strict-config probe")
+	}
+	if runtime.GOOS == "windows" {
+		// The MCP wrapper is a /bin/sh script; Windows has no sh to run it.
+		t.Skip("the strict-config probe's MCP wrapper is a sh script; not supported on Windows")
 	}
 	productionTools := requireLiveCodexProductionTools(t)
 	mcpExe, markers := newLiveCodexStrictMCPWrapper(t)

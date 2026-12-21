@@ -1,3 +1,7 @@
+//go:build !windows
+
+// POSIX paths, symlinked logins and XDG homes; the Windows behavior has its own tests.
+
 package health
 
 import (
