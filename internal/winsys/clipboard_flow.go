@@ -1,6 +1,7 @@
 package winsys
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -53,13 +54,17 @@ type clipboardOS interface {
 }
 
 // withClipboard opens the clipboard for owner on a locked OS thread, retrying until timeout, runs
-// fn and closes it on every path.
-func withClipboard(c clipboardOS, timeout time.Duration, owner uintptr, fn func() error) error {
+// fn and closes it on every path. It stops retrying with ctx.Err() when ctx ends: the clipboard is
+// then never opened.
+func withClipboard(ctx context.Context, c clipboardOS, timeout time.Duration, owner uintptr, fn func() error) error {
 	if timeout < 0 {
 		return fmt.Errorf("clipboard timeout %s is negative", timeout)
 	}
 	deadline := c.now().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ok, err := c.open(owner)
 		if err != nil {
 			return fmt.Errorf("open clipboard: %w", err)
@@ -87,7 +92,7 @@ func readClipboard(c clipboardOS, timeout time.Duration, max int) (string, int64
 	unlock := c.lockThread()
 	defer unlock()
 	d := newBoundedText(max)
-	err := withClipboard(c, timeout, 0, func() error {
+	err := withClipboard(context.Background(), c, timeout, 0, func() error {
 		if ok, err := c.available(cfUnicodeText); err != nil {
 			return fmt.Errorf("read clipboard: %w", err)
 		} else if !ok {
@@ -144,10 +149,20 @@ func readGlobal(c clipboardOS, h uintptr, d *boundedText) error {
 	return nil
 }
 
-// writeClipboard replaces the clipboard with text; empty text empties it. The memory is prepared
-// before the clipboard is opened, so the clipboard is emptied only when there is data to set,
-// and it is freed on every path where the system did not take it.
+// writeClipboard is writeClipboardContext that is never canceled.
 func writeClipboard(c clipboardOS, timeout time.Duration, text string) error {
+	return writeClipboardContext(context.Background(), c, timeout, text)
+}
+
+// writeClipboardContext replaces the clipboard with text; empty text empties it. The memory is
+// prepared before the clipboard is opened, so the clipboard is emptied only when there is data to
+// set, and it is freed on every path where the system did not take it. When ctx ends before the
+// clipboard is emptied it returns ctx.Err() and leaves the clipboard as it was; once emptied, the
+// transfer finishes, since stopping there would lose the old text without setting the new one.
+func writeClipboardContext(ctx context.Context, c clipboardOS, timeout time.Duration, text string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	units, err := encodeClipboardText(text)
 	if err != nil {
 		return fmt.Errorf("write clipboard: %w", err)
@@ -179,7 +194,10 @@ func writeClipboard(c clipboardOS, timeout time.Duration, text string) error {
 	}
 	// Destroyed after the clipboard closes: deferred before withClipboard returns.
 	defer destroy()
-	return withClipboard(c, timeout, owner, func() error {
+	return withClipboard(ctx, c, timeout, owner, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.empty(); err != nil {
 			return fmt.Errorf("write clipboard: empty: %w", err)
 		}
