@@ -3,6 +3,8 @@ package ipc
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -230,11 +232,23 @@ func TestCheckPeerSameProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	if err := checkPeer(server.(*net.UnixConn)); err != nil {
-		t.Fatalf("server side: %v", err)
+	getpid := os.Getpid()
+	if getpid <= 0 || uint64(getpid) > math.MaxUint32 {
+		t.Fatalf("os.Getpid() = %d does not fit a Windows process id", getpid)
 	}
-	if err := checkPeer(client.(*net.UnixConn)); err != nil {
-		t.Fatalf("client side: %v", err)
+	self := uint32(getpid)
+	for _, end := range []struct {
+		name string
+		conn *net.UnixConn
+	}{{"server", server.(*net.UnixConn)}, {"client", client.(*net.UnixConn)}} {
+		pid, err := peerPID(end.conn)
+		if err != nil || pid != self {
+			t.Errorf("%s side: peer pid %d %v, want %d; raw replies: %s", end.name, pid, err, self, rawPIDReplies(end.conn))
+			continue
+		}
+		if err := checkPeer(end.conn); err != nil {
+			t.Errorf("%s side: %v", end.name, err)
+		}
 	}
 	_ = server.Close()
 	if samePeer(server.(*net.UnixConn)) {
@@ -280,4 +294,21 @@ func closeOnSuccess(ln net.Listener, err error) {
 	if err == nil && ln != nil {
 		_ = ln.Close()
 	}
+}
+
+// rawPIDReplies describes two raw SIO_AF_UNIX_GETPEERPID calls over opposite sentinels, so a
+// native failure shows what this Windows build actually writes and counts.
+func rawPIDReplies(c *net.UnixConn) string {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err.Error()
+	}
+	var b strings.Builder
+	for _, fill := range []byte{0x00, 0xff} {
+		out := [4]byte{fill, fill, fill, fill}
+		n := uint32(0xdead)
+		err := getPeerPID(raw, &out, &n)
+		fmt.Fprintf(&b, "[fill %#02x: out % x, n %d, err %v] ", fill, out, n, err)
+	}
+	return b.String()
 }

@@ -45,16 +45,35 @@ func isDriveLetter(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
-// decodePeerPID reads the reply of SIO_AF_UNIX_GETPEERPID: exactly one little-endian ULONG.
-// A failed ioctl, a short or long reply and pid 0 (the idle process, never a client) all fail.
-func decodePeerPID(out []byte, n uint32, ioErr error) (uint32, error) {
-	if ioErr != nil {
-		return 0, fmt.Errorf("ipc: read peer pid: %w", ioErr)
+// readPeerPID asks for the peer's pid twice and trusts only bytes proven written. Windows
+// Server 2025 answers SIO_AF_UNIX_GETPEERPID with success, the pid in the buffer and a byte count
+// of 0, so the count alone cannot prove the reply. The second buffer starts as the bitwise
+// complement of the first reply, so any byte the second call leaves unwritten differs from the
+// first reply; identical replies mean the second call wrote all four bytes. Each count must be
+// 0 or 4 (never partial), neither call may fail, and pid 0 (the idle process) is refused.
+func readPeerPID(read func(out *[4]byte, n *uint32) error) (uint32, error) {
+	var first, second [4]byte
+	var n uint32
+	if err := read(&first, &n); err != nil {
+		return 0, fmt.Errorf("ipc: read peer pid: %w", err)
 	}
-	if len(out) != 4 || n != 4 {
+	if n != 0 && n != 4 {
 		return 0, fmt.Errorf("ipc: peer pid reply is %d bytes, want 4", n)
 	}
-	pid := binary.LittleEndian.Uint32(out)
+	for i, b := range first {
+		second[i] = ^b
+	}
+	n = 0
+	if err := read(&second, &n); err != nil {
+		return 0, fmt.Errorf("ipc: read peer pid: %w", err)
+	}
+	if n != 0 && n != 4 {
+		return 0, fmt.Errorf("ipc: peer pid reply is %d bytes, want 4", n)
+	}
+	if first != second {
+		return 0, errors.New("ipc: peer pid reply was not fully written")
+	}
+	pid := binary.LittleEndian.Uint32(first[:])
 	if pid == 0 {
 		return 0, errors.New("ipc: peer pid is 0")
 	}

@@ -58,40 +58,6 @@ func TestCheckWindowsSocketPath(t *testing.T) {
 	}
 }
 
-func TestDecodePeerPID(t *testing.T) {
-	ok := []byte{0x34, 0x12, 0, 0}
-	if pid, err := decodePeerPID(ok, 4, nil); err != nil || pid != 0x1234 {
-		t.Fatalf("got %d %v", pid, err)
-	}
-	if pid, err := decodePeerPID([]byte{0xff, 0xff, 0xff, 0xff}, 4, nil); err != nil || pid != 0xffffffff {
-		t.Fatalf("high pid: %d %v", pid, err)
-	}
-	ioErr := errors.New("WSAEOPNOTSUPP")
-	for _, tc := range []struct {
-		name string
-		out  []byte
-		n    uint32
-		err  error
-	}{
-		{"ioctl error", ok, 4, ioErr},
-		{"nothing written", ok, 0, nil},
-		{"short reply", ok, 2, nil},
-		{"long reply", ok, 8, nil},
-		{"short buffer", ok[:3], 4, nil},
-		{"long buffer", append(ok[:4:4], 0), 4, nil},
-		{"pid zero", []byte{0, 0, 0, 0}, 4, nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if pid, err := decodePeerPID(tc.out, tc.n, tc.err); err == nil || pid != 0 {
-				t.Fatalf("must fail closed: %d %v", pid, err)
-			}
-		})
-	}
-	if _, err := decodePeerPID(ok, 4, ioErr); !errors.Is(err, ioErr) {
-		t.Fatalf("ioctl error not wrapped: %v", err)
-	}
-}
-
 func TestMatchPeer(t *testing.T) {
 	const me = "S-1-5-21-1-2-3-1001"
 	const accepted = uint64(134_000_000_000_000_000) // a FILETIME in 2025
@@ -136,5 +102,89 @@ func TestMatchPeer(t *testing.T) {
 				t.Fatalf("got %v, want a refusal with %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// pidCall is what one fake SIO_AF_UNIX_GETPEERPID call does: write bytes into the buffer at
+// offset at (nil writes nothing), report count n, and return err.
+type pidCall struct {
+	write []byte
+	at    int
+	n     uint32
+	err   error
+}
+
+func fakePIDReads(t *testing.T, calls ...pidCall) (func(*[4]byte, *uint32) error, *int) {
+	made := 0
+	return func(out *[4]byte, n *uint32) error {
+		if made >= len(calls) {
+			made++
+			t.Errorf("unexpected call %d", made)
+			return errors.New("unexpected call")
+		}
+		c := calls[made]
+		made++
+		copy(out[c.at:], c.write)
+		*n = c.n
+		return c.err
+	}, &made
+}
+
+// Windows Server 2025 answers SIO_AF_UNIX_GETPEERPID with success, the pid in the buffer and a
+// byte count of 0. Only bytes proven written may be trusted: two calls over complementary
+// sentinels must agree.
+func TestReadPeerPID(t *testing.T) {
+	pid := []byte{0x34, 0x12, 0, 0}
+	other := []byte{0x35, 0x12, 0, 0}
+	mixed := []byte{0xff, 0x00, 0xff, 0x00} // bytes equal to either sentinel still prove written
+	ioErr := errors.New("WSAEOPNOTSUPP")
+	for _, tc := range []struct {
+		name  string
+		calls []pidCall
+		want  uint32
+	}{
+		{"count 0 full write", []pidCall{{write: pid}, {write: pid}}, 0x1234},
+		{"count 4", []pidCall{{write: pid, n: 4}, {write: pid, n: 4}}, 0x1234},
+		{"counts 0 then 4", []pidCall{{write: pid}, {write: pid, n: 4}}, 0x1234},
+		{"sentinel valued bytes", []pidCall{{write: mixed}, {write: mixed}}, 0x00ff00ff},
+		{"no write", []pidCall{{}, {}}, 0},
+		{"no write count 4", []pidCall{{n: 4}, {n: 4}}, 0},
+		{"low half written", []pidCall{{write: pid[:2]}, {write: pid[:2]}}, 0},
+		{"high half written", []pidCall{{write: pid[2:], at: 2}, {write: pid[2:], at: 2}}, 0},
+		{"three bytes written", []pidCall{{write: pid[:3], n: 4}, {write: pid[:3], n: 4}}, 0},
+		{"partial count", []pidCall{{write: pid, n: 2}, {write: pid, n: 2}}, 0},
+		{"long count", []pidCall{{write: pid, n: 8}, {write: pid, n: 8}}, 0},
+		{"second count partial", []pidCall{{write: pid}, {write: pid, n: 3}}, 0},
+		// The second fill is the complement of the first reply, so a second call that writes
+		// only the high zero bytes, or only the low half, leaves bytes that cannot match.
+		{"second writes only high zeros", []pidCall{{write: pid}, {write: pid[2:], at: 2}}, 0},
+		{"second writes only low half", []pidCall{{write: pid}, {write: pid[:2]}}, 0},
+		{"second writes nothing", []pidCall{{write: pid}, {}}, 0},
+		{"pids differ", []pidCall{{write: pid}, {write: other}}, 0},
+		{"pids differ count 4", []pidCall{{write: pid, n: 4}, {write: other, n: 4}}, 0},
+		{"first call fails", []pidCall{{write: pid, err: ioErr}, {write: pid}}, 0},
+		{"second call fails", []pidCall{{write: pid}, {write: pid, err: ioErr}}, 0},
+		{"pid zero", []pidCall{{write: []byte{0, 0, 0, 0}}, {write: []byte{0, 0, 0, 0}}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read, made := fakePIDReads(t, tc.calls...)
+			got, err := readPeerPID(read)
+			if tc.want != 0 {
+				if err != nil || got != tc.want {
+					t.Fatalf("got %#x %v, want %#x", got, err, tc.want)
+				}
+				if *made != 2 {
+					t.Fatalf("%d calls, want 2", *made)
+				}
+				return
+			}
+			if err == nil || got != 0 {
+				t.Fatalf("must fail closed: %#x %v", got, err)
+			}
+		})
+	}
+	read, _ := fakePIDReads(t, pidCall{write: pid, err: ioErr}, pidCall{write: pid})
+	if _, err := readPeerPID(read); !errors.Is(err, ioErr) {
+		t.Fatalf("ioctl error not wrapped: %v", err)
 	}
 }

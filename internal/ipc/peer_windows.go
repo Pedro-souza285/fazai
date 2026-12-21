@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -187,23 +188,33 @@ func checkPeer(c *net.UnixConn) error {
 	// connected, since the connection was already accepted.
 	var accepted windows.Filetime
 	windows.GetSystemTimePreciseAsFileTime(&accepted)
-	raw, err := c.SyscallConn()
-	if err != nil {
-		return err
-	}
-	var out [4]byte
-	var n uint32
-	var ioErr error
-	if err := raw.Control(func(fd uintptr) {
-		ioErr = windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0, &out[0], uint32(len(out)), &n, nil, 0)
-	}); err != nil {
-		return err
-	}
-	pid, err := decodePeerPID(out[:], n, ioErr)
+	pid, err := peerPID(c)
 	if err != nil {
 		return err
 	}
 	return matchPeer(pid, filetimeTicks(accepted), selfSID, processIdentity)
+}
+
+// peerPID asks the socket for its peer's process id; readPeerPID judges the replies.
+func peerPID(c *net.UnixConn) (uint32, error) {
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	return readPeerPID(func(out *[4]byte, n *uint32) error {
+		return getPeerPID(raw, out, n)
+	})
+}
+
+// getPeerPID is one SIO_AF_UNIX_GETPEERPID call into out, its byte count in n.
+func getPeerPID(raw syscall.RawConn, out *[4]byte, n *uint32) error {
+	var ioErr error
+	if err := raw.Control(func(fd uintptr) {
+		ioErr = windows.WSAIoctl(windows.Handle(fd), sioAFUnixGetPeerPID, nil, 0, &out[0], uint32(len(out)), n, nil, 0)
+	}); err != nil {
+		return err
+	}
+	return ioErr
 }
 
 func filetimeTicks(ft windows.Filetime) uint64 {
