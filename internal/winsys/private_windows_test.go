@@ -3,6 +3,7 @@ package winsys
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -552,6 +553,26 @@ func TestReadFileNoFollow(t *testing.T) {
 	}
 }
 
+// aceShape describes a DACL for test logs without leaking account SIDs: each ACE's type, flags
+// and mask, with its SID shown only as "user", "SY", "BA" or "other".
+func aceShape(v securityView, user string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "protected=%v present=%v %d ACEs", v.Protected, v.DACLPresent, len(v.ACEs))
+	for _, e := range v.ACEs {
+		who := "other"
+		switch {
+		case strings.EqualFold(e.SID, sidLocalSystem):
+			who = "SY"
+		case strings.EqualFold(e.SID, sidAdministrators):
+			who = "BA"
+		case strings.EqualFold(e.SID, user):
+			who = "user"
+		}
+		fmt.Fprintf(&b, " [type=%#x flags=%#x mask=%#x %s]", e.Type, e.Flags, e.Mask, who)
+	}
+	return b.String()
+}
+
 // replaceFixture makes target with content in a fresh directory that is private and user-only
 // with inheritable ACEs, as the profile folder of a CLI's credentials is, so the target's DACL is
 // inherited and private whatever the machine's temp folder allows.
@@ -742,14 +763,45 @@ func TestReplaceFileKeepACLConflicts(t *testing.T) {
 		assertNoTemp(t, dir)
 	})
 	t.Run("DACL changed", func(t *testing.T) {
+		// The change must grant a trusted SID distinct from the user: adding SYSTEM when the
+		// test runs as SYSTEM is folded into the existing grant and changes nothing.
+		other := sidLocalSystem
+		if strings.EqualFold(user, sidLocalSystem) {
+			other = sidAdministrators
+		}
 		dir, target := replaceFixture(t, "old")
 		setDACL(t, target, "D:P(A;;FA;;;"+user+")")
+		before := securityOf(t, target)
+		t.Logf("before: %s", aceShape(before, user))
+
+		// Diagnostic only: the previous fixture's change (SY added for the user), on a scratch
+		// file, shows whether it was normalized away for this token.
+		scratch := filepath.Join(dir, "scratch")
+		if err := os.WriteFile(scratch, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setDACL(t, scratch, "D:P(A;;FA;;;"+user+")(A;;FA;;;SY)")
+		old := securityOf(t, scratch)
+		t.Logf("previous fixture change: %s, identical to before: %v", aceShape(old, user), sameDACL(old, before))
+		if err := os.Remove(scratch); err != nil {
+			t.Fatal(err)
+		}
+
+		var changed securityView
 		err := ReplaceFileKeepACL(target, []byte("new"), 1<<10, func([]byte) error {
-			setDACL(t, target, "D:P(A;;FA;;;"+user+")(A;;FA;;;SY)")
+			setDACL(t, target, "D:P(A;;FA;;;"+user+")(A;;FA;;;"+other+")")
+			changed = securityOf(t, target)
 			return nil
 		})
+		t.Logf("changed: %s", aceShape(changed, user))
+		if sameDACL(changed, before) || len(changed.ACEs) != 2 {
+			t.Fatalf("the fixture change left the DACL as it was: %s", aceShape(changed, user))
+		}
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("ReplaceFileKeepACL = %v, want ErrConflict", err)
+		}
+		if after := securityOf(t, target); !sameDACL(after, changed) {
+			t.Errorf("DACL after the conflict = %s, want the concurrent change %s", aceShape(after, user), aceShape(changed, user))
 		}
 		assertContent(t, target, "old")
 		assertNoTemp(t, dir)
