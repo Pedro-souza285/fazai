@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tools
 
 import (
@@ -275,7 +277,7 @@ func TestExecRunnerPreCanceled(t *testing.T) {
 	if _, err := (execRunner{}).Run(ctx, sh(dir, "touch "+marker)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
 	}
-	if _, err := os.Stat(marker); err == nil {
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the command ran although the context was already canceled")
 	}
 }
