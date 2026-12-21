@@ -337,6 +337,16 @@ func (r *Registry) passThrough(ctx context.Context, fn func() error) error {
 	return r.deps.Overlay.PassThrough(ctx, fn)
 }
 
+// keyboardInput runs a keyboard action. On Windows it takes the same barrier as pointer actions:
+// fazai's tray callbacks are suppressed only while PassThrough runs, and injected keys could
+// otherwise trigger them. Elsewhere keys go straight to the focused window, with no barrier.
+func (r *Registry) keyboardInput(ctx context.Context, windows bool, fn func() error) error {
+	if !windows {
+		return fn()
+	}
+	return r.passThrough(ctx, fn)
+}
+
 func (r *Registry) showOverlay() bool {
 	return r.deps.ShowOverlay == nil || r.deps.ShowOverlay()
 }
