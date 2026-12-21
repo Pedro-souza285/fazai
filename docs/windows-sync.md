@@ -8,7 +8,7 @@ each platform adds only its own files. This page is the routine for changes goin
 | Kind | How to recognise it | Who it affects |
 |---|---|---|
 | Shared | no build constraint | both platforms; tests run on both |
-| Linux only | `//go:build !windows`, `_linux.go`, cgo (GTK, layer shell), or a Linux-only package such as `wl/wire`, `desktop/wayland`, `desktop/niri`, `desktop/atspi` | Linux |
+| Linux only | `//go:build !windows` (often in a `_unix.go` file), `_linux.go`, cgo (GTK, layer shell), or a Linux-only package such as `wl/wire`, `desktop/wayland`, `desktop/niri`, `desktop/atspi` | Linux |
 | Windows only | `//go:build windows` or `_windows.go`, such as the native files of `ui/winhud` | Windows |
 
 `ui/winhud` mixes both kinds: its scene and raster files are portable and tested on both
@@ -23,7 +23,7 @@ counterpart, `sync-upstream.ps1` names it as a hint (its `$counterparts` table):
 - `make check` includes `cross`: `GOOS=windows CGO_ENABLED=0 go vet ./...`. A Linux contributor
   who changes a shared signature finds out on their own machine that Windows no longer compiles,
   without a Windows toolchain. It only compiles and vets: no Windows test runs there.
-- CI has a `windows` job (`windows-latest`, `CGO_ENABLED=0`): gofmt, `go vet`, `go test`, and a
+- CI has a `windows` job (`windows-latest`, `CGO_ENABLED=0`). It runs the script tests, gofmt, `go vet`, `go test`, and a
   release build that must not embed local paths (`scripts/windows/build.ps1 -Check`).
 - The Linux job is unchanged: `make check` in the Arch container.
 
