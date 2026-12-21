@@ -1834,16 +1834,26 @@ func requireLiveOpenCodeProductionRegistry(t *testing.T, code string) *toolregis
 	if screenshot == nil {
 		t.Fatal("production tool registry does not contain screenshot")
 	}
-	var schema struct {
-		Type                 string                     `json:"type"`
-		Properties           map[string]json.RawMessage `json:"properties"`
-		AdditionalProperties bool                       `json:"additionalProperties"`
-	}
+	var schema map[string]json.RawMessage
 	if err := json.Unmarshal(screenshot.InputSchema, &schema); err != nil {
 		t.Fatal(err)
 	}
-	if schema.Type != "object" || schema.AdditionalProperties || len(schema.Properties) != 1 || schema.Properties["output"] == nil {
-		t.Fatal("production screenshot schema is not the expected optional-output object")
+	// Exactly these three keys, so there is no "required" list and every argument is optional.
+	if len(schema) != 3 || string(schema["type"]) != `"object"` || string(schema["additionalProperties"]) != "false" {
+		t.Fatal("production screenshot schema is not a closed object with only optional arguments")
+	}
+	var properties map[string]map[string]string
+	if err := json.Unmarshal(schema["properties"], &properties); err != nil {
+		t.Fatalf("production screenshot schema properties: %v", err)
+	}
+	want := map[string]string{"output": "string", "x": "number", "y": "number", "width": "number", "height": "number"}
+	if len(properties) != len(want) {
+		t.Fatalf("production screenshot schema has %d arguments, want %d", len(properties), len(want))
+	}
+	for name, typ := range want {
+		if got := properties[name]; len(got) != 2 || got["type"] != typ || got["description"] == "" {
+			t.Fatalf("production screenshot argument %q = %v, want a described %s", name, got, typ)
+		}
 	}
 	return registry
 }
@@ -1980,6 +1990,7 @@ func TestOpenCodeImageFakeProxy(t *testing.T) {
 			json.RawMessage(`[]`),
 			json.RawMessage(`{"output":"wrong"}`),
 			json.RawMessage(`{"output":null}`),
+			json.RawMessage(`{"x":0,"y":0,"width":64,"height":64}`), // a valid zoom, but not the probe's canonical call
 			json.RawMessage(`{"payload":"` + payload + `"}`),
 		} {
 			t.Run(fmt.Sprint(i), func(t *testing.T) {
