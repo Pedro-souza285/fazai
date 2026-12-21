@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,6 +68,13 @@ func runHelperRole(role string) int {
 		return 0
 	case "sleep":
 		time.Sleep(helperLife)
+		return 0
+	case "cwd":
+		wd, err := os.Getwd()
+		if err != nil {
+			return 9
+		}
+		fmt.Print(wd)
 		return 0
 	case "spawn-wait", "spawn-exit":
 		// Start one idle descendant that inherits our stdout and stderr, record its pid in
@@ -191,18 +199,37 @@ func exitedWithin(t *testing.T, h windows.Handle, d time.Duration) bool {
 	return ev == windows.WAIT_OBJECT_0
 }
 
-// runAsync starts Run in the background and returns its outcome channel.
 type runOutcome struct {
 	res CmdResult
 	err error
 }
 
-func runAsync(ctx context.Context, c Cmd) <-chan runOutcome {
+// runAsync starts the real Run in the background and returns its outcome channel.
+func runAsync(t *testing.T, ctx context.Context, c Cmd) <-chan runOutcome {
+	t.Helper()
+	return runAsyncWith(t, ctx, func(ctx context.Context) (CmdResult, error) { return execRunner{}.Run(ctx, c) })
+}
+
+// runAsyncWith starts run in the background. Whatever the test does, even a Fatal, cleanup
+// cancels the run and waits, bounded, for it to return: no run outlives its test.
+func runAsyncWith(t *testing.T, ctx context.Context, run func(context.Context) (CmdResult, error)) <-chan runOutcome {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan runOutcome, 1)
+	finished := make(chan struct{})
 	go func() {
-		res, err := execRunner{}.Run(ctx, c)
+		defer close(finished)
+		res, err := run(ctx)
 		done <- runOutcome{res, err}
 	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-finished:
+		case <-time.After(15 * time.Second):
+			t.Errorf("a background Run did not return within 15s of its cancel")
+		}
+	})
 	return done
 }
 
@@ -460,7 +487,7 @@ func TestWindowsTimeoutEndsTheDescendants(t *testing.T) {
 	defer cancel()
 	c := helperCmd(t, dir, "spawn-wait", pidFile)
 	c.ReapGroup = true
-	done := runAsync(ctx, c)
+	done := runAsync(t, ctx, c)
 	h := openDescendant(t, pidFile)
 	o := await(t, done)
 	if !errors.Is(o.err, context.DeadlineExceeded) || o.res.ExitCode != -1 {
@@ -479,7 +506,7 @@ func TestWindowsCancelEndsTheDescendants(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	ctx, cancel := context.WithCancel(winCtx(t))
 	defer cancel()
-	done := runAsync(ctx, helperCmd(t, dir, "spawn-wait", pidFile))
+	done := runAsync(t, ctx, helperCmd(t, dir, "spawn-wait", pidFile))
 	h := openDescendant(t, pidFile)
 	cancel()
 	o := await(t, done)
@@ -497,7 +524,7 @@ func TestWindowsReapGroupEndsLeftovers(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	c := helperCmd(t, dir, "spawn-exit", pidFile)
 	c.ReapGroup = true
-	done := runAsync(winCtx(t), c)
+	done := runAsync(t, winCtx(t), c)
 	h := openDescendant(t, pidFile)
 	start := time.Now()
 	release(t, pidFile)
@@ -518,7 +545,7 @@ func TestWindowsReapGroupEndsLeftovers(t *testing.T) {
 func TestWindowsContainedJobLeavesNoOrphan(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
-	done := runAsync(winCtx(t), helperCmd(t, dir, "spawn-exit", pidFile))
+	done := runAsync(t, winCtx(t), helperCmd(t, dir, "spawn-exit", pidFile))
 	h := openDescendant(t, pidFile)
 	release(t, pidFile)
 	o := await(t, done)
@@ -536,7 +563,7 @@ func TestWindowsDetachedLeavesTheLaunchedProgram(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	c := helperCmd(t, dir, "spawn-exit", pidFile)
 	c.Detached = true
-	done := runAsync(winCtx(t), c)
+	done := runAsync(t, winCtx(t), c)
 	h := openDescendant(t, pidFile)
 	start := time.Now()
 	release(t, pidFile)
@@ -560,7 +587,7 @@ func TestWindowsDetachedCancelEndsTheJob(t *testing.T) {
 	defer cancel()
 	c := helperCmd(t, dir, "spawn-wait", pidFile)
 	c.Detached = true
-	done := runAsync(ctx, c)
+	done := runAsync(t, ctx, c)
 	h := openDescendant(t, pidFile)
 	cancel()
 	if o := await(t, done); !errors.Is(o.err, context.Canceled) {
@@ -655,5 +682,193 @@ func TestWindowsRunCommandRealTimeout(t *testing.T) {
 	}
 	if !exitedWithin(t, h, 5*time.Second) {
 		t.Fatal("the descendant outlived the timeout")
+	}
+}
+
+// The helper runs in Cmd.Dir, and so do the descendants it starts: they are what holds a working
+// directory open after TerminateJobObject returns.
+func TestWindowsHelperInheritsTheWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	res, err := RunProcess(winCtx(t), helperCmd(t, dir, "cwd"))
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("exit %d err %v stderr %q", res.ExitCode, err, res.Stderr)
+	}
+	want, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.Stat(string(res.Stdout))
+	if err != nil || !os.SameFile(want, got) {
+		t.Fatalf("helper ran in %q, want %q (%v)", res.Stdout, dir, err)
+	}
+}
+
+// cwdRun is a command whose descendant idles in a working directory of its own; the pid file
+// lives elsewhere, so that directory holds nothing of the test's.
+func cwdRun(t *testing.T, role string) (c Cmd, dir, pidFile string) {
+	t.Helper()
+	dir, err := os.MkdirTemp(t.TempDir(), "cwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile = filepath.Join(t.TempDir(), "pid")
+	return helperCmd(t, dir, role, pidFile), dir, pidFile
+}
+
+// Once Run returns, nothing of a managed command still runs in its working directory: the caller
+// removes it at once, with no wait or retry. TerminateJobObject alone is asynchronous, so this
+// needs the drain before the job is closed.
+func TestWindowsExitLetsTheCallerRemoveTheDirectoryAtOnce(t *testing.T) {
+	for _, reap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reap=%v", reap), func(t *testing.T) {
+			c, dir, pidFile := cwdRun(t, "spawn-exit")
+			c.ReapGroup = reap
+			done := runAsync(t, winCtx(t), c)
+			h := openDescendant(t, pidFile)
+			release(t, pidFile)
+			if o := await(t, done); o.err != nil || o.res.ExitCode != 0 {
+				t.Fatalf("result %+v err %v", o.res, o.err)
+			}
+			if err := os.Remove(dir); err != nil {
+				t.Fatalf("remove the working directory right after Run: %v", err)
+			}
+			if !exitedWithin(t, h, 0) {
+				t.Fatal("the descendant was still running when Run returned")
+			}
+		})
+	}
+}
+
+// A cancel ends a Contained command and an explicitly terminated Detached one completely before
+// Run returns, so their working directory can be removed at once too.
+func TestWindowsCancelLetsTheCallerRemoveTheDirectoryAtOnce(t *testing.T) {
+	for _, detached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("detached=%v", detached), func(t *testing.T) {
+			c, dir, pidFile := cwdRun(t, "spawn-wait")
+			c.Detached = detached
+			ctx, cancel := context.WithCancel(winCtx(t))
+			defer cancel()
+			done := runAsync(t, ctx, c)
+			h := openDescendant(t, pidFile)
+			cancel()
+			if o := await(t, done); !errors.Is(o.err, context.Canceled) {
+				t.Fatalf("err %v, want Canceled", o.err)
+			}
+			if err := os.Remove(dir); err != nil {
+				t.Fatalf("remove the working directory right after a cancel: %v", err)
+			}
+			if !exitedWithin(t, h, 0) {
+				t.Fatal("the descendant was still running when Run returned")
+			}
+		})
+	}
+}
+
+// countingDrain returns a jobDrain that counts its calls and answers with fn, or with the real
+// drain when fn is nil. The count is atomic: Run calls it on its own goroutine.
+func countingDrain(fn jobDrain) (jobDrain, *atomic.Int32) {
+	if fn == nil {
+		fn = drainJob
+	}
+	calls := new(atomic.Int32)
+	return func(p *winsys.Process) (bool, error) {
+		calls.Add(1)
+		return fn(p)
+	}, calls
+}
+
+// runWith runs c through runProcessWithDrain, in the background.
+func runWith(t *testing.T, ctx context.Context, c Cmd, drain jobDrain) <-chan runOutcome {
+	t.Helper()
+	return runAsyncWith(t, ctx, func(ctx context.Context) (CmdResult, error) {
+		if err := ctx.Err(); err != nil {
+			return CmdResult{}, err
+		}
+		return runProcessWithDrain(ctx, c, drain)
+	})
+}
+
+// Contained jobs are always drained, a Detached one only when it was terminated: the program a
+// detached helper launched is retained, and its job is never drained or terminated.
+func TestWindowsDrainOnlyWhereTheJobIsEnded(t *testing.T) {
+	drain, calls := countingDrain(nil)
+	if o := await(t, runWith(t, winCtx(t), helperCmd(t, t.TempDir(), "exit3"), drain)); o.err != nil || calls.Load() != 1 {
+		t.Fatalf("contained: err %v, %d drains", o.err, calls.Load())
+	}
+
+	drain, calls = countingDrain(nil)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	c := helperCmd(t, dir, "spawn-exit", pidFile)
+	c.Detached = true
+	done := runWith(t, winCtx(t), c, drain)
+	h := openDescendant(t, pidFile)
+	release(t, pidFile)
+	if o := await(t, done); o.err != nil || o.res.ExitCode != 0 {
+		t.Fatalf("detached: result %+v err %v", o.res, o.err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("a detached command that exited was drained %d times", n)
+	}
+	if exitedWithin(t, h, 500*time.Millisecond) {
+		t.Fatal("the detached helper's program was ended")
+	}
+
+	drain, calls = countingDrain(nil)
+	dir = t.TempDir()
+	pidFile = filepath.Join(dir, "pid")
+	ctx, cancel := context.WithCancel(winCtx(t))
+	defer cancel()
+	c = helperCmd(t, dir, "spawn-wait", pidFile)
+	c.Detached = true
+	done = runWith(t, ctx, c, drain)
+	h = openDescendant(t, pidFile)
+	cancel()
+	if o := await(t, done); !errors.Is(o.err, context.Canceled) || calls.Load() != 1 {
+		t.Fatalf("detached cancel: err %v, %d drains", o.err, calls.Load())
+	}
+	if !exitedWithin(t, h, 0) {
+		t.Fatal("a terminated detached job still ran a process after Run returned")
+	}
+}
+
+// A job that cannot be seen empty, or whose termination failed, is never reported as stopped:
+// it is a GroupKillError, also joined with a cancel, and Run still returns with the output.
+func TestWindowsDrainFailureIsAGroupKillError(t *testing.T) {
+	termErr := errors.New("terminate job: access denied")
+	for _, tc := range []struct {
+		name    string
+		drained bool
+		err     error
+		want    error
+	}{
+		{"not drained", false, nil, winsys.ErrJobNotDrained},
+		{"timed out", false, fmt.Errorf("%w: 1 still running after 2s", winsys.ErrJobNotDrained), winsys.ErrJobNotDrained},
+		{"terminate failed", true, termErr, termErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drain, calls := countingDrain(func(*winsys.Process) (bool, error) { return tc.drained, tc.err })
+			o := await(t, runWith(t, winCtx(t), helperCmd(t, t.TempDir(), "exit3"), drain))
+			var ke *GroupKillError
+			if !errors.As(o.err, &ke) || !errors.Is(o.err, tc.want) || calls.Load() != 1 {
+				t.Fatalf("err %v (%d drains), want a GroupKillError with %v", o.err, calls.Load(), tc.want)
+			}
+			if string(o.res.Stdout) != "out" {
+				t.Fatalf("output lost: %q", o.res.Stdout)
+			}
+
+			// Joined with a cancel: both are kept.
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "pid")
+			ctx, cancel := context.WithCancel(winCtx(t))
+			defer cancel()
+			done := runWith(t, ctx, helperCmd(t, dir, "spawn-wait", pidFile), drain)
+			openDescendant(t, pidFile)
+			cancel()
+			o = await(t, done)
+			if !errors.Is(o.err, context.Canceled) || !errors.As(o.err, &ke) || !errors.Is(o.err, tc.want) {
+				t.Fatalf("cancel: err %v, want Canceled joined with a GroupKillError", o.err)
+			}
+		})
 	}
 }
