@@ -75,6 +75,18 @@ func procStat(pid int) (start string, zombie, ok bool) {
 	return f[19], f[0] == "Z" || f[0] == "X", true
 }
 
+// wantPrivateDir fails the test unless path is a real directory only its owner can use.
+func wantPrivateDir(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("%s is %v, want a directory private to its owner", path, info.Mode())
+	}
+}
+
 // procAlive reports whether the recorded process (pid with that start time) is still running: a
 // gone or zombie process, or a pid since reused by another process, is not.
 func procAlive(pid int, start string) bool {

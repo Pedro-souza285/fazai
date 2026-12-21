@@ -182,7 +182,11 @@ func TestDaemonCheckerUsesSelectedAgentProbe(t *testing.T) {
 
 // A conversation asked over IPC reaches the history dir, and the next core lists it.
 func TestBuildCoreHistoryRestartThroughIPC(t *testing.T) {
-	dirs := config.Dirs{Config: t.TempDir(), State: t.TempDir()}
+	// Fresh children of the temp dir, not the temp dir itself: the store creates them private to
+	// this user, as it does its default dirs. An existing t.TempDir keeps the inherited ACL of the
+	// system temp folder on Windows, which the store rightly refuses.
+	root := t.TempDir()
+	dirs := config.Dirs{Config: filepath.Join(root, "config"), State: filepath.Join(root, "state")}
 	withStore := func(d *coreDeps, _ string) {
 		st, err := config.New(dirs)
 		if err != nil {
@@ -201,6 +205,8 @@ func TestBuildCoreHistoryRestartThroughIPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantPrivateDir(t, dirs.State)
+	wantPrivateDir(t, st.HistoryDir())
 	cv, err := st.LoadConversation(id)
 	if err != nil {
 		t.Fatalf("conversation not saved: %v", err)
