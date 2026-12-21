@@ -54,7 +54,11 @@ dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 mode=${1:-overlay}
 if [[ -z ${FAZAI_NIRI_BOUND:-} ]]; then
 	export FAZAI_NIRI_BOUND=1
-	exec timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
+	# A parent may start us with SIGTERM blocked (agent shells do), and the mask is inherited: then
+	# timeout, our TERM trap and dbus-run-session's stop of its dbus-daemon would never take effect,
+	# leaving private daemons behind. Unblock it for this whole tree before anything starts.
+	exec python3 -I -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT}); os.execvp(sys.argv[1], sys.argv[1:])' \
+		timeout --signal=TERM --kill-after=10s 1200s "$dir/live-niri.sh" "$@"
 fi
 usage="usage: live-niri.sh [overlay|window|pointer|tray]"
 case "$mode" in
