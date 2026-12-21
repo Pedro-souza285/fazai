@@ -412,10 +412,12 @@ func (s *Session) waitLoop(outR *os.File) {
 		s.fail(fmt.Errorf("wait for Claude to exit: %w", werr))
 	}
 	exitErr := s.cmd.Wait()
-	// A Contained job ends whatever is still in it once released: failing to release it may
-	// leave descendants running, like a failed group kill.
-	if err := s.group.release(); err != nil {
-		s.recordKillErr(&tools.GroupKillError{Err: err})
+	// Releasing waits for the group to be seen empty (Windows: the job, terminated
+	// asynchronously). Failing to release may leave descendants running, like a failed group
+	// kill; not seeing it empty also keeps the private directory below.
+	drained, relErr := s.group.release()
+	if relErr != nil {
+		s.recordKillErr(&tools.GroupKillError{Err: relErr})
 	}
 
 	// A valid terminal result written just before a natural exit is still in the pipe: the
@@ -436,7 +438,7 @@ func (s *Session) waitLoop(outR *os.File) {
 		stdinErr = errors.New("Claude's input did not close after it exited")
 	}
 	outR.Close()
-	rerr := s.removeDir()
+	rerr := gatedCleanup(drained, s.removeDir)
 	s.mu.Lock()
 	s.exitErr = exitErr
 	if werr != nil {

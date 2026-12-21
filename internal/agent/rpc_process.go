@@ -30,8 +30,17 @@ var (
 const rpcEOFExitGrace = 500 * time.Millisecond
 
 // rpcLaunch describes one stdio JSON-RPC process. The adapter owns the executable, arguments,
-// environment and working directory; cleanup runs exactly once, after the process is reaped or
-// immediately when startup fails. Child stderr is discarded, never stored or surfaced.
+// environment and working directory; cleanup runs at most once, after the process is reaped
+// and its group seen empty, or immediately when startup fails. Child stderr is discarded, never
+// stored or surfaced.
+//
+// The one exception: when the group could not be seen empty after the reap (Windows: the job
+// still counted processes when winsys Job.Drain gave up, or counting them failed), cleanup
+// never runs. Its private tree (working directory, a copied Codex auth.json not yet written
+// back) may still be in use, so it is left in place and Close and later errors report
+// errCleanupRefused. Only OpenCode's startup stale-session cleaner removes such a tree later;
+// a kept Codex tree stays until removed by hand, and a rotated Codex login in it is not
+// written back. A failed Terminate or Close of a job that was seen empty does not stop cleanup.
 type rpcLaunch struct {
 	exe     string
 	args    []string
@@ -156,7 +165,9 @@ func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup fu
 		writeSem:   make(chan struct{}, 1),
 	}
 	startErr := func(err error) (*rpcProcess, error) {
-		if cerr := p.runCleanup(); cerr != nil {
+		// Nothing of the agent's ever ran (winsys.Start reaps what it created), so cleanup is
+		// not gated here.
+		if cerr := p.runCleanup(true); cerr != nil {
 			return nil, errors.Join(err, cerr)
 		}
 		return nil, err
@@ -341,12 +352,12 @@ func (p *rpcProcess) closedErr() error {
 	return &rpcClosedError{cause: cause}
 }
 
-func (p *rpcProcess) runCleanup() error {
+// runCleanup runs the adapter's cleanup the first time it is called, and only if drained (see
+// rpcLaunch); a refusal consumes it too, so a later call never cleans up a tree that may still
+// be in use. It returns the recorded cleanup error.
+func (p *rpcProcess) runCleanup(drained bool) error {
 	p.cleanupOnce.Do(func() {
-		if p.cleanup == nil {
-			return
-		}
-		if err := p.cleanup(); err != nil {
+		if err := gatedCleanup(drained, p.cleanup); err != nil {
 			p.mu.Lock()
 			p.cleanupErr = fmt.Errorf("clean up agent process: %w", err)
 			p.mu.Unlock()
@@ -379,10 +390,12 @@ func (p *rpcProcess) waitLoop(outR *os.File) {
 		p.fail(fmt.Errorf("wait for agent process to exit: %w", werr))
 	}
 	exitErr := p.cmd.Wait()
-	// A Contained job ends whatever is still in it once released: failing to release it may
-	// leave descendants running, like a failed group kill.
-	if err := p.group.release(); err != nil {
-		p.recordKillErr(&tools.GroupKillError{Err: err})
+	// Releasing waits for the group to be seen empty (Windows: the job, terminated
+	// asynchronously). Failing to release may leave descendants running, like a failed group
+	// kill; not seeing it empty also refuses the adapter's cleanup below.
+	drained, relErr := p.group.release()
+	if relErr != nil {
+		p.recordKillErr(&tools.GroupKillError{Err: relErr})
 	}
 
 	// Final messages written just before a natural exit are still in the pipe: the reader
@@ -402,7 +415,7 @@ func (p *rpcProcess) waitLoop(outR *os.File) {
 		p.recordKillErr(errors.New("agent process input did not close after it exited"))
 	}
 	outR.Close()
-	p.runCleanup()
+	p.runCleanup(drained)
 	p.mu.Lock()
 	p.exitErr = exitErr
 	if werr != nil {

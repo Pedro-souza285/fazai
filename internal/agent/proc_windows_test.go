@@ -195,11 +195,14 @@ func TestProcWindowsJobEndsDescendants(t *testing.T) {
 		if processGone(child) {
 			t.Fatal("the idle child ended on its own")
 		}
+		cwd := readRecord(t, rec).Cwd
+		requireLiveWorkDir(t, cwd)
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		waitGone(t, readRecord(t, rec).PID)
-		waitGone(t, child)
+		// Done waits for the job to be seen empty before cleanup: by now every process is
+		// gone and the private directory it worked in is removed.
+		requireJobCleanedUp(t, rec, child, cwd)
 	})
 	t.Run("lifetime cancel", func(t *testing.T) {
 		exe, rec := newFake(t, "mcpchild")
@@ -214,11 +217,44 @@ func TestProcWindowsJobEndsDescendants(t *testing.T) {
 		}
 		t.Cleanup(func() { s.Close() })
 		child := readChildPID(t, rec)
+		cwd := readRecord(t, rec).Cwd
+		requireLiveWorkDir(t, cwd)
 		cancel()
 		waitDone(t, s)
-		waitGone(t, readRecord(t, rec).PID)
-		waitGone(t, child)
+		requireJobCleanedUp(t, rec, child, cwd)
+		if err := s.Close(); err != nil {
+			t.Fatalf("Close after the lifetime ended = %v", err)
+		}
 	})
+}
+
+// requireLiveWorkDir checks the fake's recorded working directory before the session ends, so
+// the removal checked afterwards cannot pass on an empty, relative or never-created path.
+func requireLiveWorkDir(t *testing.T, cwd string) {
+	t.Helper()
+	if cwd == "" || !filepath.IsAbs(cwd) {
+		t.Fatalf("recorded working directory %q is not an absolute path", cwd)
+	}
+	st, err := os.Stat(cwd)
+	if err != nil || !st.IsDir() {
+		t.Fatalf("recorded working directory %s: stat = %v, %v; want an existing directory", cwd, st, err)
+	}
+}
+
+// requireJobCleanedUp checks the state Done promises once the session is over: the fake and its
+// child have exited (no waiting: release saw the job empty) and the private working directory
+// is gone.
+func requireJobCleanedUp(t *testing.T, rec string, child int, cwd string) {
+	t.Helper()
+	if pid := readRecord(t, rec).PID; !processGone(pid) {
+		t.Errorf("the fake claude %d is still running after Done", pid)
+	}
+	if !processGone(child) {
+		t.Errorf("the idle child %d is still running after Done", child)
+	}
+	if _, err := os.Stat(cwd); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("private working directory %s: stat = %v, want it removed", cwd, err)
+	}
 }
 
 func TestProcWindowsPrivateDirRemovedOnStartFailure(t *testing.T) {

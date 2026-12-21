@@ -66,13 +66,23 @@ func (g *procGroup) abandon(cmd *exec.Cmd, _ error) {
 	}
 }
 
-// release closes the job after cmd.Wait reaped the leader. A Contained job ends whatever is
-// still in it, so an error here means descendants may be running.
-func (g *procGroup) release() error {
-	if err := g.proc.Close(); err != nil {
-		return fmt.Errorf("release the job of agent process %d: %w", g.pid, err)
+// release runs once, after cmd.Wait reaped the leader and before any private file is cleaned
+// up. TerminateJobObject only starts ending processes, so release waits (winsys Job.Drain,
+// bounded) to see the job empty through the handle it still holds, terminating once more if
+// anything is left, and only then closes the job; the job's kill-on-close stays a backstop when
+// it never empties. drained reports whether the job was seen empty: only then may callers
+// delete or rewrite files its processes used. A Terminate or Close error after zero was seen is
+// still returned, with drained true.
+func (g *procGroup) release() (drained bool, err error) {
+	drained, err = g.proc.Job().Drain()
+	// The job is read above and never again: Close is the last use of its handle.
+	if cerr := g.proc.Close(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("close job: %w", cerr))
 	}
-	return nil
+	if err != nil {
+		err = fmt.Errorf("release the job of agent process %d: %w", g.pid, err)
+	}
+	return drained, err
 }
 
 // kill terminates the job: the leader and every process it started.

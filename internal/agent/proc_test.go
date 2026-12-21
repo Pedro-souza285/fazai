@@ -850,6 +850,9 @@ func TestProcNonReadingChildIsCancelledAndReaped(t *testing.T) {
 	t.Run("blocked send", func(t *testing.T) {
 		// 2 MiB cannot fit in the pipe and nobody reads it: the write blocks.
 		s, rec := startSession(t, "sleeper", nil)
+		// The sleeper writes its record at startup and then never speaks: wait for it before
+		// ending anything, or the kill can land before the fake ever ran.
+		pid := readRecord(t, rec).PID
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		start := time.Now()
@@ -865,12 +868,15 @@ func TestProcNonReadingChildIsCancelledAndReaped(t *testing.T) {
 		default:
 			t.Fatal("Turn returned before the process was reaped")
 		}
-		waitGone(t, readRecord(t, rec).PID)
+		waitGone(t, pid)
 	})
 	t.Run("unanswered interrupt", func(t *testing.T) {
 		// The message fits the pipe, but the child never answers the interrupt: the whole
 		// InterruptTimeout (300 ms here) counts from the cancel.
 		s, rec := startSession(t, "sleeper", nil)
+		// The sleeper writes its record at startup and then never speaks: wait for it before
+		// ending anything, or the kill can land before the fake ever ran.
+		pid := readRecord(t, rec).PID
 		ctx, cancel := context.WithCancel(context.Background())
 		var cancelAt atomic.Int64
 		go func() {
@@ -888,10 +894,13 @@ func TestProcNonReadingChildIsCancelledAndReaped(t *testing.T) {
 		if !s.Spent() {
 			t.Fatal("not spent")
 		}
-		waitGone(t, readRecord(t, rec).PID)
+		waitGone(t, pid)
 	})
 	t.Run("close", func(t *testing.T) {
 		s, rec := startSession(t, "sleeper", nil)
+		// The sleeper writes its record at startup and then never speaks: wait for it before
+		// ending anything, or the kill can land before the fake ever ran.
+		pid := readRecord(t, rec).PID
 		start := time.Now()
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
@@ -899,7 +908,7 @@ func TestProcNonReadingChildIsCancelledAndReaped(t *testing.T) {
 		if d := time.Since(start); d > 5*time.Second {
 			t.Fatalf("Close took %v", d)
 		}
-		waitGone(t, readRecord(t, rec).PID)
+		waitGone(t, pid)
 	})
 }
 

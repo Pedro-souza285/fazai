@@ -417,3 +417,61 @@ func TestRPCWindowsStartupRefusalsCleanUp(t *testing.T) {
 		})
 	}
 }
+
+func TestRPCWindowsCleanupAfterDescendantsGone(t *testing.T) {
+	// The straggler inherits the agent's working directory, so the adapter's cleanup can only
+	// remove it once the job is empty: release must have seen that before cleanup runs.
+	for _, tc := range []struct {
+		name     string
+		scenario string
+		end      func(t *testing.T, p *rpcProcess)
+	}{
+		{"close", "stragglersleep", func(t *testing.T, p *rpcProcess) {
+			if err := p.Close(); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+		}},
+		{"natural exit", "straggler", func(t *testing.T, p *rpcProcess) {
+			waitRPCDone(t, p, drainTimeout)
+			if err := p.Close(); err != nil {
+				t.Fatalf("Close = %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := filepath.Join(t.TempDir(), "work")
+			if err := os.Mkdir(work, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var cleanups atomic.Int32
+			var cleanupErr atomic.Value
+			p, _ := startRPCTest(t, context.Background(), tc.scenario, func(l *rpcLaunch) {
+				l.cwd = work
+				l.cleanup = func() error {
+					cleanups.Add(1)
+					err := os.Remove(work)
+					if err != nil {
+						cleanupErr.Store(err)
+					}
+					return err
+				}
+			})
+			pid := rpcStragglerPID(t, p)
+			leader := p.cmd.Process.Pid
+			tc.end(t, p)
+			if got := cleanups.Load(); got != 1 {
+				t.Fatalf("cleanup ran %d times", got)
+			}
+			if err, _ := cleanupErr.Load().(error); err != nil {
+				t.Fatalf("cleanup could not remove the working directory: %v", err)
+			}
+			if _, err := os.Stat(work); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("working directory: stat = %v, want it removed", err)
+			}
+			// Done implies the job was seen empty: no waiting here.
+			if !processGone(leader) || !processGone(pid) {
+				t.Fatalf("leader gone %v, straggler gone %v after Done; want both", processGone(leader), processGone(pid))
+			}
+		})
+	}
+}
