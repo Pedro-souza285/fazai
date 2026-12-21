@@ -1,13 +1,11 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"math"
 	"runtime"
 	"strings"
@@ -24,25 +22,61 @@ func screenshotDef() *toolDef {
 		name: "screenshot",
 		desc: "Take a screenshot of one output (monitor) and see what is on it. Returns an image " +
 			"plus an inventory of every output. Pointer tools (click, drag, scroll, move) take " +
-			"coordinates as pixels in the returned image: (0,0) is its top-left corner.",
+			"coordinates as pixels in the returned image, with (0,0) at its top-left corner. " +
+			"For a closer look, pass x, y, width and height as a box in pixels of that output's last " +
+			"screenshot. The box comes back at up to native resolution and is never enlarged. It must " +
+			"cover at least 16 native pixels on each side. Pointer coordinates then refer to the " +
+			"zoomed image until the next screenshot of that output.",
 		args: []argSpec{
-			{name: "output", typ: "string", desc: "Output name to capture (see the inventory); default: the focused output"},
+			{name: "output", typ: "string", desc: "Output name to capture, as listed in the inventory. Defaults to the focused output, or for a zoom to the output of the last screenshot."},
+			{name: "x", typ: "number", desc: "Zoom box left edge in pixels of the output's last screenshot. Give x, y, width and height together."},
+			{name: "y", typ: "number", desc: "Zoom box top edge in pixels of the output's last screenshot."},
+			{name: "width", typ: "number", desc: "Zoom box width in pixels of the output's last screenshot. It must cover at least 16 native pixels."},
+			{name: "height", typ: "number", desc: "Zoom box height in pixels of the output's last screenshot. It must cover at least 16 native pixels."},
 		},
 		prepare: prepareScreenshot,
 	}
 }
 
+// zoomArgs are the screenshot arguments that together select a zoom box: all or none.
+var zoomArgs = []string{"x", "y", "width", "height"}
+
+// minZoomPixels is the smallest zoom side in native captured pixels: a smaller crop is too few
+// pixels to read anything from, so it is refused rather than widened.
+const minZoomPixels = 16
+
 func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Prepared, error) {
 	want := argStr(args, "output")
 	gen := r.generation()
+	var zoom *zoomBox
+	switch n := countArgs(args, zoomArgs); n {
+	case 0:
+	case len(zoomArgs):
+		z, err := r.prepareZoom(args)
+		if err != nil {
+			return Prepared{}, err
+		}
+		zoom, want, gen = &z, z.out, z.gen
+	default:
+		return Prepared{}, errors.New("tools: screenshot: a zoom needs all of x, y, width and height")
+	}
+	title := "Looking at the screen"
+	if zoom != nil {
+		title = "Looking closer"
+	}
 	return Prepared{
-		Step: core.Step{Tool: "screenshot", Title: "Looking at the screen"},
+		Step: core.Step{Tool: "screenshot", Title: title},
 		Run: func(ctx context.Context) (mcp.CallResult, error) {
 			if r.deps.Screen == nil {
 				return mcp.CallResult{}, errors.New("tools: screen is unavailable")
 			}
 			if r.generation() != gen {
 				return mcp.CallResult{}, errors.New("tools: conversation reset since this call was prepared; prepare again")
+			}
+			if zoom != nil {
+				if err := r.checkZoomBase(gen, zoom); err != nil {
+					return mcp.CallResult{}, err
+				}
 			}
 			var outs []desktop.Output
 			var cap desktop.Capture
@@ -75,27 +109,175 @@ func prepareScreenshot(r *Registry, _ context.Context, args map[string]any) (Pre
 			if err := checkCapture(outs, cap, want); err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
-			img, err := scaleDown(ctx, cap.Image, maxImageEdge)
+			if !validRGBA(cap.Image) {
+				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", errInvalidRGBA)
+			}
+			b := cap.Image.Bounds()
+			// The full image's metadata; a zoom narrows src, view and nat to its box.
+			src, view := cap.Image, cap.Output.Logical
+			nat := image.Rect(0, 0, b.Dx(), b.Dy())
+			var base uint64
+			if zoom != nil {
+				// Generation and revision again, then geometry, before any pixel is cut.
+				if err := r.checkZoomBase(gen, zoom); err != nil {
+					return mcp.CallResult{}, err
+				}
+				if src, view, err = zoom.crop(cap); err != nil {
+					return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
+				}
+				nat, base = zoom.nat, zoom.base.rev
+			}
+			sb := src.Bounds()
+			dw, dh, err := fitImage(sb.Dx(), sb.Dy(), maxImageEdge, maxImageTokens)
 			if err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
-			var buf bytes.Buffer
-			enc := png.Encoder{CompressionLevel: png.BestSpeed}
-			if err := enc.Encode(&buf, img); err != nil {
+			img, err := scaleTo(ctx, src, dw, dh)
+			if err != nil {
+				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
+			}
+			data, err := encodePNG(ctx, img)
+			if err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: encode screenshot: %w", err)
 			}
 			ib := img.Bounds()
+			text := inventory(outs, cap.Output, ib)
+			if zoom != nil {
+				text += fmt.Sprintf("This image is a zoom of output %s covering logical rect (%g,%g) %gx%g. Pointer coordinates on %s now refer to this zoomed image. Take a screenshot without a box to see the whole output again.\n",
+					cap.Output.Name, view.X, view.Y, view.W, view.H, cap.Output.Name)
+			}
+			// The whole result is built first, so the locked check in recordShot is the last step
+			// and nothing after it can fail.
+			res := mcp.CallResult{Content: []mcp.Content{
+				{Type: "text", Text: text},
+				{Type: "image", Data: base64.StdEncoding.EncodeToString(data), MimeType: "image/png"},
+			}}
 			if err := r.recordShot(ctx, gen, cap.Output.Name, shot{
-				rect: cap.Output.Logical, scale: cap.Output.Scale, w: ib.Dx(), h: ib.Dy(),
-			}); err != nil {
+				rect: view, out: cap.Output.Logical, scale: cap.Output.Scale,
+				nat: nat, nw: b.Dx(), nh: b.Dy(), w: ib.Dx(), h: ib.Dy(),
+			}, base); err != nil {
 				return mcp.CallResult{}, fmt.Errorf("tools: screenshot: %w", err)
 			}
-			return mcp.CallResult{Content: []mcp.Content{
-				{Type: "text", Text: inventory(outs, cap.Output, ib)},
-				{Type: "image", Data: base64.StdEncoding.EncodeToString(buf.Bytes()), MimeType: "image/png"},
-			}}, nil
+			return res, nil
 		},
 	}, nil
+}
+
+func countArgs(args map[string]any, keys []string) int {
+	n := 0
+	for _, k := range keys {
+		if _, ok := args[k]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// zoomBox is a validated zoom request: the output, the generation and the shot its box was drawn
+// on, and the native pixels the box covers. That shot must still be the output's latest, and
+// its geometry must still hold, when the zoom is captured.
+type zoomBox struct {
+	out  string
+	gen  uint64
+	base shot
+	nat  image.Rectangle // native pixels to cut, relative to the capture's Min
+}
+
+// prepareZoom grounds a zoom box in the last screenshot of the named output, or of the last
+// captured output. Like every pointer argument, the box must lie inside that image: it is never
+// clamped.
+func (r *Registry) prepareZoom(args map[string]any) (zoomBox, error) {
+	out, err := r.shotOutput(args)
+	if err != nil {
+		return zoomBox{}, err
+	}
+	s, gen, err := r.shotFor(out)
+	if err != nil {
+		return zoomBox{}, err
+	}
+	x, y, w, h := argFloat(args, "x"), argFloat(args, "y"), argFloat(args, "width"), argFloat(args, "height")
+	if _, err := groundRect("screenshot", s, out, x, y, w, h); err != nil {
+		return zoomBox{}, err
+	}
+	nat, err := zoomNative(s, x, y, w, h)
+	if err != nil {
+		return zoomBox{}, fmt.Errorf("tools: screenshot: %w", err)
+	}
+	return zoomBox{out: out, gen: gen, base: s, nat: nat}, nil
+}
+
+// zoomNative maps an image-pixel box of shot s to the native pixels it touches: floor of the
+// first edge, ceil of the last, inside s.nat. Rounding is monotone, so a box inside the image
+// cannot map past s.nat; the result is still checked and refused, never clamped.
+func zoomNative(s shot, x, y, w, h float64) (image.Rectangle, error) {
+	if s.w < 1 || s.h < 1 || s.nat.Empty() {
+		return image.Rectangle{}, errors.New("the last screenshot has no pixels to zoom into")
+	}
+	nw, nh := float64(s.nat.Dx()), float64(s.nat.Dy())
+	x0 := math.Floor(x * nw / float64(s.w))
+	x1 := math.Ceil((x + w) * nw / float64(s.w))
+	y0 := math.Floor(y * nh / float64(s.h))
+	y1 := math.Ceil((y + h) * nh / float64(s.h))
+	if !finiteAll(x0, x1, y0, y1) || x0 < 0 || y0 < 0 || x1 > nw || y1 > nh || x0 >= x1 || y0 >= y1 {
+		return image.Rectangle{}, fmt.Errorf("zoom box (%g, %g) %gx%g does not map inside the captured pixels", x, y, w, h)
+	}
+	// Each bound is a whole number in [0, nw] or [0, nh], both ints, so the conversions are exact.
+	rc := image.Rect(int(x0), int(y0), int(x1), int(y1)).Add(s.nat.Min)
+	if rc.Dx() < minZoomPixels || rc.Dy() < minZoomPixels {
+		return image.Rectangle{}, fmt.Errorf("zoom box covers %dx%d captured pixels; make it at least %d on each side", rc.Dx(), rc.Dy(), minZoomPixels)
+	}
+	return rc, nil
+}
+
+// checkZoomBase refuses a zoom whose generation was reset or whose base shot is no longer the
+// output's latest: its box was drawn on an image the model is no longer looking at.
+func (r *Registry) checkZoomBase(gen uint64, z *zoomBox) error {
+	r.mu.Lock()
+	reset := gen != r.gen
+	cur, ok := r.shots[z.out]
+	r.mu.Unlock()
+	if reset {
+		return errors.New("tools: conversation reset since this call was prepared; prepare again")
+	}
+	if !ok || cur.rev != z.base.rev {
+		return fmt.Errorf("tools: output %q has a newer screenshot than the one this zoom box was drawn on; zoom again on the new one", z.out)
+	}
+	return nil
+}
+
+// crop cuts the zoom's native pixels out of a fresh capture of its output and returns them with
+// the logical rectangle those pixels cover. The output's logical rectangle, scale and native
+// capture size must match the base shot, or the box no longer means the same pixels.
+func (z *zoomBox) crop(c desktop.Capture) (*image.RGBA, desktop.Rect, error) {
+	o := c.Output
+	if o.Logical != z.base.out || o.Scale != z.base.scale {
+		return nil, desktop.Rect{}, fmt.Errorf("output %q moved or rescaled since the screenshot the zoom box was drawn on; take a new screenshot", o.Name)
+	}
+	if !validRGBA(c.Image) {
+		return nil, desktop.Rect{}, errInvalidRGBA
+	}
+	b := c.Image.Bounds()
+	if b.Dx() != z.base.nw || b.Dy() != z.base.nh {
+		return nil, desktop.Rect{}, fmt.Errorf("output %q now captures %dx%d pixels, not %dx%d; take a new screenshot", o.Name, b.Dx(), b.Dy(), z.base.nw, z.base.nh)
+	}
+	if !z.nat.In(image.Rect(0, 0, b.Dx(), b.Dy())) || z.nat.Empty() {
+		return nil, desktop.Rect{}, fmt.Errorf("zoom pixels %v are outside the %dx%d capture", z.nat, b.Dx(), b.Dy())
+	}
+	sub, ok := c.Image.SubImage(z.nat.Add(b.Min)).(*image.RGBA)
+	if !ok || !validRGBA(sub) || sub.Bounds().Size() != z.nat.Size() {
+		return nil, desktop.Rect{}, errInvalidRGBA
+	}
+	// The view is exactly the native pixels cut, mapped back through the whole output.
+	// Multiplying before dividing keeps whole-pixel scales exact.
+	nw, nh := float64(b.Dx()), float64(b.Dy())
+	view := desktop.Rect{
+		X: o.Logical.X + float64(z.nat.Min.X)*o.Logical.W/nw, Y: o.Logical.Y + float64(z.nat.Min.Y)*o.Logical.H/nh,
+		W: float64(z.nat.Dx()) * o.Logical.W / nw, H: float64(z.nat.Dy()) * o.Logical.H / nh,
+	}
+	if !finiteAll(view.X, view.Y, view.W, view.H) || !(view.W > 0) || !(view.H > 0) {
+		return nil, desktop.Rect{}, fmt.Errorf("zoom of output %q has no usable logical area", o.Name)
+	}
+	return sub, view, nil
 }
 
 // checkCapture rejects a capture that is not exactly the requested output, is missing from the
