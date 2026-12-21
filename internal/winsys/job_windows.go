@@ -91,8 +91,9 @@ var (
 // Job is a Job Object: every process started in it, and every process those start, can be ended
 // together. It stands in for setpgid + kill(-pgid).
 type Job struct {
-	mu sync.Mutex
-	h  windows.Handle
+	mu      sync.Mutex
+	h       windows.Handle
+	members jobMembers // guarded by mu
 }
 
 // NewJob creates an anonymous, unnamed job. Contained jobs kill on close; neither mode allows a
@@ -111,7 +112,7 @@ func NewJob(mode JobMode) (*Job, error) {
 			return nil, fmt.Errorf("configure job object: %w", err)
 		}
 	}
-	return &Job{h: h}, nil
+	return &Job{h: h, members: newJobMembers(jobMemberOps(h))}, nil
 }
 
 func setKillOnClose(h windows.Handle) error {
@@ -129,13 +130,16 @@ func setKillOnClose(h windows.Handle) error {
 }
 
 // Terminate ends every process in the job with exit code 1. A closed job is an error: its
-// processes are no longer reachable through fazai.
+// processes are no longer reachable through fazai. It first takes a handle to each of them, so
+// Drain can wait until they have really exited; failing to is reported by Drain (or Close), never
+// a reason not to terminate. Ending the processes goes through the job alone, never through a pid.
 func (j *Job) Terminate() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.h == 0 {
 		return ErrClosed
 	}
+	j.members.capture()
 	if err := windows.TerminateJobObject(j.h, 1); err != nil {
 		return fmt.Errorf("terminate job: %w", err)
 	}
@@ -158,13 +162,18 @@ func (j *Job) accounting() (jobAccounting, error) {
 	if j.h == 0 {
 		return jobAccounting{}, ErrClosed
 	}
+	return queryAccounting(j.h)
+}
+
+// queryAccounting reads the counters of job h, which the caller keeps open.
+func queryAccounting(h windows.Handle) (jobAccounting, error) {
 	info := new(jobAccounting)
 	var pin runtime.Pinner
 	pin.Pin(info)
 	defer pin.Unpin()
 	// ABI: info is a heap JOBOBJECT_BASIC_ACCOUNTING_INFORMATION mirror (48 bytes, asserted
 	// above), pinned so the uintptr stays valid while the kernel fills it in this call.
-	err := windows.QueryInformationJobObject(j.h, windows.JobObjectBasicAccountingInformation,
+	err := windows.QueryInformationJobObject(h, windows.JobObjectBasicAccountingInformation,
 		uintptr(unsafe.Pointer(info)), uint32(unsafe.Sizeof(*info)), nil)
 	runtime.KeepAlive(info)
 	if err != nil {
@@ -174,7 +183,8 @@ func (j *Job) accounting() (jobAccounting, error) {
 }
 
 // Close releases the job. A Contained job ends every process still in it; a Detached one leaves
-// them running. Closing twice is a no-op.
+// them running. It also releases the process handles still held for Drain and returns failures
+// to take or release them that Drain did not report. Closing twice is a no-op.
 func (j *Job) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -184,9 +194,9 @@ func (j *Job) Close() error {
 	err := windows.CloseHandle(j.h)
 	j.h = 0
 	if err != nil {
-		return fmt.Errorf("close job: %w", err)
+		err = fmt.Errorf("close job: %w", err)
 	}
-	return nil
+	return errors.Join(err, j.members.releaseAll())
 }
 
 // assign puts the process behind p in the job.

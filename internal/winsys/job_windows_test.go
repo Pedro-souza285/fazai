@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,7 +69,8 @@ func readPid(t *testing.T, r *bufio.Reader) int {
 		t.Fatalf("read descendant pid: %v", err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(line))
-	if err != nil || pid <= 0 {
+	// Callers narrow it to a DWORD.
+	if err != nil || pid <= 0 || uint64(pid) > math.MaxUint32 {
 		t.Fatalf("bad descendant pid %q: %v", line, err)
 	}
 	return pid
