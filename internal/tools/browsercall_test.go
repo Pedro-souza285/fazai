@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -46,7 +47,19 @@ func startFakeBrowser(t *testing.T, handler func(method string, args json.RawMes
 	b := browser.New()
 	var srv ipc.Server
 	b.Register(&srv)
-	path := filepath.Join(t.TempDir(), "fazai.sock")
+	// A short fresh root keeps the Windows AF_UNIX path within sun_path; Listen makes run private
+	// itself and trusts root as the caller's choice, so root may inherit the temp dir's broader
+	// ACL. Registered before the bridge cleanup below, so it runs after the server has stopped.
+	root, err := os.MkdirTemp("", "fz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(root); err != nil {
+			t.Errorf("remove socket root: %v", err)
+		}
+	})
+	path := filepath.Join(root, "run", "f.sock")
 	if err := srv.Listen(path); err != nil {
 		t.Fatalf("listen: %v", err)
 	}
