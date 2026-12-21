@@ -153,12 +153,7 @@ func TestCtlYoloSerializesToggles(t *testing.T) {
 
 // ctl.yolo also works against the scripted demo controller (no orchestrator).
 func TestCtlYoloFakeController(t *testing.T) {
-	dir, err := os.MkdirTemp("", "fzyolo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "s.sock")
+	sock := testSocket(t)
 	srv := &ipc.Server{}
 	fc := fake.New()
 	registerYolo(srv, fc)
