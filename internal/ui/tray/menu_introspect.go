@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tray
 
 import "github.com/godbus/dbus/v5/introspect"
