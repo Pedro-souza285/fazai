@@ -20,20 +20,16 @@ import (
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
 
-// Stroke and fill metrics in logical px. Every shape and ring is a double stroke: a dark halo
-// under a coloured core, so it reads over both dark and light desktops. The core is a component
-// against the halo it touches and needs 3:1 whatever lies below: at haloAlpha 0.9 the halo over
-// white is #212121, 3.67:1 against the accent (0.6 left #6b6b6b, 1.2:1). The halo stays inside
-// scene.StrokePad, which the scene used to decide which outputs a shape reaches.
+// Stroke and fill metrics in logical px, see metrics.go.
 const (
-	coreWidth  = 3.0
-	haloWidth  = coreWidth + 2*style.Space2
-	haloAlpha  = 0.9
-	dimAlpha   = 0.45 // the backdrop a highlight lays outside its cut-outs
-	plateAlpha = 0.92 // label backing plate
-	dotRadius  = style.StatusDot / 2
-	dotHalo    = style.Space2
-	rectRadius = style.RadiusMD
+	coreWidth  = StrokeCore
+	haloWidth  = StrokeHalo
+	haloAlpha  = HaloAlpha
+	dimAlpha   = DimAlpha
+	plateAlpha = PlateAlpha
+	dotRadius  = DotRadius
+	dotHalo    = DotHalo
+	rectRadius = RectRadius
 )
 
 // Layer bounds. Cairo refuses images over 32767 px a side; the pixel cap bounds one layer to
