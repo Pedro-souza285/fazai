@@ -105,6 +105,15 @@ function Test-Case([string]$Name, [scriptblock]$Body) {
 function With-Binary([string]$Text) { $fbtMock.Binary = [Text.Encoding]::UTF8.GetBytes("MZ`0$Text`0end") }
 
 $startLocation = Get-Location
+# Same restore as build.ps1's: a $null passed to SetEnvironmentVariable would become "".
+function Restore-EnvValue([string]$Name, $Value) {
+    if ($null -eq $Value) {
+        if (Test-Path -LiteralPath "Env:$Name") { Remove-Item -LiteralPath "Env:$Name" }
+    }
+    else {
+        Set-Item -LiteralPath "Env:$Name" -Value $Value
+    }
+}
 $savedEnv = @{
     CGO_ENABLED = [Environment]::GetEnvironmentVariable('CGO_ENABLED')
     GOOS        = [Environment]::GetEnvironmentVariable('GOOS')
@@ -137,6 +146,23 @@ try {
         Assert-True ((BuildCalls)[0].Goos -eq 'windows') "GOOS during build: '$((BuildCalls)[0].Goos)'"
         $env:CGO_ENABLED = '1'
         $env:GOOS = 'linux'
+    }
+
+    # Before pwsh 7.5, assigning '' removes the variable, so empty values exist only from 7.5 on.
+    if ($PSVersionTable.PSVersion -ge [version]'7.5') {
+        Test-Case 'explicitly empty CGO_ENABLED and GOOS stay empty' {
+            Set-Item -LiteralPath Env:CGO_ENABLED -Value ''
+            Set-Item -LiteralPath Env:GOOS -Value ''
+            Assert-True ((Test-Path -LiteralPath Env:CGO_ENABLED) -and $env:CGO_ENABLED -eq '') 'setup: CGO_ENABLED not present and empty'
+            Assert-True ((Test-Path -LiteralPath Env:GOOS) -and $env:GOOS -eq '') 'setup: GOOS not present and empty'
+            Invoke-Build
+            Assert-True ((Test-Path -LiteralPath Env:CGO_ENABLED) -and $env:CGO_ENABLED -eq '') 'empty CGO_ENABLED not kept'
+            Assert-True ((Test-Path -LiteralPath Env:GOOS) -and $env:GOOS -eq '') 'empty GOOS not kept'
+            Assert-True ((BuildCalls)[0].Goos -eq 'windows') "GOOS during build: '$((BuildCalls)[0].Goos)'"
+            Assert-True ((BuildCalls)[0].Cgo -eq '0') "CGO_ENABLED during build: '$((BuildCalls)[0].Cgo)'"
+            $env:CGO_ENABLED = '1'
+            $env:GOOS = 'linux'
+        }
     }
 
     Test-Case 'a directory at the default output is refused before building' {
@@ -246,7 +272,7 @@ try {
 }
 finally {
     Set-Location -LiteralPath $startLocation.ProviderPath
-    foreach ($name in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $savedEnv[$name]) }
+    foreach ($name in $savedEnv.Keys) { Restore-EnvValue $name $savedEnv[$name] }
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
 }
 

@@ -27,6 +27,18 @@ $versionPattern = '^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}\z'
 # The variables this script sets for go, restored afterwards exactly as the caller had them.
 $buildEnv = [ordered]@{ GOOS = 'windows'; CGO_ENABLED = '0' }
 
+# Puts back a value saved with GetEnvironmentVariable ($null when it was absent). Not
+# [Environment]::SetEnvironmentVariable: pwsh binds a $null argument to "", which leaves the
+# variable set but empty instead of removing it. $Value is untyped for the same reason.
+function Restore-EnvValue([string]$Name, $Value) {
+    if ($null -eq $Value) {
+        if (Test-Path -LiteralPath "Env:$Name") { Remove-Item -LiteralPath "Env:$Name" }
+    }
+    else {
+        Set-Item -LiteralPath "Env:$Name" -Value $Value
+    }
+}
+
 function Resolve-OutPath([string]$Root, [bool]$Given) {
     $path = Join-Path $Root 'bin\fazai.exe'
     if ($Given) {
@@ -99,7 +111,7 @@ try {
     }
 
     foreach ($name in $buildEnv.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $buildEnv[$name])
+        Set-Item -LiteralPath "Env:$name" -Value $buildEnv[$name]
     }
     & go build -trimpath "-ldflags=-s -w -X main.version=$version" -o $outPath ./cmd/fazai
     if ($LASTEXITCODE -ne 0) { throw "go build failed (exit $LASTEXITCODE)" }
@@ -125,9 +137,9 @@ try {
     }
 }
 finally {
-    # A null value removes the variable, so one the caller never set stays unset.
+    # One the caller never set is removed again; an empty one stays empty.
     foreach ($name in $savedEnv.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $savedEnv[$name])
+        Restore-EnvValue $name $savedEnv[$name]
     }
     Pop-Location -StackName fazai-build
 }
