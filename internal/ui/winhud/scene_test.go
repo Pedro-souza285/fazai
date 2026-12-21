@@ -30,9 +30,13 @@ func (m *mono) Advance(s string, f Font) int {
 	return 7 * n
 }
 
-// compose prepares one frame without a cache, as Composer.Update does on a change.
+// compose prepares one frame without a cache, as Composer.Update does on a change. A long
+// decision shows its first page.
 func compose(v hudmodel.View, m Measurer, b Bounds) Frame {
-	return composeScene(layout.Present(v), v.State, m, b)
+	var pg pager
+	s := layout.Present(v)
+	pg.bind(v, s.HasApproval)
+	return composeScene(s, v.State, m, b, &pg)
 }
 
 var allStates = []core.State{
@@ -440,7 +444,7 @@ func TestStalePressNeverAnswers(t *testing.T) {
 	if !ok {
 		t.Fatal("no press on Allow")
 	}
-	if got, ok := f1.Resolve(press, x, y); !ok || got != (Target{Action: ActionAllow, ApprovalID: "a1"}) {
+	if got, ok := f1.Resolve(press, x, y); !ok || got != allow1.Target || got.ApprovalID != "a1" {
 		t.Fatalf("a press and release on Allow = %+v %v", got, ok)
 	}
 
@@ -645,11 +649,7 @@ func TestTakeoverWarningRidesInABusyPanel(t *testing.T) {
 		}
 	}
 	// On a short monitor it gives way before the notice.
-	limit := func(h int) int { return layout.Height(layout.Panel, 1<<20, h) }
-	h := 1080
-	for limit(h) >= f.H {
-		h--
-	}
+	h := f.H - 1
 	short := compose(v, m, Bounds{W: 1920, H: h})
 	if hasText(short, warning) || !hasText(short, "Aviso") {
 		t.Errorf("at %d high: %q", h, texts(short))

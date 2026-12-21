@@ -49,6 +49,12 @@ type loopOverlay interface {
 	inputGeneration() uint64
 	setDisplays(ds []display) error
 	setShow(on bool) error
+	// onGuard sets what must succeed before a guard may run its callback.
+	onGuard(release func() error)
+	// onScreen reports ref's surface visible with no guard; flushed answers once the compositor
+	// presented what was drawn so far.
+	onScreen(ref intent) bool
+	flushed() <-chan error
 	endTurn() error
 	tick(now time.Time) (time.Time, error)
 }
@@ -134,6 +140,7 @@ type hudLoop struct {
 	click      pressState // a completed click, acted on in settle
 	gen        uint64     // the overlay generation hover and press belong to
 	inputSince uint64     // input stamped before this predates the last guard edge
+	pages      pagingInput
 
 	dirty, placeDirty, displaysDirty bool
 
@@ -158,11 +165,12 @@ func (l *hudLoop) start(st core.Status) error {
 	if err := l.ov.setShow(l.settings.overlay); err != nil {
 		return fmt.Errorf("winhud: overlay setting: %w", err)
 	}
-	s, err := l.newSurface(rolePassive, nil)
+	s, err := l.newSurface(rolePassive, l.pageInput)
 	if err != nil {
 		return err
 	}
 	l.passive = s
+	l.startPages()
 	l.gen, l.inputSince = l.ov.inputGeneration(), l.plat.inputClock()
 	l.displaysDirty, l.dirty = true, true
 	return l.step()
@@ -247,7 +255,9 @@ func (l *hudLoop) step() error {
 	defer func() { l.inside = false }()
 	l.syncTray()
 	l.checkGuard()
+	l.collectPage()
 	l.runClick()
+	l.runPageTurn()
 	if l.displaysDirty {
 		l.displaysDirty = false
 		if err := l.reloadDisplays(); err != nil {
@@ -262,6 +272,7 @@ func (l *hudLoop) step() error {
 	if err := l.syncHover(); err != nil {
 		return err
 	}
+	l.syncPages()
 	return l.rearm()
 }
 
@@ -401,6 +412,7 @@ func (l *hudLoop) close() error {
 	if !l.armed.IsZero() {
 		errs = append(errs, l.plat.stopTimer())
 	}
+	errs = append(errs, l.closePages())
 	for _, tg := range l.targets {
 		errs = append(errs, tg.release())
 	}

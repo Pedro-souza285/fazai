@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nathabonfim59/fazai/internal/core"
-	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 )
 
@@ -50,6 +50,11 @@ func rejoin(f Frame) string {
 	return b.String()
 }
 
+// denyFits reports whether the capsule is wide enough for the Deny button.
+func denyFits(f Frame, m Measurer) bool {
+	return newButton(Target{Action: ActionDeny}, copybook.Text(copybook.HUDDeny), false, m).Box.W <= f.W-2*padX
+}
+
 func allows(f Frame) bool { _, ok := button(f, ActionAllow); return ok }
 
 func TestDecisionDetailIsExact(t *testing.T) {
@@ -89,20 +94,18 @@ func TestLongCommandWrapsWithMarkedContinuations(t *testing.T) {
 }
 
 func TestIncompleteDecisionsFailClosed(t *testing.T) {
-	huge := strings.Repeat("x", maxRunes+10)
 	cases := map[string]struct {
 		v hudmodel.View
 		m Measurer
 		b Bounds
 	}{
-		"command past the rune cap": {decisionView("Run", "", huge), &mono{}, Bounds{W: 1920, H: 100000}},
-		"title past the rune cap":   {decisionView(huge, "", "ls"), &mono{}, Bounds{W: 1920, H: 100000}},
-		"risk past the rune cap":    {decisionView("Run", huge, "ls"), &mono{}, Bounds{W: 1920, H: 100000}},
-		"too tall for the monitor":  {decisionView("Run", "", strings.Repeat("echo hi\n", 200)), &mono{}, Bounds{W: 1920, H: 1080}},
-		"short monitor":             {decisionView("Run the cleanup", "Deletes files", "rm -rf ./build\nmake"), &mono{}, Bounds{W: 1920, H: 150}},
+		"no room for the command":   {decisionView("Run the cleanup", "Deletes files", "rm -rf ./build\nmake"), &mono{}, Bounds{W: 1920, H: 110}},
+		"no room for the buttons":   {decisionView("Run", "", strings.Repeat("echo hi\n", 200)), &mono{}, Bounds{W: 100, H: 600}},
+		"line separator in command": {decisionView("Run", "", "ls\u2028rm -rf /"), &mono{}, Bounds{W: 1920, H: 1080}},
 		"undrawable cluster":        {decisionView("Run", "", "echo 𒐫"), wide{}, Bounds{W: 1920, H: 1080}},
 		"nothing to decide on":      {decisionView("", "", ""), &mono{}, Bounds{W: 1920, H: 1080}},
 		"only whitespace":           {decisionView(" \n\t", "  ", ""), &mono{}, Bounds{W: 1920, H: 1080}},
+		"only a joiner":             {decisionView("\u200d", "", ""), &mono{}, Bounds{W: 1920, H: 1080}},
 		"whitespace command":        {decisionView("", "", "   \n\t \n"), &mono{}, Bounds{W: 1920, H: 1080}},
 		"invalid byte in command":   {decisionView("Run", "", "rm \xff -rf"), &mono{}, Bounds{W: 1920, H: 1080}},
 		"bidi override in command":  {decisionView("Run", "", "ls \u202eflmx.exe"), &mono{}, Bounds{W: 1920, H: 1080}},
@@ -116,10 +119,10 @@ func TestIncompleteDecisionsFailClosed(t *testing.T) {
 		if f.Complete || allows(f) {
 			t.Errorf("%s: complete=%v, Allow offered %v", name, f.Complete, allows(f))
 		}
-		if d, ok := button(f, ActionDeny); !ok || d.Target.ApprovalID != "q" {
-			t.Errorf("%s: Deny missing: %v", name, actions(f))
+		if d, ok := button(f, ActionDeny); ok != denyFits(f, c.m) || ok && d.Target.ApprovalID != "q" {
+			t.Errorf("%s: Deny on a %d wide capsule: %v", name, f.W, actions(f))
 		}
-		if strings.Contains("nothing to decide on|only whitespace|whitespace command|joiner in command", name) {
+		if strings.Contains("nothing to decide on|only whitespace|only a joiner|whitespace command|joiner in command", name) {
 			continue
 		}
 		marked := false
@@ -142,18 +145,14 @@ func TestShortMonitorPriorities(t *testing.T) {
 		t.Fatalf("with room everything shows: %q", texts(tall))
 	}
 	// Just short of room for every row: the reply goes first, the decision stays whole.
-	limit := func(h int) int { return layout.Height(layout.Panel, 1<<20, h) }
-	h := 1080
-	for limit(h) >= tall.H {
-		h--
-	}
+	h := tall.H - 1
 	f := compose(v, m, Bounds{W: 1280, H: h})
 	checkFrame(t, "short", f, m)
 	if hasText(f, "Resposta anterior") || !hasText(f, "Aviso sobre a sessão") || !f.Complete || !allows(f) {
 		t.Errorf("at %d high: %q complete=%v", h, texts(f), f.Complete)
 	}
-	if f.H > limit(h) {
-		t.Errorf("panel %d taller than its bound %d", f.H, limit(h))
+	if f.H > h {
+		t.Errorf("panel %d taller than its bound %d", f.H, h)
 	}
 	// A paused turn keeps its reason over a notice.
 	p := hudmodel.View{Visible: true, State: core.StatePaused, Reason: "Você mexeu no mouse", Notice: "Aviso"}

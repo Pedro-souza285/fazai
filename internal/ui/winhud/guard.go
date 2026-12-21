@@ -256,6 +256,10 @@ func (o *overlay) acquire(k guardKind, s *barrier) {
 	if !o.current(k, s) {
 		return
 	}
+	if err := o.releaseForGuard(); err != nil {
+		o.finish(s, err)
+		return
+	}
 	o.held[k] = true
 	if o.menu != nil {
 		o.menu.hold(k, true)

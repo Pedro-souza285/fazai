@@ -50,17 +50,6 @@ func TestTailReadsOnlyTheEnd(t *testing.T) {
 	}
 }
 
-func TestExactLines(t *testing.T) {
-	got, whole := exactLines("a  b\r\nc\rd\n\te\tf\n\u202ex\x1b[0m\n")
-	want := []string{"a  b", "c\ufffdd", "    e   f", "\ufffdx\ufffd[0m", ""}
-	if !whole || strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("exactLines = %q whole=%v, want %q", got, whole, want)
-	}
-	if got, whole := exactLines(strings.Repeat("x", maxRunes+1)); whole || len([]rune(got[0])) != maxRunes {
-		t.Errorf("past the cap: whole=%v", whole)
-	}
-}
-
 func TestWrapLineNeverOverflows(t *testing.T) {
 	m := &mono{}
 	inputs := []string{

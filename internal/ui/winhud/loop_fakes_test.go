@@ -23,6 +23,10 @@ type loopSurface struct {
 	registered bool // with the overlay; unregistered once it let go
 	released   bool
 	presentErr error
+	keys       [pageKeys]bool  // paging shortcuts registered
+	keyErr     [pageKeys]error // refuses a registration
+	unkeyErr   error           // refuses every release
+	keyTries   int
 	log        *[]string
 }
 
@@ -128,6 +132,8 @@ type loopOverlayFake struct {
 	tickErr     error
 	ticks       int
 	registerErr error
+	release     func() error // the loop's onGuard
+	flushes     []chan error // flushes the compositor has not answered
 	log         *[]string
 }
 

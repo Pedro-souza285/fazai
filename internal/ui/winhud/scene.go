@@ -79,13 +79,19 @@ const (
 	ActionStop
 	ActionResume
 	ActionClose
+	// ActionPrevious and ActionNext turn a long decision's pages (painter.turnPage).
+	ActionPrevious
+	ActionNext
 )
 
-// Target is a button's meaning. ApprovalID is the question an Allow or Deny answers, bound
-// when the frame was composed; it is empty for every other action.
+// Target is a button's meaning. ApprovalID is the question an Allow or Deny answers or whose
+// pages Previous and Next turn, bound when the frame was composed; it is empty for every other
+// action. Serial tells apart the same button of another page, layout or question: every page
+// turn and restart gives a new one, so an earlier press never fits a later button.
 type Target struct {
 	Action     Action
 	ApprovalID string
+	Serial     uint64
 }
 
 // Text is one line, left-aligned in Box and vertically centred in it. S already fits Box.W at
@@ -137,17 +143,22 @@ type Frame struct {
 	Fills   []Fill
 	Texts   []Text
 	Buttons []Button
-	// Complete is false when a decision is on screen but could not be shown whole (a cut is
-	// marked with "…"); such a frame offers no Allow.
+	// Complete is false when a decision is on screen that cannot be shown exactly: a character
+	// is replaced or undrawable (as far as its pages were read), or there is no room for it at
+	// all. Such a frame offers no Allow.
 	Complete bool
+	// Page is the page of a decision too long for one, from 1; 0 when there is only one. A
+	// paged decision offers Allow once every page was reported on screen
+	// (painter.markPresented).
+	Page int
 }
 
 // Empty reports a hidden capsule: nothing to draw and nothing to click.
 func (f *Frame) Empty() bool { return f == nil || f.W <= 0 || f.H <= 0 }
 
 // Hit returns the button under a point in capsule pixels. Edges are half-open, so neighbouring
-// buttons never share a pixel and the gaps between them hit nothing. An answer hits only while
-// its question is the live one on this frame.
+// buttons never share a pixel and the gaps between them hit nothing. An answer or a page turn
+// hits only while its question is the live one on this frame.
 func (f *Frame) Hit(x, y int) (Target, bool) {
 	if f.Empty() {
 		return Target{}, false
@@ -157,7 +168,7 @@ func (f *Frame) Hit(x, y int) (Target, bool) {
 		if x < r.X || y < r.Y || x >= r.X+r.W || y >= r.Y+r.H {
 			continue
 		}
-		if isAnswer(b.Target.Action) && !f.Scene.Answerable(b.Target.ApprovalID) {
+		if b.Target.ApprovalID != "" && !f.Scene.Answerable(b.Target.ApprovalID) {
 			return Target{}, false
 		}
 		return b.Target, true
@@ -184,12 +195,15 @@ func (f *Frame) Answerable(id string) bool { return !f.Empty() && f.Scene.Answer
 func isAnswer(a Action) bool { return a == ActionAllow || a == ActionDeny }
 
 // Composer keeps the last frame and recomposes only when what the capsule shows or the bounds
-// change. An identical update costs one comparison: no presenting, measuring or allocating.
+// change, or a long decision's page does. An identical update costs one comparison: no
+// presenting, measuring or allocating.
 type Composer struct {
 	m      Measurer
 	key    hudmodel.View
 	bounds Bounds
 	frame  *Frame
+	pages  pager
+	stale  bool // the pager moved on from frame
 }
 
 // errNoMeasurer refuses a missing measurer: frames without one would silently hide the Yolo
@@ -208,12 +222,40 @@ func NewComposer(m Measurer) (*Composer, error) {
 // previous one. An unchanged frame is the same pointer.
 func (c *Composer) Update(v hudmodel.View, b Bounds) (*Frame, bool) {
 	k := cacheKey(v)
-	if c.frame != nil && k == c.key && b == c.bounds {
+	if c.frame != nil && !c.stale && k == c.key && b == c.bounds {
 		return c.frame, false
 	}
-	f := composeScene(layout.Present(v), v.State, c.m, b)
-	c.key, c.bounds, c.frame = k, b, &f
+	s := layout.Present(v)
+	c.pages.bind(v, s.HasApproval)
+	f := composeScene(s, v.State, c.m, b, &c.pages)
+	c.key, c.bounds, c.frame, c.stale = k, b, &f, false
 	return c.frame, true
+}
+
+// turnPage moves one page for a live Previous or Next of the current frame, and reports
+// whether the next Update composes another page.
+func (c *Composer) turnPage(t Target) bool {
+	if c.frame.Empty() || c.stale || !c.frame.Answerable(t.ApprovalID) {
+		return false
+	}
+	for _, b := range c.frame.Buttons {
+		if b.Target == t && c.pages.turn(t.Action) {
+			c.stale = true
+			return true
+		}
+	}
+	return false
+}
+
+// presented records that f, the current frame, was on screen, and reports whether the next
+// Update adds the Allow that was waiting for it.
+func (c *Composer) presented(f *Frame) bool {
+	if f.Empty() || f != c.frame || c.stale || f.Page == 0 || c.pages.read() {
+		return false
+	}
+	c.pages.present()
+	c.stale = c.pages.read() && c.pages.allowable() && f.Answerable(f.Scene.Approval.ID)
+	return c.stale
 }
 
 // cacheKey is v without the fields that change many times a second while the capsule stays
@@ -240,8 +282,9 @@ const (
 )
 
 // composeScene lays a scene out. st is the state it was presented from: Scene carries the
-// glow accent, while the native capsule uses the readable dot and text roles.
-func composeScene(s layout.Scene, st core.State, m Measurer, b Bounds) Frame {
+// glow accent, while the native capsule uses the readable dot and text roles. pg is the
+// reading state of s's decision, bound to it.
+func composeScene(s layout.Scene, st core.State, m Measurer, b Bounds, pg *pager) Frame {
 	f := Frame{Scene: s, Complete: true}
 	if s.Shape == layout.Hidden {
 		return f
@@ -271,6 +314,6 @@ func composeScene(s layout.Scene, st core.State, m Measurer, b Bounds) Frame {
 		f.H = layout.Height(s.Shape, 0, b.H)
 		return f
 	}
-	composePanel(&f, s, acts, layout.Border+hh, b.H, m)
+	composePanel(&f, s, acts, layout.Border+hh, b.H, m, pg)
 	return f
 }
