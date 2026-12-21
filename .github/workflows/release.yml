@@ -41,14 +41,56 @@ jobs:
           name: dist
           path: dist/*
 
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CGO_ENABLED: '0'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # LF checkout, as in ci.yml, so embedded files match the Linux build byte for byte.
+      - uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build fazai.exe
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          ./scripts/windows/build.ps1 -Check -Out "dist/fazai-$($env:TAG.TrimStart('v'))-windows-amd64.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-windows
+          path: dist/*.exe
+          if-no-files-found: error
+
   publish:
-    needs: package
+    needs: [package, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-windows
+          path: dist
+      - name: Checksums for every asset
+        run: cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
