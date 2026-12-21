@@ -88,15 +88,6 @@ func assertOnlyUser(t *testing.T, path, user string, flags uint8) {
 	}
 }
 
-// link makes a directory symlink, skipping the test where the account lacks the privilege (no
-// Developer Mode or SeCreateSymbolicLinkPrivilege).
-func link(t *testing.T, linkPath, target string) {
-	t.Helper()
-	if err := os.Symlink(target, linkPath); err != nil {
-		t.Skipf("cannot create a symlink: %v", err)
-	}
-}
-
 func assertNoTemp(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -231,20 +222,28 @@ func TestMkdirPrivateRejectsFileElement(t *testing.T) {
 }
 
 func TestMkdirPrivateRejectsReparse(t *testing.T) {
-	root := t.TempDir()
-	elsewhere := t.TempDir()
-	link(t, filepath.Join(root, "fazai"), elsewhere)
-	if _, err := MkdirPrivate(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
-		t.Fatalf("MkdirPrivate through a link = %v, want ErrReparse", err)
-	}
-	if _, err := os.Lstat(filepath.Join(elsewhere, "codex")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("created through the link: %v", err)
-	}
-	if _, err := MkdirPrivate(filepath.Join(root, "fazai"), "codex"); !errors.Is(err, ErrReparse) {
-		t.Fatalf("MkdirPrivate with a link root = %v, want ErrReparse", err)
-	}
-	if err := VerifyPrivate(filepath.Join(root, "fazai")); !errors.Is(err, ErrReparse) {
-		t.Fatalf("VerifyPrivate(link) = %v, want ErrReparse", err)
+	for _, l := range dirLinks {
+		t.Run(l.name, func(t *testing.T) {
+			root := t.TempDir()
+			elsewhere := t.TempDir()
+			seedTarget(t, elsewhere)
+			linkPath := filepath.Join(root, "fazai")
+			l.make(t, linkPath, elsewhere)
+			if _, err := MkdirPrivate(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("MkdirPrivate through a link = %v, want ErrReparse", err)
+			}
+			if _, err := VerifyPrivateDir(root, "fazai", "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("VerifyPrivateDir through a link = %v, want ErrReparse", err)
+			}
+			if _, err := MkdirPrivate(linkPath, "codex"); !errors.Is(err, ErrReparse) {
+				t.Errorf("MkdirPrivate with a link root = %v, want ErrReparse", err)
+			}
+			if err := VerifyPrivate(linkPath); !errors.Is(err, ErrReparse) {
+				t.Errorf("VerifyPrivate(link) = %v, want ErrReparse", err)
+			}
+			// Nothing was created, changed or removed through the link.
+			assertTargetIntact(t, elsewhere)
+		})
 	}
 }
 
@@ -676,23 +675,34 @@ func TestReplaceFileKeepACLRefusals(t *testing.T) {
 }
 
 func TestReplaceFileKeepACLRejectsReparse(t *testing.T) {
-	dir, target := replaceFixture(t, "old")
-	linkPath := filepath.Join(dir, "link.json")
-	if err := os.Symlink(target, linkPath); err != nil {
-		t.Skipf("cannot create a file symlink: %v", err)
-	}
-	if err := ReplaceFileKeepACL(linkPath, []byte("new"), 1<<10, func([]byte) error { return nil }); !errors.Is(err, ErrReparse) {
-		t.Fatalf("ReplaceFileKeepACL(symlink) = %v, want ErrReparse", err)
-	}
-	assertContent(t, target, "old")
+	accept := func([]byte) error { return nil }
+	t.Run("file symlink", func(t *testing.T) {
+		dir, target := replaceFixture(t, "old")
+		linkPath := filepath.Join(dir, "link.json")
+		symlink(t, linkPath, target)
+		if err := ReplaceFileKeepACL(linkPath, []byte("new"), 1<<10, accept); !errors.Is(err, ErrReparse) {
+			t.Errorf("ReplaceFileKeepACL(symlink) = %v, want ErrReparse", err)
+		}
+		assertContent(t, target, "old")
+		assertEntries(t, dir, "auth.json", "link.json")
+	})
 	// A link in place of the target's directory is refused too.
-	linkDir := filepath.Join(t.TempDir(), "d")
-	link(t, linkDir, dir)
-	if err := ReplaceFileKeepACL(filepath.Join(linkDir, "auth.json"), []byte("new"), 1<<10, func([]byte) error { return nil }); !errors.Is(err, ErrReparse) {
-		t.Fatalf("ReplaceFileKeepACL through a directory link = %v, want ErrReparse", err)
+	for _, l := range dirLinks {
+		t.Run("directory "+l.name, func(t *testing.T) {
+			dir, target := replaceFixture(t, "old")
+			before := sddlOf(t, target)
+			linkDir := filepath.Join(t.TempDir(), "d")
+			l.make(t, linkDir, dir)
+			if err := ReplaceFileKeepACL(filepath.Join(linkDir, "auth.json"), []byte("new"), 1<<10, accept); !errors.Is(err, ErrReparse) {
+				t.Errorf("ReplaceFileKeepACL through a directory link = %v, want ErrReparse", err)
+			}
+			assertContent(t, target, "old")
+			if after := sddlOf(t, target); after != before {
+				t.Errorf("DACL changed from %s to %s", before, after)
+			}
+			assertEntries(t, dir, "auth.json")
+		})
 	}
-	assertContent(t, target, "old")
-	assertNoTemp(t, dir)
 }
 
 // renameOver replaces to with from by handle, as another writer's atomic save would.

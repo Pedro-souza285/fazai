@@ -122,25 +122,71 @@ func TestReadMarkerHardLink(t *testing.T) {
 }
 
 func TestReadMarkerSymlinkNotFollowed(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "target")
-	if err := os.WriteFile(target, nil, 0o600); err != nil {
-		t.Fatal(err)
+	// The marker name itself is a link: readMarker must describe the link, never its target.
+	assertLinkSeen := func(t *testing.T, linkPath string) {
+		t.Helper()
+		m, err := readMarker(linkPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.attrs&fileAttributeReparse == 0 || !strings.EqualFold(filepath.Base(m.finalPath), "marker") {
+			t.Errorf("the link was followed: %+v", m)
+		}
+		if err := checkMarker(m); !errors.Is(err, errBadMarker) {
+			t.Errorf("a link was accepted: %v", err)
+		}
 	}
-	link := filepath.Join(dir, "marker")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlink needs Developer Mode or the privilege: %v", err)
-	}
-	m, err := readMarker(link)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.attrs&fileAttributeReparse == 0 || !strings.EqualFold(filepath.Base(m.finalPath), "marker") {
-		t.Fatalf("the link was followed: %+v", m)
-	}
-	if err := checkMarker(m); !errors.Is(err, errBadMarker) {
-		t.Fatalf("a symlink was accepted: %v", err)
-	}
+	t.Run("file symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(dir, "marker")
+		symlink(t, linkPath, target)
+		assertLinkSeen(t, linkPath)
+		assertEntries(t, dir, "marker", "target")
+	})
+	t.Run("junction", func(t *testing.T) {
+		target := t.TempDir()
+		seedTarget(t, target)
+		linkPath := filepath.Join(t.TempDir(), "marker")
+		junction(t, linkPath, target)
+		assertLinkSeen(t, linkPath)
+		assertTargetIntact(t, target)
+	})
+	// A junction before the last element is followed by the open; the final path then names
+	// the real directory, which is what checkMarker compares with the literal marker path.
+	t.Run("intermediate junction", func(t *testing.T) {
+		realDir := t.TempDir()
+		marker := filepath.Join(realDir, "marker")
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(t.TempDir(), "j")
+		junction(t, linkDir, realDir)
+		viaLink, err := readMarker(filepath.Join(linkDir, "marker"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct, err := readMarker(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if viaLink.attrs&fileAttributeReparse != 0 {
+			t.Errorf("the marker itself reads as a reparse point: %+v", viaLink)
+		}
+		if !strings.EqualFold(viaLink.finalPath, direct.finalPath) {
+			t.Errorf("final path through the junction %q, want the real path %q", viaLink.finalPath, direct.finalPath)
+		}
+		if strings.EqualFold(filepath.Base(filepath.Dir(viaLink.finalPath)), "j") {
+			t.Errorf("final path %q kept the junction's name", viaLink.finalPath)
+		}
+		if err := checkMarker(viaLink); !errors.Is(err, errBadMarker) {
+			t.Errorf("a marker reached through a junction was accepted: %v", err)
+		}
+		assertEntries(t, realDir, "marker")
+	})
 }
 
 func TestReadMarkerMissing(t *testing.T) {
