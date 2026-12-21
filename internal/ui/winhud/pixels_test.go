@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/uitest"
@@ -55,6 +56,80 @@ func localizedViews() map[string]hudmodel.View {
 			Error: "Die Verbindung zum Anmeldedienst wurde unerwartet unterbrochen; bitte erneut anmelden"},
 		"de-DE-paused": {Visible: true, State: core.StatePaused, Yolo: true,
 			Reason: "Die Maus wurde bewegt, während fazai eine Eingabe ausgeführt hat"},
+	}
+}
+
+// longDecisionViews are decisions of several pages on every test work area: localized prose, a
+// command with tabs, blank lines and lines that wrap, and prose that is itself long.
+func longDecisionViews() map[string]hudmodel.View {
+	vs := localizedViews()
+	pt, de := vs["pt-BR-approval"], vs["de-DE-approval"]
+	pt.Approval.Detail = strings.Repeat("cp  C:\\Usuários\\Ana\\relatório-de-despesas-versão-final.xlsx  D:\\cópias\n\tverificar\t--tudo\n\n", 40)
+	de.Approval.Title = strings.Repeat(de.Approval.Title+" ", 30)
+	de.Approval.Detail = strings.Repeat(de.Approval.Detail+"\r\n", 20)
+	de.Yolo = true
+	pt.Notice = "Yolo mode can be turned on when fazai is idle." // a refusal beside a full page
+	return map[string]hudmodel.View{"pt-BR-pages": pt, "de-DE-pages": de}
+}
+
+// walkPages reads a long decision through the painter as the loop does: each page is prepared,
+// visited, reported on screen and turned, until Allow is offered.
+func walkPages(t testing.TB, p *painter, v hudmodel.View, b Bounds, visit func(*Frame)) {
+	t.Helper()
+	prepareOK(t, p, v, b)
+	for range 1000 {
+		f := p.current()
+		visit(f)
+		if _, ok := button(*f, ActionAllow); ok {
+			return
+		}
+		all := p.markPresented(f)
+		if next, ok := button(*f, ActionNext); ok {
+			if all || !p.turnPage(next.Target) {
+				t.Fatalf("page %d: all read %v, or Next refused", f.Page, all)
+			}
+		} else if !all {
+			t.Fatalf("page %d is the last and was on screen, but Allow is not due", f.Page)
+		}
+		prepareOK(t, p, v, b)
+	}
+	t.Fatal("the decision never ends")
+}
+
+// checkPages walks a long decision, checks every page and measures the painted pixels of the
+// first two and of the last with its Allow.
+func checkPages(t *testing.T, name string, p *painter, v hudmodel.View, b Bounds, seen map[string]bool, review func(page string, c *canvas)) {
+	t.Helper()
+	last := 0
+	walkPages(t, p, v, b, func(f *Frame) {
+		id := fmt.Sprintf("%s page %d", name, f.Page)
+		if f.Page == 0 || !f.Complete {
+			t.Fatalf("%s: not a page of a whole decision (complete %v)", id, f.Complete)
+		}
+		if f.H != b.H {
+			t.Errorf("%s: %d high, want the work area's %d", id, f.H, b.H)
+		}
+		checkFrame(t, id, *f, p.text)
+		if v.Notice != "" && !hasText(*f, v.Notice) {
+			t.Errorf("%s: the notice is not shown whole: %q", id, texts(*f))
+		}
+		last = f.Page
+		_, ok := button(*f, ActionAllow)
+		if !ok && f.Page > 2 {
+			return // the pages between look alike: their pixels are not measured again
+		}
+		paint := paintFor(t, p)
+		rest := paint(Target{})
+		checkPainted(t, id, f, p.sc, rest)
+		checkContrast(t, id, f, measureFrame(f, p.sc, paint), seen)
+		state := ""
+		if ok {
+			state = "-allow"
+		}
+		review(fmt.Sprintf("page%d%s", f.Page, state), rest)
+	})
+	if last < 2 {
+		t.Errorf("%s: only %d page", name, last)
 	}
 }
 
@@ -131,6 +206,8 @@ func textElement(f *Frame, tx Text) string {
 		return "reply on plate"
 	case tx.Font == FontMeta && tx.Box.Y == layout.Border:
 		return "step counter on plate"
+	case tx.Font == FontMeta && f.Page > 0 && tx.S == copybook.PageN(f.Page):
+		return "page number on plate"
 	case tx.Font == FontMeta:
 		return "risk or notice on plate"
 	case tx.Box.Y == layout.Border:

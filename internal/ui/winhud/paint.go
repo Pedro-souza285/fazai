@@ -115,6 +115,20 @@ func (p *painter) fail() {
 // current is the prepared frame, for hit testing; nil or empty when nothing is shown.
 func (p *painter) current() *Frame { return p.frame }
 
+// turnPage turns the prepared frame's decision one page for t, a target of its Previous or Next
+// button. When it reports true the caller prepares again, which draws the other page. Next is
+// refused until the page on screen was reported with markPresented.
+func (p *painter) turnPage(t Target) bool {
+	return p.frame != nil && p.comp.turnPage(t)
+}
+
+// markPresented records that f was really on screen; the caller must not report a frame whose
+// window is hidden, by a capture guard or otherwise. Anything but the prepared frame is
+// ignored. When it reports true every page has been seen, and preparing again adds Allow.
+func (p *painter) markPresented(f *Frame) bool {
+	return f != nil && f == p.frame && p.comp.presented(f)
+}
+
 // size is the prepared frame in device pixels; 0×0 when nothing is shown.
 func (p *painter) size() (w, h int) { return p.base.w, p.base.h }
 

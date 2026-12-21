@@ -1,5 +1,7 @@
 package copybook
 
+import "fmt"
+
 // HUD copy: status labels, notices, the entry prompt, action names and accessible names.
 // Anything the backend already phrases (step titles, approval title/detail/risk, notice and
 // error text, pause reasons) is shown literally and has no key here; only a fallback is kept
@@ -31,6 +33,9 @@ const (
 	HUDClose    Key = "Close"
 	HUDExpand   Key = "Expand"
 	HUDCollapse Key = "Collapse"
+	// HUDPrevious and HUDNext turn the pages of a long decision.
+	HUDPrevious Key = "Previous"
+	HUDNext     Key = "Next"
 
 	// Accessible names for the capsule, the entry and the icon-only expand control.
 	HUDA11yCapsule       Key = "fazai status"
@@ -38,3 +43,11 @@ const (
 	HUDA11yExpandReply   Key = "Expand reply"
 	HUDA11yCollapseReply Key = "Collapse reply"
 )
+
+// pageOrdinal is private to this file: PageN is the boundary a locale reimplements.
+const pageOrdinal = "Page %d"
+
+// PageN returns the label of a page of a long decision, e.g. "Page 2".
+func PageN(n int) string {
+	return fmt.Sprintf(pageOrdinal, n)
+}

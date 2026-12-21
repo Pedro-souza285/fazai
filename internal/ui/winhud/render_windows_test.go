@@ -254,6 +254,25 @@ func TestNativeRenderStates(t *testing.T) {
 	}
 }
 
+// Long decisions page through with real fonts: at every scale on an 800×600 console all the
+// buttons are reachable, every page is drawn whole and Allow comes only at the end.
+func TestNativeLongDecisionPages(t *testing.T) {
+	lockThread(t)
+	seen := map[string]bool{}
+	for _, dpi := range testDPIs {
+		tx := newTestGDIText(t, dpi)
+		for wname, work := range testWorkAreas {
+			for name, v := range longDecisionViews() {
+				p := newGDIPainter(t, tx)
+				id := fmt.Sprintf("%s@%s dpi %d", name, wname, dpi)
+				checkPages(t, id, p, v, p.sc.boundsIn(work), seen, func(page string, c *canvas) {
+					emitReview(t, name+"-"+wname+"-"+page, dpi, c)
+				})
+			}
+		}
+	}
+}
+
 func TestNativeUnchangedAndRepeatCostNothing(t *testing.T) {
 	lockThread(t)
 	tx := newTestGDIText(t, 144)

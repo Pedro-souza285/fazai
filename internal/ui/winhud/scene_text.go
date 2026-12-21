@@ -9,8 +9,9 @@ import (
 // ellipsis is the one-character cut mark the design uses for anything not shown.
 const ellipsis = "…"
 
-// maxRunes bounds every text field before it is measured, so a runaway reply, dictation or
-// command costs a bounded amount of preparation however long it is.
+// maxRunes bounds every one-line text before it is measured, so a runaway reply or dictation
+// costs a bounded amount of preparation however long it is. A decision is never cut: it is
+// read page by page (see pager).
 const maxRunes = 2048
 
 // tabStop expands tabs in a decision's exact text to the next multiple of this many columns.
@@ -63,7 +64,7 @@ func flatten(s string, tail bool) (string, bool) {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		i += size
 		n++
-		if unicode.IsSpace(r) || r == '\u2028' || r == '\u2029' {
+		if isSpace(r) {
 			space = b.Len() > 0
 			continue
 		}
@@ -86,43 +87,6 @@ func flatten(s string, tail bool) (string, bool) {
 	default:
 		return b.String() + ellipsis, false
 	}
-}
-
-// exactLines splits a decision's text into its lines exactly as written: every space kept,
-// tabs expanded to the next tab stop, CRLF and lone LF as breaks, any other control character
-// (a lone CR included) and bidi control drawn as U+FFFD. complete is false when the text is
-// longer than maxRunes; the caller shows that something was left out.
-func exactLines(s string) (lines []string, complete bool) {
-	var b strings.Builder
-	col, n := 0, 0
-	for i := 0; i < len(s); {
-		if n == maxRunes {
-			return append(lines, b.String()), false
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		i += size
-		n++
-		switch {
-		case r == '\r' && strings.HasPrefix(s[i:], "\n"):
-			continue // the LF ends the line
-		case r == '\n':
-			lines = append(lines, b.String())
-			b.Reset()
-			col = 0
-			continue
-		case r == '\t':
-			for range tabStop - col%tabStop {
-				b.WriteByte(' ')
-			}
-			col += tabStop - col%tabStop
-			continue
-		case unsafeRune(r, size):
-			r = utf8.RuneError
-		}
-		b.WriteRune(r)
-		col++
-	}
-	return append(lines, b.String()), true
 }
 
 // clusterCut reports whether a cut before rs[i] keeps grapheme pieces together: never before
@@ -207,12 +171,40 @@ type line struct {
 	cont bool
 }
 
-// wrapLine breaks one source line into at most maxLines lines no wider than w, between
-// clusters. Prose (words) breaks at the last space and drops it; exact text keeps every
-// character, so joining the pieces gives the line back. Each line measures about its own
-// length, never the rest of the text. ok is false when text is left past maxLines, or when a
-// cluster alone is wider than w: that cluster is drawn as "…" (or nothing when even that is
-// too wide).
+// fitPrefix takes the first drawn line of rs, no wider than w, cut between clusters: the text
+// to draw and how many runes it uses up. Prose (words) breaks at the last space; the spaces
+// at the break are left for the caller to skip. more says the source goes on after rs, whose
+// last cluster may then be incomplete. ok is false when one cluster alone is wider than w: it
+// is drawn as "…" (or nothing when even that is too wide) and used up.
+func fitPrefix(rs []rune, f Font, w int, words, more bool, m Measurer) (piece string, n int, ok bool) {
+	if len(rs) == 0 {
+		return "", 0, true
+	}
+	n = largest(len(rs), func(k int) bool { return m.Advance(string(rs[:k]), f) <= w })
+	if more && n == len(rs) {
+		n--
+	}
+	for n > 0 && !clusterCut(rs, n) {
+		n--
+	}
+	switch {
+	case n == 0:
+		for n = 1; n < len(rs) && !clusterCut(rs, n); n++ {
+		}
+		return fitEnd(ellipsis, f, w, m), n, false
+	case words && n < len(rs):
+		if sp := lastSpace(rs[:n]); sp > 0 && rs[n] != ' ' {
+			n = sp
+		}
+		return strings.TrimRight(string(rs[:n]), " "), n, true
+	}
+	return string(rs[:n]), n, true
+}
+
+// wrapLine breaks one source line into at most maxLines lines no wider than w with fitPrefix.
+// Prose (words) drops the spaces at a break; exact text keeps every character, so joining the
+// pieces gives the line back. Each line measures about its own length, never the rest of the
+// text. ok is false when text is left past maxLines, or when a cluster alone is wider than w.
 func wrapLine(s string, f Font, w, maxLines int, words bool, m Measurer) (out []line, ok bool) {
 	if w <= 0 || maxLines <= 0 {
 		return nil, s == ""
@@ -222,35 +214,17 @@ func wrapLine(s string, f Font, w, maxLines int, words bool, m Measurer) (out []
 	}
 	ok = true
 	rs := []rune(s)
-	cont := false
 	for len(rs) > 0 {
 		if len(out) == maxLines {
 			return out, false
 		}
-		k := largest(len(rs), func(k int) bool { return m.Advance(string(rs[:k]), f) <= w })
-		for k > 0 && !clusterCut(rs, k) {
-			k--
+		piece, n, fits := fitPrefix(rs, f, w, words, false, m)
+		for words && fits && n < len(rs) && rs[n] == ' ' {
+			n++
 		}
-		next := k
-		piece := ""
-		switch {
-		case k == 0: // one cluster wider than the box: mark it and move past it
-			ok = false
-			for next = 1; next < len(rs) && !clusterCut(rs, next); next++ {
-			}
-			piece = fitEnd(ellipsis, f, w, m)
-		case words && k < len(rs):
-			if sp := lastSpace(rs[:k]); sp > 0 && rs[k] != ' ' {
-				k = sp
-			}
-			for next = k; next < len(rs) && rs[next] == ' '; next++ {
-			}
-			piece = strings.TrimRight(string(rs[:k]), " ")
-		default:
-			piece = string(rs[:k])
-		}
-		out = append(out, line{s: piece, cont: cont})
-		rs, cont = rs[next:], true
+		ok = ok && fits
+		out = append(out, line{s: piece, cont: len(out) > 0})
+		rs = rs[n:]
 	}
 	return out, ok
 }
