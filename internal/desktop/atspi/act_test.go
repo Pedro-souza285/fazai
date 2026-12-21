@@ -573,7 +573,9 @@ func TestConcurrentUseWithClose(t *testing.T) {
 					continue
 				}
 				err = f.b.Do(ctxBG, s.ID, 1, "click")
-				if err != nil && !errors.Is(err, desktop.ErrStaleSnapshot) {
+				// Close may also overtake the action's call: it then reports that the action may
+				// have been performed, with the reset as the cause.
+				if err != nil && !errors.Is(err, desktop.ErrStaleSnapshot) && !strings.Contains(err.Error(), "reset") {
 					t.Error(err)
 				}
 			}
