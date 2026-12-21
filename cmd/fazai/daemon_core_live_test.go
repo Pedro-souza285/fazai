@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 // Opt-in end-to-end test on a private headless sway: the real daemon core, the real agent session,

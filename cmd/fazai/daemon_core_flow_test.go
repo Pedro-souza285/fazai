@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
+	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	fakedesk "github.com/nathabonfim59/fazai/internal/desktop/fake"
 	"github.com/nathabonfim59/fazai/internal/hexapi"
@@ -90,26 +90,35 @@ func TestDecodeStrict(t *testing.T) {
 }
 
 func TestNewCoreMalformedSettingsIsAClearError(t *testing.T) {
-	cfg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", cfg)
+	isolateProfile(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir()) // never the user's real history
-	dir := filepath.Join(cfg, "fazai")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// The store creates its dir and file private to this user (on Windows a protected DACL), so
+	// the malformed body overwritten into that file is what the core trips on, not its ACL.
+	st, err := config.New(config.Dirs{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"approvals": `), 0o600); err != nil {
+	if err := st.SaveSettings(core.DefaultSettings()); err != nil {
 		t.Fatal(err)
 	}
-	_, err := newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
+	if err := os.WriteFile(st.SettingsPath(), []byte(`{"approvals": `), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
 	if err == nil {
 		t.Fatal("malformed settings were accepted")
 	}
-	if !strings.Contains(err.Error(), "settings") || !strings.Contains(err.Error(), "settings.json") {
+	if !strings.Contains(err.Error(), "settings") || !strings.Contains(err.Error(), st.SettingsPath()) {
 		t.Errorf("error doesn't name the settings file: %v", err)
+	}
+	if !strings.Contains(err.Error(), "cannot parse settings") {
+		t.Errorf("the settings file was refused for something other than its content: %v", err)
 	}
 }
 
 func TestNewCoreBuildsWithoutTouchingTheDesktop(t *testing.T) {
+	isolateProfile(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	c, err := newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
