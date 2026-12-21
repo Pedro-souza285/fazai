@@ -2,7 +2,9 @@
 
 package main
 
-// The GTK UI is Linux-only. Until the native layered-window HUD exists the Windows daemon
-// runs headless: events go to the log and fazai is driven with `fazai ctl`. This is an
-// interim constructor; the native HUD replaces it before Windows ships.
-func newUI(daemonOptions) uiPart { return &headlessUI{} }
+import "github.com/nathabonfim59/fazai/internal/ui/winhud"
+
+// newUI is the native Windows HUD: the layered capsule with its overlay guards. There is no
+// GTK text entry, main window, settings page or history on Windows; `--headless` still runs
+// without any UI.
+func newUI(daemonOptions) uiPart { return winhud.New() }
