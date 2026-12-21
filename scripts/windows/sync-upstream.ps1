@@ -84,8 +84,8 @@ $out = [System.Collections.Generic.List[string]]::new()
 function Say([string]$s) { Write-Host $s; $out.Add($s) }
 
 # Commit subjects and file names come from upstream: no control or bidi characters reach the
-# terminal or the report.
-function Clean([string]$s) { $s -replace '[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]', '?' }
+# terminal or the report. Not named Clean: that is a keyword since PowerShell 7.3.
+function ConvertTo-CleanLine([string]$s) { $s -replace '[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]', '?' }
 
 # $null removes the variable. [Environment]::SetEnvironmentVariable would get '' from PowerShell's
 # string conversion and, on Windows, leave a present empty variable behind.
@@ -188,12 +188,12 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).ProviderPa
 try {
     Set-Env $pinnedEnv
     # Arguments first, before any git call: nothing here may reach git as an option.
-    if ($Upstream -cnotmatch $namePattern) { throw "-Upstream is not a plain remote name: $(Clean $Upstream)" }
-    if ($UpstreamBranch -cnotmatch $branchPattern -or $UpstreamBranch -ceq 'HEAD') { throw "-UpstreamBranch is not a plain branch name: $(Clean $UpstreamBranch)" }
+    if ($Upstream -cnotmatch $namePattern) { throw "-Upstream is not a plain remote name: $(ConvertTo-CleanLine $Upstream)" }
+    if ($UpstreamBranch -cnotmatch $branchPattern -or $UpstreamBranch -ceq 'HEAD') { throw "-UpstreamBranch is not a plain branch name: $(ConvertTo-CleanLine $UpstreamBranch)" }
     if ($Range) {
         $ends = $Range -split '\.\.'
         if ($ends.Count -ne 2 -or $ends[0] -cnotmatch $revPattern -or $ends[1] -cnotmatch $revPattern) {
-            throw "-Range must be a..b with plain revisions: $(Clean $Range)"
+            throw "-Range must be a..b with plain revisions: $(ConvertTo-CleanLine $Range)"
         }
         if ($Merge) { throw '-Range only classifies; it cannot be combined with -Merge' }
     }
@@ -203,9 +203,9 @@ try {
         $provider = $null; $drive = $null
         # Relative to the caller's location, like any other command's path argument.
         $p = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report, [ref]$provider, [ref]$drive)
-        if ($provider.Name -ne 'FileSystem') { throw "-Report must be a file system path: $(Clean $Report)" }
-        if (Test-Path -LiteralPath $p) { throw "-Report already exists, not overwriting: $(Clean $p)" }
-        if (-not (Test-Path -LiteralPath (Split-Path -Parent $p) -PathType Container)) { throw "-Report folder does not exist: $(Clean $p)" }
+        if ($provider.Name -ne 'FileSystem') { throw "-Report must be a file system path: $(ConvertTo-CleanLine $Report)" }
+        if (Test-Path -LiteralPath $p) { throw "-Report already exists, not overwriting: $(ConvertTo-CleanLine $p)" }
+        if (-not (Test-Path -LiteralPath (Split-Path -Parent $p) -PathType Container)) { throw "-Report folder does not exist: $(ConvertTo-CleanLine $p)" }
         $reportPath = $p # from here on, even a failure is reported
     }
     # A private stack name: Pop-Location below can only undo our own Push-Location.
@@ -260,8 +260,8 @@ try {
     if ($Range) {
         $base = Resolve-Commit $ends[0]
         $target = Resolve-Commit $ends[1]
-        if (-not $base -or -not $target) { throw "a revision of -Range does not exist: $(Clean $Range)" }
-        $label = Clean $Range
+        if (-not $base -or -not $target) { throw "a revision of -Range does not exist: $(ConvertTo-CleanLine $Range)" }
+        $label = ConvertTo-CleanLine $Range
         Say "# Classifying $label"
     }
     else {
@@ -271,10 +271,10 @@ try {
         $here = (Invoke-Native git @('rev-parse', '--abbrev-ref', 'HEAD')).Lines[0]
         $base = (Invoke-Native git @('merge-base', $head, $target)).Lines[0]
         if ($base -cnotmatch $shaPattern) { throw "no common ancestor of HEAD and $label" }
-        Say "# Upstream sync: $label ($($target.Substring(0, 12))) into $(Clean $here)"
+        Say "# Upstream sync: $label ($($target.Substring(0, 12))) into $(ConvertTo-CleanLine $here)"
     }
     Say ''
-    $commits = @((Invoke-Native git @('log', '--no-decorate', '--format=%h %s', "$base..$target")).Lines | ForEach-Object { Clean $_ })
+    $commits = @((Invoke-Native git @('log', '--no-decorate', '--format=%h %s', "$base..$target")).Lines | ForEach-Object { ConvertTo-CleanLine $_ })
     if ($commits.Count -eq 0) { Say 'No new commits.' }
     else {
         Say "## $($commits.Count) new commit(s)"
@@ -293,10 +293,10 @@ try {
         $m = Invoke-Native git @('merge', '--no-ff', '--no-edit', '-m', "Merge $label ($($target.Substring(0, 12))) into $branch", '--', $target) -AllowFailure
         if ($m.Code -ne 0) {
             $conflicts = @(Split-Nul (Invoke-Native git @('diff', '--name-only', '--diff-filter=U', '-z')).Lines)
-            if ($conflicts.Count -eq 0) { throw "git merge failed (exit $($m.Code)) on $branch; $(Clean $here) is unchanged" }
+            if ($conflicts.Count -eq 0) { throw "git merge failed (exit $($m.Code)) on $branch; $(ConvertTo-CleanLine $here) is unchanged" }
             Say ''
             Say "## Merge conflicts on $branch"
-            $conflicts | ForEach-Object { Say "- $(Clean $_)" }
+            $conflicts | ForEach-Object { Say "- $(ConvertTo-CleanLine $_)" }
             Say "The merge is still in progress on $branch. Resolve and commit it, then run this script with -Verify."
             $conflicted = $true
         }
@@ -326,7 +326,7 @@ try {
             if ($kind -eq 'linux-only') {
                 foreach ($k in $counterparts.Keys) { if ($f.StartsWith($k)) { $hint = $counterparts[$k]; break } }
             }
-            [pscustomobject]@{ File = (Clean $f); Kind = $kind; Hint = $hint }
+            [pscustomobject]@{ File = (ConvertTo-CleanLine $f); Kind = $kind; Hint = $hint }
         }
         Say ''
         Say '## Changed files'
@@ -355,7 +355,7 @@ try {
 }
 catch {
     Say ''
-    Say "error: $(Clean "$_")"
+    Say "error: $(ConvertTo-CleanLine "$_")"
     $exitCode = 1
 }
 finally {

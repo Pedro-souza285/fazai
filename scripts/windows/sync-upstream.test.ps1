@@ -9,6 +9,27 @@
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
+# Every PowerShell script of the real checkout must parse before any case runs: a parse error
+# (such as a function named after a keyword) would otherwise surface as unrelated case failures.
+$scriptsDir = Join-Path $PSScriptRoot '..'
+$parsed = @(Get-ChildItem -LiteralPath $scriptsDir -Recurse -File -Filter '*.ps1')
+if ($parsed.Count -eq 0) { Write-Host "no .ps1 files found under $scriptsDir"; exit 1 }
+$parseErrors = 0
+foreach ($file in $parsed) {
+    $tokens = $null
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+    foreach ($e in @($errors)) {
+        $parseErrors++
+        Write-Host "PARSE $($file.FullName):$($e.Extent.StartLineNumber):$($e.Extent.StartColumnNumber): $($e.Message)"
+    }
+}
+if ($parseErrors -gt 0) {
+    Write-Host "$parseErrors parse error(s) in $($parsed.Count) script(s); no cases ran"
+    exit 1
+}
+Write-Host "parsed $($parsed.Count) script(s) without errors"
+
 $source = Join-Path $PSScriptRoot 'sync-upstream.ps1'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fazai sync test ção " + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $tmp 'check out'
