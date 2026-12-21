@@ -333,3 +333,9 @@ func (f *codexTestFixture) options() Options {
 		Env:               append([]string(nil), f.env...),
 	}
 }
+
+// shellQuote quotes s as one POSIX sh word. Only sh fixtures use it, but it stays portable so
+// files that are built on Windows (and skip their sh tests there) still compile.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}

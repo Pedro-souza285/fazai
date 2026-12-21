@@ -22,10 +22,6 @@ import (
 	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
-}
-
 func writeCatalogCLI(t *testing.T, name, stdout, stderr string, exit int) (exe, record string) {
 	t.Helper()
 	dir := t.TempDir()
