@@ -59,6 +59,12 @@ jobs:
           persist-credentials: false
       - name: Sync script tests
         run: ./scripts/windows/sync-upstream.test.ps1
+      # Mocked and offline: no Sandbox starts and nothing injects input here.
+      - name: Sandbox script tests
+        run: ./scripts/windows-sandbox/run.test.ps1
+      - name: Sandbox inside script tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-sandbox/inside.test.ps1
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
