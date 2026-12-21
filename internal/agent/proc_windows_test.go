@@ -1,0 +1,245 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nathabonfim59/fazai/internal/winsys"
+)
+
+// Windows process tests for the Claude session: a .cmd shim is read, never run, the executable
+// is found in the child's PATH only, and the Job Object ends every descendant. They start
+// bounded fake children (this test binary), so they run on Windows CI, not on a laptop.
+
+// readChildPID waits for the pid the mcpchild scenario records for its idle child.
+func readChildPID(t *testing.T, rec string) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if b, err := os.ReadFile(rec + ".child"); err == nil {
+			if pid, err := strconv.Atoi(string(b)); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the fake never recorded its child")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// newMustFail starts a session that must be refused. A session that starts anyway is closed
+// before the test fails, so no fake outlives it.
+func newMustFail(t *testing.T, o Options) error {
+	t.Helper()
+	s, err := New(context.Background(), o)
+	if err == nil {
+		_ = s.Close()
+		t.Fatalf("New started %s, want a refusal", o.Executable)
+	}
+	return err
+}
+
+// privateWorkDirs lists the fazai-claude-* directories under root, failing on a walk error.
+func privateWorkDirs(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path != root && strings.HasPrefix(d.Name(), "fazai-claude-") {
+			found = append(found, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	return found
+}
+
+func TestProcWindowsShimInDirWithSpaces(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "fake dir with spaces")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(dir, "record.json")
+	shim := writeFakeAgentShim(t, dir, "claude", fakeClaudeEnv("basic", rec))
+	s, err := New(context.Background(), Options{
+		Executable: shim, MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+		ShutdownTimeout: 500 * time.Millisecond, Env: hostileEnv(t.TempDir()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if _, _, err := doTurn(t, s, "hi"); err != nil {
+		t.Fatal(err)
+	}
+	r := readRecord(t, rec)
+	// The shim's target received fazai's arguments exactly, MCP JSON quotes included: no
+	// cmd.exe parsing in between.
+	mcpJSON, err := mcpConfig(testMCPExe, testSocket, testCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := argAfter(r.Args, "--mcp-config"); !ok || got != mcpJSON {
+		t.Errorf("--mcp-config = %q, want %q", got, mcpJSON)
+	}
+	if got, ok := argAfter(r.Args, "--append-system-prompt"); !ok || got != systemPrompt {
+		t.Errorf("--append-system-prompt was altered (%d bytes, want %d)", len(got), len(systemPrompt))
+	}
+	if got, ok := argAfter(r.Args, "--tools"); !ok || got != "" {
+		t.Errorf("--tools = %q, %v; want an empty argument", got, ok)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitGone(t, r.PID)
+}
+
+func TestProcWindowsResolvesInChildPathOnly(t *testing.T) {
+	bin := t.TempDir()
+	rec := filepath.Join(bin, "record.json")
+	writeFakeAgentShim(t, bin, "claude", fakeClaudeEnv("basic", rec))
+
+	t.Run("bare name in the child's PATH", func(t *testing.T) {
+		env := hostileEnv(t.TempDir())
+		env = append(env, "Path="+bin) // a case variant, after PATH: the last one wins
+		s, err := New(context.Background(), Options{
+			Executable: "claude", MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+			ShutdownTimeout: 500 * time.Millisecond, Env: env,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if _, _, err := doTurn(t, s, "hi"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitGone(t, readRecord(t, rec).PID)
+	})
+
+	t.Run("never the current directory", func(t *testing.T) {
+		t.Chdir(bin)
+		empty := t.TempDir()
+		env := append(hostileEnv(t.TempDir()), "PATH="+empty)
+		err := newMustFail(t, Options{
+			Executable: "claude", MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+			Env: env,
+		})
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("New = %v, want not found: the current directory must not be searched", err)
+		}
+	})
+
+	t.Run("relative path", func(t *testing.T) {
+		t.Chdir(filepath.Dir(bin))
+		err := newMustFail(t, Options{
+			Executable: filepath.Join(filepath.Base(bin), "claude.cmd"), MCPExecutable: testMCPExe,
+			Socket: testSocket, SessionCapability: testCap, Env: hostileEnv(t.TempDir()),
+		})
+		if err == nil || !strings.Contains(err.Error(), "not absolute") {
+			t.Fatalf("New = %v, want a relative path refused", err)
+		}
+	})
+}
+
+func TestProcWindowsRefusesUnsupportedPrograms(t *testing.T) {
+	dir := t.TempDir()
+	bat := filepath.Join(dir, "claude.bat")
+	if err := os.WriteFile(bat, []byte("@echo off\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evil := filepath.Join(dir, "evil.cmd")
+	if err := os.WriteFile(evil, []byte("@echo off\r\ncmd /c whoami & \"%~dp0\\x.exe\" %*\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, exe := range []string{bat, evil} {
+		run := t.TempDir()
+		err := newMustFail(t, Options{
+			Executable: exe, MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+			Env: hostileEnv(run),
+		})
+		if exe == evil && !errors.Is(err, winsys.ErrUnsupportedShim) {
+			t.Errorf("%s: err = %v, want ErrUnsupportedShim", filepath.Base(exe), err)
+		}
+		// Refused before the private working directory exists: nothing is left under the root.
+		ents, rerr := os.ReadDir(run)
+		if rerr != nil {
+			t.Fatalf("read private root: %v", rerr)
+		}
+		if len(ents) != 0 {
+			t.Errorf("%s left %d entries under the private root", filepath.Base(exe), len(ents))
+		}
+	}
+}
+
+func TestProcWindowsJobEndsDescendants(t *testing.T) {
+	t.Run("close", func(t *testing.T) {
+		s, rec := startSession(t, "mcpchild", nil)
+		if _, _, err := doTurn(t, s, "hi"); err != nil {
+			t.Fatal(err)
+		}
+		child := readChildPID(t, rec)
+		if processGone(child) {
+			t.Fatal("the idle child ended on its own")
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitGone(t, readRecord(t, rec).PID)
+		waitGone(t, child)
+	})
+	t.Run("lifetime cancel", func(t *testing.T) {
+		exe, rec := newFake(t, "mcpchild")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s, err := New(ctx, Options{
+			Executable: exe, MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+			Env: hostileEnv(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		child := readChildPID(t, rec)
+		cancel()
+		waitDone(t, s)
+		waitGone(t, readRecord(t, rec).PID)
+		waitGone(t, child)
+	})
+}
+
+func TestProcWindowsPrivateDirRemovedOnStartFailure(t *testing.T) {
+	// The executable resolves (an .exe that is not a program), the private directory is made,
+	// then creating the process fails: the directory must not be left behind.
+	dir := t.TempDir()
+	notExe := filepath.Join(dir, "claude.exe")
+	if err := os.WriteFile(notExe, []byte("not a program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := t.TempDir()
+	err := newMustFail(t, Options{
+		Executable: notExe, MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap,
+		Env: hostileEnv(run),
+	})
+	// Resolution accepted the .exe: the refusal must come from creating the process, after
+	// the private directory was made.
+	if !strings.Contains(err.Error(), "start Claude") {
+		t.Fatalf("New = %v, want a failure to start Claude", err)
+	}
+	if left := privateWorkDirs(t, run); len(left) != 0 {
+		t.Fatalf("private working directories left behind: %v", left)
+	}
+}

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -21,35 +20,35 @@ import (
 const (
 	testCap    = "cap-secret-123"
 	testSocket = "/run/user/1000/fazai-test.sock"
-	testMCPExe = "/opt/fazai/bin/fazai"
 )
 
-// newFake writes a shell wrapper that re-executes the test binary as the fake claude.
+// newFake writes a wrapper that re-executes the test binary as the fake claude.
 func newFake(t *testing.T, scenario string) (exe, rec string) {
 	t.Helper()
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	rec = filepath.Join(dir, "record.json")
-	exe = filepath.Join(dir, "claude")
-	script := fmt.Sprintf("#!/bin/sh\n%s=%s %s=%s %s=%s exec %s \"$@\"\n", fakeScenarioEnv, shellQuote(scenario), fakeRecordEnv, shellQuote(rec), fakeInputRecordEnv, shellQuote(rec+".input"), shellQuote(self))
-	if err := os.WriteFile(exe, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	exe = writeFakeAgent(t, dir, "claude", fakeClaudeEnv(scenario, rec))
 	return exe, rec
+}
+
+// fakeClaudeEnv is what a fake claude needs baked in: its scenario and where to record.
+func fakeClaudeEnv(scenario, rec string) []string {
+	return []string{
+		fakeScenarioEnv + "=" + scenario,
+		fakeRecordEnv + "=" + rec,
+		fakeInputRecordEnv + "=" + rec + ".input",
+	}
 }
 
 // hostileEnv is the daemon's environment: unrelated secrets, API keys and provider overrides
 // that must never reach Claude.
 func hostileEnv(run string) []string {
-	return []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=/home/fake", "XDG_RUNTIME_DIR=" + run, "LANG=C",
+	return append([]string{
+		"PATH=" + os.Getenv("PATH"), "HOME=/home/fake", "LANG=C",
 		"ANTHROPIC_API_KEY=sk-ant-secretkey", "ANTHROPIC_AUTH_TOKEN=tok", "ANTHROPIC_BASE_URL=https://evil.example",
 		"OPENAI_API_KEY=k", "CLAUDE_CODE_USE_BEDROCK=1", "AWS_SECRET_ACCESS_KEY=aws", "GITHUB_TOKEN=gh",
 		"FAZAI_SOCKET=/leak", "FAZAI_MCP_SESSION=leak",
-	}
+	}, privateRootEnv(run)...)
 }
 
 func startSession(t *testing.T, scenario string, mod func(*Options)) (*Session, string) {
@@ -110,7 +109,7 @@ func waitGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		if processGone(pid) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -162,7 +161,8 @@ func TestProcInvocationCwdAndEnv(t *testing.T) {
 		}
 	}
 	cfg, _ := argAfter(r.Args, "--mcp-config")
-	if !strings.Contains(cfg, `"command":"`+testMCPExe+`"`) || !strings.Contains(cfg, testSocket) {
+	wantCommand, _ := json.Marshal(testMCPExe)
+	if !strings.Contains(cfg, `"command":`+string(wantCommand)) || !strings.Contains(cfg, testSocket) {
 		t.Errorf("mcp config = %s", cfg)
 	}
 
@@ -170,19 +170,14 @@ func TestProcInvocationCwdAndEnv(t *testing.T) {
 	if len(r.DirList) != 0 {
 		t.Errorf("cwd not empty: %v", r.DirList)
 	}
-	cwd, _ := filepath.EvalSymlinks(r.Cwd)
+	rootKey, _, _ := strings.Cut(privateRootEnv("")[0], "=")
 	run := ""
 	for _, kv := range s.opts.Env {
-		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok {
-			run, _ = filepath.EvalSymlinks(v)
+		if v, ok := strings.CutPrefix(kv, rootKey+"="); ok {
+			run = v
 		}
 	}
-	if filepath.Dir(cwd) != run {
-		t.Errorf("cwd %q is not under the runtime dir %q", cwd, run)
-	}
-	if st, err := os.Stat(r.Cwd); err != nil || st.Mode().Perm() != 0o700 {
-		t.Errorf("cwd stat = %v, %v", st, err)
-	}
+	checkWorkDir(t, r.Cwd, run)
 
 	// Sanitized environment.
 	env := map[string]string{}
@@ -728,10 +723,10 @@ func TestProcContextCancelKillsSession(t *testing.T) {
 }
 
 func TestProcNewFailures(t *testing.T) {
-	if _, err := New(context.Background(), Options{Executable: "/nonexistent/claude-for-test", MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap}); err == nil {
+	if _, err := New(context.Background(), Options{Executable: "/nonexistent/claude-for-test", MCPExecutable: testMCPExe, Socket: testSocket, SessionCapability: testCap, Env: hostileEnv(t.TempDir())}); err == nil {
 		t.Fatal("missing executable started")
 	}
-	if _, err := New(context.Background(), Options{Executable: "/bin/true", MCPExecutable: testMCPExe}); err == nil {
+	if _, err := New(context.Background(), Options{Executable: "/bin/true", MCPExecutable: testMCPExe, Env: hostileEnv(t.TempDir())}); err == nil {
 		t.Fatal("missing socket accepted")
 	}
 	s, _ := startSession(t, "basic", nil)
@@ -752,7 +747,7 @@ func TestProcResultThenExitIsNotLost(t *testing.T) {
 		defer close(reaped)
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
-			if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			if processGone(pid) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -766,7 +761,7 @@ func TestProcResultThenExitIsNotLost(t *testing.T) {
 		if _, ok := e.(Delta); ok && !held {
 			held = true
 			<-reaped
-			if !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			if !processGone(pid) {
 				t.Error("the leader was never reaped while the callback was held")
 			}
 		}
