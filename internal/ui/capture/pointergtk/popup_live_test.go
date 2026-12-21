@@ -1,3 +1,5 @@
+//go:build !windows
+
 package pointergtk
 
 // Regression proof for implicit GTK popups during pointer pass-through on the private

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package canvas
 
 import (
@@ -17,12 +19,12 @@ import (
 // the output. Text wraps at the HUD panel width for a readable measure and is cut (ellipsized)
 // only where it would run past the output's height; it is never shortened otherwise.
 const (
-	labelGap    = style.Space8
-	labelMargin = style.Space8
-	labelPadX   = style.Space8
-	labelPadY   = style.Space4
-	labelRadius = style.RadiusLG
-	labelWrapW  = style.PanelMaxW
+	labelGap    = LabelGap
+	labelMargin = LabelMargin
+	labelPadX   = LabelPadX
+	labelPadY   = LabelPadY
+	labelRadius = LabelRadius
+	labelWrapW  = LabelWrapW
 	labelFamily = "Inter,sans-serif"
 )
 

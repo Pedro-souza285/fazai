@@ -1893,9 +1893,9 @@ func requirePreflightForbiddenBeforeStart(t *testing.T, frameOp map[string]any) 
 	)
 	// Keep the fake alive after the client tries to kill its group. stdin still closes, so the
 	// fake drains any turn/start bytes the client wrongly wrote before EOF and records them
-	// deterministically instead of losing the race with SIGKILL.
+	// deterministically instead of losing the race with the group kill.
 	startProc := func(ctx context.Context, launch rpcLaunch) (*rpcProcess, error) {
-		return startRPCProcessWithKill(ctx, launch, func(pid int) error { return nil })
+		return startRPCProcessWithKill(ctx, launch, func(*procGroup) error { return nil })
 	}
 	sess, rec := newTurnSessionWithStarter(t, scenario, startProc)
 	if _, err := sess.Turn(turnTestContext(t), "one", nil); err != nil {
@@ -2444,12 +2444,12 @@ func TestCodexTurnFailureCloseErrorsArePreserved(t *testing.T) {
 					return startRPCProcess(ctx, launch)
 				}
 				failed := false
-				return startRPCProcessWithKill(ctx, launch, func(pid int) error {
+				return startRPCProcessWithKill(ctx, launch, func(group *procGroup) error {
 					if !failed {
 						failed = true
 						return killSentinel
 					}
-					return defaultRPCKillGroup(pid)
+					return defaultRPCKillGroup(group)
 				})
 			}
 			item := fakeMCPItem("bad-tool-close-error", "inProgress", "evil", "click", nil)
@@ -2511,12 +2511,12 @@ func TestCodexTurnModelUnavailableIsNotRetriedWhenRetirementCloseFails(t *testin
 					return startRPCProcess(ctx, launch)
 				}
 				failed := false
-				return startRPCProcessWithKill(ctx, launch, func(pid int) error {
+				return startRPCProcessWithKill(ctx, launch, func(group *procGroup) error {
 					if !failed {
 						failed = true
 						return killSentinel
 					}
-					return defaultRPCKillGroup(pid)
+					return defaultRPCKillGroup(group)
 				})
 			}
 			turnID := "turn-model-retire-close-failure"

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -16,10 +15,10 @@ import (
 // OpenCodeOptions configures OpenCodeProbe. The zero value checks the `opencode` on PATH.
 type OpenCodeOptions struct {
 	Executable string                                    // "" = opencode from PATH
-	LookPath   func(string) (string, error)              // default exec.LookPath
+	LookPath   func(string) (string, error)              // default exec.LookPath; on Windows the .exe or npm shim in Env's PATH
 	Env        []string                                  // KEY=VALUE base; default os.Environ(). Always passed through agent.SanitizedEnv
 	Exec       CaptureExecFunc                           // default runs the program for real
-	MkdirTemp  func(dir, pattern string) (string, error) // default os.MkdirTemp; working and state dirs are always private
+	MkdirTemp  func(dir, pattern string) (string, error) // test seam; default the verified private tree; working and state dirs are always private
 	DBPath     string                                    // source login database to consult; "" derives it from Env
 }
 
@@ -124,7 +123,7 @@ func OpenCodeProbe(o OpenCodeOptions) Probe {
 	}}
 }
 
-func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
+func checkOpenCode(ctx context.Context, o OpenCodeOptions) (res Result) {
 	const (
 		label = "OpenCode"
 		app   = "opencode"
@@ -133,54 +132,52 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 	if name == "" {
 		name = app
 	}
-	look := o.LookPath
-	if look == nil {
-		look = exec.LookPath
-	}
-	path, err := look(name)
-	if err != nil {
-		if permissionDenied(err) {
-			return agentResult(label, Failed, "OpenCode can't be run", "Check that the opencode program is executable by your user.", err.Error())
-		}
-		return agentResult(label, Failed, "OpenCode isn't installed",
-			"Install OpenCode and make sure opencode is on your PATH, then log in with opencode auth login.", err.Error())
-	}
-	path, err = resolveExecutable(path)
-	if err != nil {
-		return agentResult(label, Failed, "Couldn't resolve the OpenCode path", "Check that opencode is on your PATH.", err.Error())
-	}
-
 	base := o.Env
 	if base == nil {
 		base = os.Environ()
 	}
 	env := sanitizedNonClaudeEnv(base)
 
-	root, err := preparePrivateDir(base, o.MkdirTemp)
-	if err != nil {
-		return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", err.Error())
-	}
-	defer removePrivateDir(root)
-
-	dirs := map[string]string{
-		"cwd":        filepath.Join(root, "cwd"),
-		"home":       filepath.Join(root, "home"),
-		"configHome": filepath.Join(root, "config-home"),
-		"config":     filepath.Join(root, "config"),
-		"dataHome":   filepath.Join(root, "data-home"),
-		"cacheHome":  filepath.Join(root, "cache-home"),
-		"stateHome":  filepath.Join(root, "state-home"),
-		"runtime":    filepath.Join(root, "runtime"),
-		"tmp":        filepath.Join(root, "tmp"),
-	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", err.Error())
+	var prog agentProgram
+	var err error
+	if o.LookPath != nil {
+		var path string
+		if path, err = o.LookPath(name); err == nil {
+			prog = agentProgram{exe: path}
 		}
+	} else {
+		// exec.LookPath on Linux; on Windows the .exe or npm shim in the check's own PATH.
+		prog, err = lookupAgent(name, env)
+	}
+	if err != nil {
+		return lookupFailure(label, app, "Install OpenCode and make sure opencode is on your PATH, then log in with opencode auth login.", err)
+	}
+	path, err := resolveExecutable(prog.exe)
+	if err != nil {
+		return agentResult(label, Failed, "Couldn't resolve the OpenCode path", "Check that opencode is on your PATH.", errDetail(err))
+	}
+
+	tree, err := preparePrivateDir(base, o.MkdirTemp)
+	if err != nil {
+		return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", errDetail(err))
+	}
+	defer func() { res = withCleanup(res, label, removeStep(tree)) }()
+
+	dirs := map[string]string{}
+	for key, dirName := range map[string]string{
+		"cwd": "cwd", "home": "home", "configHome": "config-home", "config": "config",
+		"dataHome": "data-home", "cacheHome": "cache-home", "stateHome": "state-home",
+		"runtime": "runtime", "tmp": "tmp",
+	} {
+		p, err := tree.Mkdir(dirName)
+		if err != nil {
+			return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", errDetail(err))
+		}
+		dirs[key] = p
 	}
 	configFile := filepath.Join(dirs["config"], "opencode.json")
 	if err := os.WriteFile(configFile, []byte(openCodePolicies), 0o600); err != nil {
-		return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", err.Error())
+		return agentResult(label, Failed, "Couldn't prepare a folder to check OpenCode", "", errDetail(err))
 	}
 
 	// Keep login state in its source database while moving every log/cache/config/state path into
@@ -197,7 +194,7 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 		sourceDB, err = filepath.Abs(sourceDB)
 		if err != nil {
 			return agentResult(label, Failed, "Couldn't resolve the OpenCode login database",
-				"Set OPENCODE_DB or XDG_DATA_HOME to an absolute path, then check again.", err.Error())
+				"Set OPENCODE_DB or XDG_DATA_HOME to an absolute path, then check again.", errDetail(err))
 		}
 		info, statErr := os.Stat(sourceDB)
 		switch {
@@ -212,7 +209,7 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 			// No source V2 database; keep the private path so no file is created in the user's tree.
 		default:
 			return agentResult(label, Failed, "Couldn't read OpenCode login state",
-				"Check permissions on your OpenCode data folder, then run opencode auth list in a terminal.", statErr.Error())
+				"Check permissions on your OpenCode data folder, then run opencode auth list in a terminal.", errDetail(statErr))
 		}
 	}
 
@@ -231,11 +228,13 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 	env = setEnv(env, "OPENCODE_DISABLE_CLAUDE_CODE", "1")
 	env = setEnv(env, "OPENCODE_DISABLE_AUTOUPDATE", "1")
 	env = setEnv(env, "OPENCODE_DISABLE_MODELS_FETCH", "1")
+	env = openCodePlatformEnv(env, dirs)
 
 	run := o.Exec
 	if run == nil {
 		run = runCapture
 	}
+	run = prog.capture(run)
 	dir := dirs["cwd"]
 
 	version, failed := readVersion(ctx, label, app, path, run, env, dir)
@@ -255,7 +254,7 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 	var killErr *tools.GroupKillError
 	if errors.As(runErr, &killErr) {
 		return agentResult(label, Failed, "Couldn't stop the OpenCode check",
-			"Run opencode auth list in a terminal to see what it is waiting for.", killErr.Error())
+			"Run opencode auth list in a terminal to see what it is waiting for.", errDetail(killErr))
 	}
 	if ctx.Err() != nil {
 		return agentResult(label, Failed, "OpenCode didn't answer in time",
@@ -306,7 +305,7 @@ func checkOpenCode(ctx context.Context, o OpenCodeOptions) Result {
 // HOME/.local/share. This is the same resolution the CLI uses for its usual opencode.db.
 func openCodeSourceDB(base []string) string {
 	dataDir := envValue(base, "XDG_DATA_HOME")
-	home := envValue(base, "HOME")
+	home := envValue(base, userHomeVar)
 	if dataDir == "" {
 		if home == "" {
 			home, _ = os.UserHomeDir()

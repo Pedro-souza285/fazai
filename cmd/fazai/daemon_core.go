@@ -21,9 +21,6 @@ import (
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
-	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
-	"github.com/nathabonfim59/fazai/internal/desktop/niri"
-	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
 	"github.com/nathabonfim59/fazai/internal/health"
 	"github.com/nathabonfim59/fazai/internal/hexapi"
 	"github.com/nathabonfim59/fazai/internal/ipc"
@@ -53,15 +50,29 @@ type watcher interface {
 
 var _ watcher = (*takeover.Runner)(nil)
 
+// backends is the platform's desktop services for the daemon core, built by desktopBackends in
+// platform_<os>.go: Wayland, niri and AT-SPI on Linux; Win32 (DXGI capture, SendInput) and UI
+// Automation on Windows. buildCore owns whichever of Screen and A11y implement io.Closer and
+// closes them on a failed construction and at shutdown.
+type backends struct {
+	Screen  desktop.Screen
+	Input   desktop.Input
+	Windows desktop.Windows
+	A11y    desktop.A11y
+}
+
 // coreDeps is everything the daemon core drives. Production fills it from the real desktop in
 // newCore; tests fill it with fakes. Both go through buildCore, so a test exercises the same
 // wiring the daemon runs.
 type coreDeps struct {
 	Settings core.Settings
-	Screen   desktop.Screen
-	Input    desktop.Input
-	Windows  desktop.Windows
-	Overlay  core.Overlay // nil draws nothing
+	// Screen captures the desktop. When it also implements io.Closer (win32.Screen keeps DXGI
+	// duplications), the core owns it like A11y: it is closed after the controller and the
+	// background work have stopped, and when construction fails.
+	Screen  desktop.Screen
+	Input   desktop.Input
+	Windows desktop.Windows
+	Overlay core.Overlay // nil draws nothing
 
 	// A11y backs elements, click_element and set_text; nil leaves them reporting that
 	// accessibility is unavailable. When it also implements io.Closer, the core owns it: the core
@@ -101,10 +112,11 @@ type coreDeps struct {
 	CloseTimeout time.Duration
 }
 
-// newCore builds the production core: real Wayland screen and input, niri windows, Hex, Claude
-// Code, the evdev watcher, the XDG settings and history store and the setup probes. Nothing is
-// started or opened here (the saved history is read); the first screenshot or dictation reports a
-// missing compositor protocol or Hex in plain words, and the probes run once Run starts.
+// newCore builds the production core: the platform's desktop backends (platform_<os>.go: Wayland,
+// niri and AT-SPI on Linux; Win32 and UI Automation on Windows), Hex, the selected agent, the
+// takeover watcher, the settings and history store and the setup probes. Nothing is started or
+// opened here (the saved history is read); the first screenshot or dictation reports a missing
+// compositor protocol or Hex in plain words, and the probes run once Run starts.
 func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePart, error) {
 	store, err := config.New(config.Dirs{})
 	if err != nil {
@@ -114,26 +126,22 @@ func newCore(ctx context.Context, overlay core.Overlay, _ daemonOptions) (corePa
 	if err != nil {
 		return nil, fmt.Errorf("settings: %w", err)
 	}
-	nc := &niri.Client{}
-	screen := &wayland.Screen{}
-	if nc.Available() {
-		screen.FocusedOutput = nc.FocusedOutput
-	}
-	// The AT-SPI backend dials the accessibility bus on its first call, so a daemon without one
-	// still starts and elements fails in plain words. buildCore owns it and closes it.
-	a11y := atspi.New(atspi.Config{Windows: nc})
-	// A cleaner that cannot prove a safe memory-only runtime leaves everything in place. Startup
-	// continues either way; the diagnostic carries no auth data or session contents.
+	// A cleaner that cannot verify the root it would clean (a memory-only runtime directory on
+	// Linux, a private per-user folder on Windows) leaves everything in place. Startup continues
+	// either way; the diagnostic carries no auth data or session contents.
 	if err := agent.CleanupStaleOpenCodeDirs(nil); err != nil {
 		slog.Warn("stale OpenCode session cleanup incomplete", "err", agent.SanitizeDiag(err.Error()))
 	}
+	// The backends open nothing until first use. From here on buildCore owns the closable ones
+	// (the screen's capture state, the accessibility backend) and closes them on every path.
+	b := desktopBackends()
 	return buildCore(ctx, coreDeps{
 		Settings:    settings,
-		Screen:      screen,
-		Input:       wayland.NewInput(),
-		Windows:     nc,
+		Screen:      b.Screen,
+		Input:       b.Input,
+		Windows:     b.Windows,
 		Overlay:     overlay,
-		A11y:        a11y,
+		A11y:        b.A11y,
 		Store:       store,
 		CheckHealth: daemonHealthCheck,
 		ListModels:  agent.ListModels,
@@ -152,26 +160,25 @@ func daemonHealthCheck(ctx context.Context, kind core.AgentKind) health.Report {
 // daemonChecker is doctor's probe set without takeover or browser: the daemon's own watcher and
 // bridge report those live, and a takeover probe would open the input devices a second time. The
 // selected agent is chosen again for every run so a settings switch never answers with the
-// previous CLI. The accessibility probe dials a connection of its own, separate from the backend
-// the tools use.
+// previous CLI. The desktop probes come from platform_<os>.go; the accessibility probe dials a
+// connection of its own, separate from the backend the tools use.
 func daemonChecker(kind core.AgentKind) *health.Checker {
-	return &health.Checker{Probes: []health.Probe{
+	return &health.Checker{Probes: append([]health.Probe{
 		health.AgentProbe(kind),
 		health.HexProbe(health.HexOptions{}),
-		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
-		health.A11yProbe(dialA11y),
-	}}
+	}, desktopProbes()...)}
 }
 
 // buildCore is the one constructor of the daemon core. ctx is the daemon's lifetime; the core
 // derives its own from it and Close ends it even when the UI returned first.
 func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
-	// The core owns the browser bridge and a closable A11y from here on: a failed construction
-	// must not leak either one.
+	// The core owns the browser bridge, a closable Screen and a closable A11y from here on: a
+	// failed construction must not leak any of them.
 	bridge := d.Browser
 	if bridge == nil {
 		bridge = browser.New()
 	}
+	screenCloser, _ := d.Screen.(io.Closer)
 	closer, _ := d.A11y.(io.Closer)
 	defer func() {
 		if err == nil {
@@ -179,6 +186,11 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 		}
 		if cerr := bridge.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("core: closing browser bridge after construction failure: %w", cerr))
+		}
+		if screenCloser != nil {
+			if cerr := screenCloser.Close(); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("core: closing screen capture after construction failure: %w", cerr))
+			}
 		}
 		if closer != nil {
 			// A cleanup failure is reported next to the cause, not instead of it.
@@ -238,7 +250,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 	}
 	ctlRef.Store(ctl)
 	c := &daemonCore{
-		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel, a11y: closer, browser: bridge,
+		ctl: ctl, watcher: d.Watcher, life: life, cancel: cancel, screen: screenCloser, a11y: closer, browser: bridge,
 		retry: d.WatcherRetry, faultEvery: d.FaultEvery, closeTimeout: d.CloseTimeout,
 	}
 	if c.retry <= 0 {
@@ -261,6 +273,7 @@ type daemonCore struct {
 
 	life   context.Context // ends at Close or when the daemon's context ends
 	cancel context.CancelFunc
+	screen io.Closer // the screen's capture state when the core owns it; closed before a11y
 	a11y   io.Closer // the accessibility backend when the core owns one; closed last
 
 	retry, faultEvery, closeTimeout time.Duration
@@ -408,6 +421,11 @@ func (c *daemonCore) Close() error {
 	// interrupt a stuck bus call owned by tool cleanup.
 	if err := c.browser.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("core: closing browser bridge: %w", err))
+	}
+	if c.screen != nil {
+		if err := c.screen.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("core: closing screen capture: %w", err))
+		}
 	}
 	if c.a11y != nil {
 		if err := c.a11y.Close(); err != nil {

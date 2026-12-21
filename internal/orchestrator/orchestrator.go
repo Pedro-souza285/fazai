@@ -243,6 +243,21 @@ var (
 	ErrClosed       = errors.New("fazai is shutting down")
 )
 
+// ErrYoloDuringTurn refuses turning yolo on while a turn is active, so a running turn never loses
+// the approval run_command always needs outside yolo. Its text is shown to the user. Callers that
+// can't import this package recognize it with errors.As on
+// interface{ YoloRequiresIdle() bool }.
+var ErrYoloDuringTurn error = yoloDuringTurnError{}
+
+type yoloDuringTurnError struct{}
+
+func (yoloDuringTurnError) Error() string {
+	return "Wait for the current turn to finish before turning on Yolo"
+}
+
+// YoloRequiresIdle reports that the same change is accepted once no turn is active.
+func (yoloDuringTurnError) YoloRequiresIdle() bool { return true }
+
 // Controller implements core.Controller plus the daemon-side tool and takeover entry points.
 type Controller struct {
 	deps Dependencies

@@ -143,6 +143,15 @@ func ResolveCodexExecutable(name string) (string, error) {
 	return resolveExecutable(name, "codex")
 }
 
+// ResolveCodexCommand returns the argument vector prefix that runs Codex: the absolute program
+// followed by any fixed leading arguments, to which the caller appends Codex's own arguments.
+// An empty name means codex on PATH. On Linux the prefix is exactly ResolveCodexExecutable's
+// path. On Windows an npm .cmd shim is read, never run, and becomes node.exe plus its script
+// (winsys.ResolveAgent), looked up in env's PATH, so cmd.exe never parses an argument.
+func ResolveCodexCommand(name string, env []string) ([]string, error) {
+	return resolveAgentCommand(name, "codex", env)
+}
+
 type codexVersionProcessFunc func(context.Context, tools.Cmd) (tools.CmdResult, error)
 
 // checkCodexVersion runs the resolved executable's --version probe with exactly the isolated
@@ -162,7 +171,7 @@ func checkCodexVersion(ctx context.Context, spec *codexLaunchSpec, run codexVers
 	probeCtx, cancel := context.WithTimeout(ctx, codexVersionProbeTimeout)
 	defer cancel()
 	res, err := run(probeCtx, tools.Cmd{
-		Argv:      []string{spec.exe, "--version"},
+		Argv:      append(append([]string{spec.exe}, spec.lead...), "--version"),
 		Dir:       spec.cwd,
 		Env:       append([]string(nil), spec.env...),
 		MaxOutput: codexVersionMaxOutput,

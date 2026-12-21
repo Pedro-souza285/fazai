@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
@@ -29,10 +27,10 @@ type ExecFunc func(ctx context.Context, exe string, args, env []string, dir stri
 // ClaudeOptions configures ClaudeProbe. The zero value checks the `claude` on PATH.
 type ClaudeOptions struct {
 	Executable string                                    // "" = claude from PATH
-	LookPath   func(string) (string, error)              // default exec.LookPath
+	LookPath   func(string) (string, error)              // default exec.LookPath; on Windows the .exe or npm shim in Env's PATH
 	Env        []string                                  // KEY=VALUE base; default os.Environ(). Always passed through agent.SanitizedEnv
 	Exec       ExecFunc                                  // default runs the program for real
-	MkdirTemp  func(dir, pattern string) (string, error) // default os.MkdirTemp; the working directory is always an empty private one
+	MkdirTemp  func(dir, pattern string) (string, error) // default os.MkdirTemp (the private tree on Windows); the working directory is always an empty private one
 }
 
 // maxCapture bounds what is read from the program; the answer is a few hundred bytes.
@@ -59,52 +57,57 @@ func claudeResult(status Status, summary, fix, detail string) Result {
 	return Result{Check: Claude, Required: true, Status: status, Summary: summary, Fix: fix, Detail: detail}
 }
 
-func checkClaude(ctx context.Context, o ClaudeOptions) Result {
+func checkClaude(ctx context.Context, o ClaudeOptions) (res Result) {
 	name := o.Executable
 	if name == "" {
 		name = "claude"
 	}
-	look := o.LookPath
-	if look == nil {
-		look = exec.LookPath
-	}
-	path, err := look(name)
-	if err != nil {
-		switch {
-		case errors.Is(err, fs.ErrPermission):
-			return claudeResult(Failed, "Claude Code can't be run", "Check that the claude program is executable by your user.", err.Error())
-		default:
-			return claudeResult(Failed, "Claude Code isn't installed",
-				"Install Claude Code and make sure claude is on your PATH, then log in with claude auth login.", err.Error())
-		}
-	}
-
 	base := o.Env
 	if base == nil {
 		base = os.Environ()
 	}
 	env := agent.SanitizedEnv(base) // injected variables get the same allowlist as the real ones
+
+	var prog agentProgram
+	var err error
+	if o.LookPath != nil {
+		var path string
+		if path, err = o.LookPath(name); err == nil {
+			prog = agentProgram{exe: path}
+		}
+	} else {
+		// exec.LookPath on Linux; on Windows the .exe or npm shim in the check's own PATH.
+		prog, err = lookupAgent(name, env)
+	}
+	if err != nil {
+		r := lookupFailure("Claude Code", "claude",
+			"Install Claude Code and make sure claude is on your PATH, then log in with claude auth login.", err)
+		r.Label = ""
+		return r
+	}
+
 	run := o.Exec
 	if run == nil {
 		run = runProgram
 	}
-	mk := o.MkdirTemp
-	if mk == nil {
-		mk = os.MkdirTemp
-	}
+	run = prog.stdout(run)
 	// Claude Code reads project files from its working directory; an empty private one keeps this
 	// check from ever touching the user's.
-	dir, err := mk("", "fazai-health-")
+	tree, err := claudePrivateTree(base, o.MkdirTemp)
 	if err != nil {
-		return claudeResult(Failed, "Couldn't prepare a folder to check Claude Code", "", err.Error())
+		return claudeResult(Failed, "Couldn't prepare a folder to check Claude Code", "", errDetail(err))
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
+	defer func() {
+		res = withCleanup(res, "Claude Code", removeStep(tree))
+		res.Label = ""
+	}()
+	dir := tree.Root()
 
-	stdout, runErr := run(ctx, path, []string{"auth", "status"}, env, dir)
+	stdout, runErr := run(ctx, prog.exe, []string{"auth", "status"}, env, dir)
 	var killErr *tools.GroupKillError
 	if errors.As(runErr, &killErr) {
 		// The check may still be running: don't claim it was stopped.
-		return claudeResult(Failed, "Couldn't stop the Claude Code check", "Run claude auth status in a terminal to see what it is waiting for.", killErr.Error())
+		return claudeResult(Failed, "Couldn't stop the Claude Code check", "Run claude auth status in a terminal to see what it is waiting for.", errDetail(killErr))
 	}
 	if ctx.Err() != nil {
 		return claudeResult(Failed, "Claude Code didn't answer in time",

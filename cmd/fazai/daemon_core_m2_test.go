@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -193,7 +194,7 @@ type m2Opts struct {
 
 // m2Env is the environment the daemon would hand to a command: the runner must see it filtered.
 func m2Env() []string {
-	return []string{"PATH=/usr/bin", "HOME=/home/fake", "LANG=C", "ANTHROPIC_API_KEY=sk-test", "FAZAI_MCP_SESSION=cap"}
+	return []string{"PATH=" + filepath.Join(testFakeHome, "bin"), "HOME=" + testFakeHome, "LANG=C", "ANTHROPIC_API_KEY=sk-test", "FAZAI_MCP_SESSION=cap"}
 }
 
 func newM2(t *testing.T, o m2Opts, steps stepsFn) *m2 {
@@ -222,7 +223,7 @@ func newM2(t *testing.T, o m2Opts, steps stepsFn) *m2 {
 		mod: func(d *coreDeps, _ string) {
 			d.A11y = m.a11y
 			d.Overlay = m.ov
-			d.Exec = tools.Exec{Runner: m.run, Environ: m2Env, Dir: "/home/fake"}
+			d.Exec = tools.Exec{Runner: m.run, Environ: m2Env, Dir: testFakeHome}
 			if o.tune != nil {
 				o.tune(d)
 			}
@@ -375,7 +376,7 @@ func TestM2PreparedFlagsAcrossTheRegistry(t *testing.T) {
 	reg, err := tools.New(tools.Dependencies{
 		Screen: &fakedesk.Screen{}, Input: &fakedesk.Input{}, Windows: fakedesk.NewWindows(),
 		A11y: &fakedesk.A11y{}, Overlay: core.NopOverlay{},
-		Exec: tools.Exec{Runner: newRecRunner(), Environ: m2Env, Dir: "/home/fake"},
+		Exec: tools.Exec{Runner: newRecRunner(), Environ: m2Env, Dir: testFakeHome},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +431,7 @@ func TestM2PreparedFlagsAcrossTheRegistry(t *testing.T) {
 		{"focus_window", `{"id":"niri:2"}`},
 		{"click_element", `{"snapshot":"snap-1","ref":2}`},
 		{"set_text", `{"snapshot":"snap-1","ref":1,"text":"t"}`},
-		{"launch_app", `{"app":"firefox"}`},
+		{"launch_app", launchArgs(t)},
 		{"open_url", `{"url":"https://example.com/"}`},
 		{"clipboard_set", `{"text":"t"}`},
 		{"run_command", `{"command":"true"}`},
@@ -589,7 +590,7 @@ func TestM2RunCommandAlwaysAsksAndRunsOnlyAfterAllow(t *testing.T) {
 			if req.Approval == nil {
 				t.Fatal("approval requested without an approval")
 			}
-			if want := "echo hi\n(in /home/fake, stops after 30s)"; req.Approval.Detail != want {
+			if want := "echo hi\n(in " + testFakeHome + ", stops after 30s)"; req.Approval.Detail != want {
 				t.Errorf("approval detail = %q, want the exact command and directory %q", req.Approval.Detail, want)
 			}
 			if req.Approval.Title != "Run this command?" {
@@ -610,13 +611,13 @@ func TestM2RunCommandAlwaysAsksAndRunsOnlyAfterAllow(t *testing.T) {
 				t.Fatalf("%d runs, want exactly 1: %+v", len(runs), runs)
 			}
 			cmd := runs[0]
-			if want := []string{"/bin/sh", "-c", "echo hi"}; !slices.Equal(cmd.Argv, want) {
+			if want := wantShellArgv(t, "echo hi"); !slices.Equal(cmd.Argv, want) {
 				t.Errorf("argv = %q, want %q", cmd.Argv, want)
 			}
-			if cmd.Dir != "/home/fake" || !cmd.ReapGroup || cmd.Detached || cmd.MaxOutput <= 0 {
+			if cmd.Dir != testFakeHome || !cmd.ReapGroup || cmd.Detached || cmd.MaxOutput <= 0 {
 				t.Errorf("cmd = %+v", cmd)
 			}
-			if !slices.Contains(cmd.Env, "HOME=/home/fake") {
+			if !slices.Contains(cmd.Env, "HOME="+testFakeHome) {
 				t.Errorf("env %q lacks HOME", cmd.Env)
 			}
 			for _, kv := range cmd.Env {
@@ -701,10 +702,31 @@ func TestM2RunCommandDeniedExpiredOrCancelledNeverRuns(t *testing.T) {
 
 // ---- helper tools through the fake exec and overlay ----
 
+// m2DesktopHelpers is what launch_app, open_url and the clipboard tools hand the injected runner
+// on this platform (desktopHelperFixture): a launchable app, the reply naming it, the clipboard
+// reader's argv[0], and the exact argv of launch, open, clipboard set and clipboard get.
+type m2DesktopHelpers struct {
+	app, launched, clipGet string
+	argv                   [][]string
+}
+
+// launchArgs is launch_app's arguments for an app that is valid here and never looked up or
+// started for real (only the injected runner sees it).
+func launchArgs(t *testing.T) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]string{"app": desktopHelperFixture(t).app})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
+	fx := desktopHelperFixture(t)
+	launch := launchArgs(t)
 	outs := make(chan toolOut, 16)
 	m := newM2(t, m2Opts{}, func(ctx context.Context, call callFn) {
-		outs <- call(ctx, "launch_app", `{"app":"firefox.desktop"}`)
+		outs <- call(ctx, "launch_app", launch)
 		outs <- call(ctx, "launch_app", `{"app":"x; rm -rf ~"}`)
 		outs <- call(ctx, "open_url", `{"url":"https://example.com/a?b=1"}`)
 		outs <- call(ctx, "open_url", `{"url":"file:///etc/passwd"}`)
@@ -718,7 +740,7 @@ func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
 		outs <- call(ctx, "clear_annotations", ``)
 	})
 	m.run.setReply(func(c tools.Cmd) tools.CmdResult {
-		if c.Argv[0] == "wl-paste" {
+		if c.Argv[0] == fx.clipGet {
 			return tools.CmdResult{Stdout: []byte("pasted")}
 		}
 		return tools.CmdResult{}
@@ -736,7 +758,7 @@ func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
 			t.Errorf("call %d: failed = %v, text %q", i, got[i].failed(), got[i].text())
 		}
 	}
-	if !strings.Contains(got[0].text(), "Launched firefox.") {
+	if !strings.Contains(got[0].text(), fx.launched) {
 		t.Errorf("launch_app = %q", got[0].text())
 	}
 	if !strings.Contains(got[5].text(), "pasted") || !strings.Contains(got[5].text(), "untrusted") {
@@ -751,16 +773,11 @@ func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
 	if len(runs) != 4 {
 		t.Fatalf("%d commands started, want 4: %+v", len(runs), runs)
 	}
-	for i, want := range [][]string{
-		{"gtk-launch", "firefox"},
-		{"xdg-open", "https://example.com/a?b=1"},
-		{"wl-copy", "--type", "text/plain;charset=utf-8"},
-		{"wl-paste", "--no-newline", "--type", "text"},
-	} {
+	for i, want := range fx.argv {
 		if !slices.Equal(runs[i].Argv, want) {
 			t.Errorf("command %d argv = %q, want %q", i, runs[i].Argv, want)
 		}
-		if runs[i].Dir != "/home/fake" {
+		if runs[i].Dir != testFakeHome {
 			t.Errorf("command %d dir = %q", i, runs[i].Dir)
 		}
 		for _, kv := range runs[i].Env {
@@ -775,7 +792,7 @@ func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
 		}
 	}
 	if string(runs[2].Stdin) != "--hello" {
-		t.Errorf("wl-copy stdin = %q, want the text (never argv)", runs[2].Stdin)
+		t.Errorf("clipboard set stdin = %q, want the text (never argv)", runs[2].Stdin)
 	}
 
 	// Annotations: screenshot pixels become desktop logical points (1280x800 image of a 1536x960 output).
@@ -940,6 +957,7 @@ func TestM2EscapeWhileACommandAwaitsApprovalDeniesIt(t *testing.T) {
 }
 
 func TestM2UnhealthyTakeoverRefusesActingToolsButNotReaders(t *testing.T) {
+	launch := launchArgs(t)
 	w := newFakeWatcher()
 	w.behave = func(_ int, ctx context.Context, _ func(takeover.Health)) error {
 		<-ctx.Done() // never reports: takeover detection stays down
@@ -949,7 +967,7 @@ func TestM2UnhealthyTakeoverRefusesActingToolsButNotReaders(t *testing.T) {
 	m := newM2(t, m2Opts{startUnhealthy: true, tune: func(d *coreDeps) { d.Watcher = w }}, func(ctx context.Context, call callFn) {
 		outs <- call(ctx, "run_command", `{"command":"echo hi"}`)
 		outs <- call(ctx, "clipboard_set", `{"text":"x"}`)
-		outs <- call(ctx, "launch_app", `{"app":"firefox"}`)
+		outs <- call(ctx, "launch_app", launch)
 		outs <- call(ctx, "elements", `{}`)
 	})
 	c := m.subscribe()
@@ -1077,6 +1095,7 @@ func TestCoreCloseReportsA11yCloseFailure(t *testing.T) {
 }
 
 func TestNewCoreOwnsALazyAtspiBackend(t *testing.T) {
+	isolateProfile(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	c, err := newCore(context.Background(), core.NopOverlay{}, daemonOptions{})
@@ -1142,14 +1161,14 @@ func TestM2VerticalToolTourWithFakeClaude(t *testing.T) {
 			InterruptTimeout: 2 * time.Second, ShutdownTimeout: 2 * time.Second,
 		}
 		d.A11y, d.Overlay = a11y, ov
-		d.Exec = tools.Exec{Runner: run, Environ: m2Env, Dir: "/home/fake"}
+		d.Exec = tools.Exec{Runner: run, Environ: m2Env, Dir: testFakeHome}
 	}})
 	c := h.subscribe()
 	h.ask("do the m2-tour")
 
 	// The tour is one blocked call away from done: run_command waits for the user.
 	req := c.untilKind(core.EvApprovalRequested)
-	if req.Approval == nil || req.Approval.Detail != "echo vertical\n(in /home/fake, stops after 30s)" {
+	if req.Approval == nil || req.Approval.Detail != "echo vertical\n(in "+testFakeHome+", stops after 30s)" {
 		t.Fatalf("approval = %+v", req.Approval)
 	}
 	if n := len(run.runs()); n != 0 {
@@ -1166,7 +1185,7 @@ func TestM2VerticalToolTourWithFakeClaude(t *testing.T) {
 		t.Errorf("accessibility log = %q, want %q", a11y.Log, want)
 	}
 	runs := run.runs()
-	if len(runs) != 1 || !slices.Equal(runs[0].Argv, []string{"/bin/sh", "-c", "echo vertical"}) {
+	if len(runs) != 1 || !slices.Equal(runs[0].Argv, wantShellArgv(t, "echo vertical")) {
 		t.Errorf("runs = %+v, want the one approved shell command", runs)
 	}
 	if anns := ov.annotations(); len(anns) != 1 || anns[0].Kind != core.AnnLabel || anns[0].From != (desktop.Point{X: 768, Y: 480}) {

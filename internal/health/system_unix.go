@@ -1,3 +1,5 @@
+//go:build !windows
+
 package health
 
 import (
@@ -74,27 +76,14 @@ func compositorHint(getenv func(string) string) string {
 	return "fazai needs a compositor with virtual pointer, virtual keyboard and screencopy, such as niri or sway."
 }
 
-// A11yProbe checks that the accessibility bus can be reached. dial connects (and closes) via the
-// AT-SPI package once it exists; nil reports the check as skipped. The feature is optional:
-// without it fazai works from screenshots alone.
-func A11yProbe(dial func(ctx context.Context) error) Probe {
-	return Probe{Checks: []Check{A11y}, Run: func(ctx context.Context) []Result {
-		r := Result{Check: A11y}
-		switch {
-		case dial == nil:
-			r.Status, r.Summary = Skipped, "Accessibility bus isn't checked in this build"
-		default:
-			if err := dial(ctx); err != nil {
-				r.Status, r.Summary = Failed, "The accessibility bus isn't available"
-				r.Fix = "Optional: start at-spi2-core to let fazai read window text; fazai works from screenshots without it."
-				r.Detail = err.Error()
-				if ctx.Err() != nil {
-					r.Summary = "The accessibility bus didn't answer in time"
-				}
-			} else {
-				r.Status, r.Summary = OK, "Accessibility bus reachable"
-			}
-		}
-		return []Result{r}
-	}}
+// platformA11yTitle names the A11y check on Linux.
+const platformA11yTitle = "Accessibility bus"
+
+// platformA11y is the accessibility check's text on Linux: the AT-SPI bus.
+var platformA11y = a11yText{
+	skipped: "Accessibility bus isn't checked in this build",
+	ok:      "Accessibility bus reachable",
+	missing: "The accessibility bus isn't available",
+	late:    "The accessibility bus didn't answer in time",
+	fix:     "Optional: start at-spi2-core to let fazai read window text; fazai works from screenshots without it.",
 }

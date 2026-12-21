@@ -1,6 +1,8 @@
 package copybook_test
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -19,6 +21,7 @@ var englishTray = map[copybook.Key]string{
 	copybook.TrayPause:           "Pause",
 	copybook.TrayResume:          "Resume",
 	copybook.TrayQuit:            "Quit",
+	copybook.YoloRequiresIdle:    "Yolo mode can be turned on when fazai is idle.",
 }
 
 func TestEnglishTrayStrings(t *testing.T) {
@@ -50,5 +53,35 @@ func TestTrayCopyStyle(t *testing.T) {
 		if s != strings.TrimSpace(s) {
 			t.Errorf("%q = %q has stray whitespace", k, s)
 		}
+	}
+}
+
+// yoloRefusal has the method the backend marks its Yolo refusal with.
+type yoloRefusal struct{ requiresIdle bool }
+
+func (e yoloRefusal) Error() string          { return "orchestrator: turn is running" }
+func (e yoloRefusal) YoloRequiresIdle() bool { return e.requiresIdle }
+
+func TestYoloRefusal(t *testing.T) {
+	copied := copybook.Text(copybook.YoloRequiresIdle)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"unrelated", errors.New("settings are locked"), ""},
+		{"refusal", yoloRefusal{true}, copied},
+		{"wrapped", fmt.Errorf("ctl: %w", fmt.Errorf("update settings: %w", yoloRefusal{true})), copied},
+		{"joined", errors.Join(errors.New("other"), yoloRefusal{true}), copied},
+		{"false", yoloRefusal{false}, ""},
+		{"wrapped false", fmt.Errorf("ctl: %w", yoloRefusal{false}), ""},
+		{"same words without the method", errors.New(yoloRefusal{true}.Error()), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := copybook.YoloRefusal(tc.err); got != tc.want {
+				t.Errorf("YoloRefusal(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }

@@ -19,8 +19,6 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/config"
 	"github.com/nathabonfim59/fazai/internal/core"
-	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
-	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
 	"github.com/nathabonfim59/fazai/internal/health"
 	"github.com/nathabonfim59/fazai/internal/ipc"
 	"github.com/nathabonfim59/fazai/internal/takeover"
@@ -64,16 +62,17 @@ var errBrowserStatusMalformed = errors.New("browser.status response did not incl
 // doctorChecker is the production probe set. The daemon builds the same checks minus takeover,
 // whose health its own watcher reports live, and minus browser, whose session it reports live.
 // Takeover is required unless the user turned it off in Settings, in which case a failure only
-// warns. The accessibility bus and browser extension are optional.
+// warns. The desktop probes come from platform_<os>.go. The accessibility backend and browser
+// extension are optional.
 func doctorChecker(s core.Settings, w health.Watcher) *health.Checker {
-	return &health.Checker{Probes: []health.Probe{
+	probes := []health.Probe{
 		health.AgentProbe(s.Agent),
 		health.HexProbe(health.HexOptions{}),
 		health.TakeoverProbe(w, s.NeedTakeover),
-		health.WaylandProbe(health.WaylandOptions{Capabilities: wayland.ProbeCapabilities}),
-		health.A11yProbe(dialA11y),
-		browserStatusProbe(""),
-	}}
+	}
+	probes = append(probes, desktopProbes()...)
+	probes = append(probes, browserStatusProbe(""))
+	return &health.Checker{Probes: probes}
 }
 
 // browserStatusProbe asks the running daemon whether its extension session is live. The browser
@@ -135,15 +134,6 @@ func queryBrowserStatus(ctx context.Context, socket string) (string, error) {
 		return "", errBrowserStatusMalformed
 	}
 	return *res.Status, nil
-}
-
-// dialA11y connects to the accessibility bus and closes the connection at once.
-func dialA11y(ctx context.Context) error {
-	t, err := atspi.Dial(ctx)
-	if err != nil {
-		return err
-	}
-	return t.Close()
 }
 
 // doctor runs the checks, prints the report to w and returns an error when a required check failed.

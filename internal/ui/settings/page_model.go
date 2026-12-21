@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 )
 
 // state is the settings page without GTK: what the form holds, what the last save said, the
@@ -90,7 +91,7 @@ func (s *state) save() {
 		return
 	}
 	if err := s.form.save(s.ctl, s.applied); err != nil {
-		s.failed, s.saved = err.Error(), false
+		s.failed, s.saved = saveFailure(err), false
 		return
 	}
 	s.failed, s.saved = "", true
@@ -98,6 +99,15 @@ func (s *state) save() {
 		s.invalidateHealthOnSavedAgentChange(beforeAgent)
 		s.ctl.Recheck()
 	}
+}
+
+// saveFailure is the text shown for a refused save: our copy when Yolo has to wait until
+// fazai is idle, otherwise the error as it came.
+func saveFailure(err error) string {
+	if text := copybook.YoloRefusal(err); text != "" {
+		return text
+	}
+	return err.Error()
 }
 
 // discard drops every draft and the last error.

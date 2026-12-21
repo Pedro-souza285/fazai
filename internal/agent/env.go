@@ -52,11 +52,16 @@ var secretEnv = map[string]bool{
 	"http_proxy": true, "https_proxy": true, "all_proxy": true,
 }
 
-// secretValues returns the credential values present in env (KEY=VALUE entries).
+// secretValues returns the credential values present in env (KEY=VALUE entries). Names are
+// compared as the platform compares them (envFold), so on Windows "Https_Proxy" is a secret too.
 func secretValues(env []string) []string {
+	secret := make(map[string]bool, len(secretEnv))
+	for k := range secretEnv {
+		secret[envFold(k)] = true
+	}
 	var out []string
 	for _, kv := range env {
-		if k, v, ok := strings.Cut(kv, "="); ok && secretEnv[k] && v != "" {
+		if k, v, ok := strings.Cut(kv, "="); ok && secret[envFold(k)] && v != "" {
 			out = append(out, v)
 		}
 	}
@@ -65,8 +70,20 @@ func secretValues(env []string) []string {
 
 // sanitizedEnv builds the environment for the Claude process from base (KEY=VALUE entries).
 // The result is deterministic (sorted) and always ends with the fazai-controlled variables.
+//
+// Names are matched as the platform matches them (envFold): on Windows "Path" and "PATH" are one
+// variable, the last occurrence wins as in os/exec, it is emitted under its allowlisted spelling,
+// and a case variant can neither slip past envDenied nor shadow a fazai-controlled value.
 func sanitizedEnv(base []string) []string {
-	kept := map[string]string{}
+	allow := map[string]string{} // folded name -> spelling emitted
+	for k := range envAllow {
+		addEnvAllow(allow, k)
+	}
+	for _, k := range platformEnvAllow {
+		addEnvAllow(allow, k)
+	}
+	type entry struct{ name, value string }
+	kept := map[string]entry{}
 	for _, kv := range base {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
@@ -75,23 +92,37 @@ func sanitizedEnv(base []string) []string {
 		if envDenied(k) {
 			continue
 		}
-		if envAllow[k] || strings.HasPrefix(k, "LC_") {
-			kept[k] = v
+		f := envFold(k)
+		if name, ok := allow[f]; ok {
+			kept[f] = entry{name, v}
+		} else if strings.HasPrefix(f, envFold("LC_")) {
+			kept[f] = entry{k, v}
 		}
 	}
 	// Fazai-controlled values win over anything inherited.
-	kept["MCP_TOOL_TIMEOUT"] = mcpToolTimeoutMS
+	kept[envFold("MCP_TOOL_TIMEOUT")] = entry{"MCP_TOOL_TIMEOUT", mcpToolTimeoutMS}
 	// No update checks or telemetry round trips from a daemon child.
-	kept["DISABLE_AUTOUPDATER"] = "1"
+	kept[envFold("DISABLE_AUTOUPDATER")] = entry{"DISABLE_AUTOUPDATER", "1"}
 
-	keys := make([]string, 0, len(kept))
-	for k := range kept {
-		keys = append(keys, k)
+	entries := make([]entry, 0, len(kept))
+	for _, e := range kept {
+		entries = append(entries, e)
 	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+kept[k])
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.name+"="+e.value)
 	}
 	return out
+}
+
+// addEnvAllow records an allowlisted name under its folded form. When two spellings fold
+// together (HTTP_PROXY and http_proxy on Windows) the upper-case one is emitted, so the result
+// does not depend on map order.
+func addEnvAllow(allow map[string]string, name string) {
+	f := envFold(name)
+	if prev, ok := allow[f]; ok && prev == strings.ToUpper(prev) {
+		return
+	}
+	allow[f] = name
 }

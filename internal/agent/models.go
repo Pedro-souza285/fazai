@@ -182,17 +182,17 @@ func privateSubdirs(priv *privateDir, names ...string) (map[string]string, error
 	return out, nil
 }
 
-func listCodexModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo, error) {
-	exe, err := resolveExecutable(deps.codexExe, "codex")
+func listCodexModels(ctx context.Context, deps catalogDeps) (_ []core.ModelInfo, retErr error) {
+	base := deps.baseEnv()
+	argv, err := ResolveCodexCommand(deps.codexExe, base)
 	if err != nil {
 		return nil, fmt.Errorf("codex model catalog: %w", err)
 	}
-	base := deps.baseEnv()
 	priv, err := newPrivateDir(base, catalogMemoryPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("codex model catalog: %w", err)
 	}
-	defer priv.remove()
+	defer removeCatalogDir(priv, "codex", &retErr)
 
 	// A scratch HOME and CODEX_HOME keep user config, hooks, plugins and credentials out of a
 	// bundled-catalog query. Codex requires the directory to exist. The bundled answer is not
@@ -212,7 +212,7 @@ func listCodexModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo, e
 		codexHome: dirs["codex"],
 	})
 	env = append(env, "CODEX_SQLITE_HOME="+dirs["codex"], "NO_COLOR=1")
-	out, err := runCatalogProgram(ctx, deps, "codex", exe, []string{"debug", "models", "--bundled"}, env, dirs["cwd"], true)
+	out, err := runCatalogProgram(ctx, deps, "codex", argv[0], catalogArgs(argv, "debug", "models", "--bundled"), env, dirs["cwd"], true)
 	if err != nil {
 		return nil, err
 	}
@@ -223,23 +223,40 @@ func listCodexModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo, e
 	return models, nil
 }
 
-func listOpenCodeModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo, error) {
-	exe, err := resolveExecutable(deps.opencodeExe, "opencode")
+// catalogArgs returns the resolved prefix's fixed leading arguments (a Windows shim's script)
+// followed by args, in a fresh slice.
+func catalogArgs(prefix []string, args ...string) []string {
+	out := append([]string(nil), prefix[1:]...)
+	return append(out, args...)
+}
+
+// removeCatalogDir removes a catalog query's private tree and reports a failure in *errp rather
+// than dropping it: a tree left behind must be visible to the caller, which then ignores the
+// models returned with the error.
+func removeCatalogDir(priv *privateDir, cli string, errp *error) {
+	if err := priv.remove(); err != nil {
+		*errp = errors.Join(*errp, fmt.Errorf("%s model catalog: %w", cli, err))
+	}
+}
+
+func listOpenCodeModels(ctx context.Context, deps catalogDeps) (_ []core.ModelInfo, retErr error) {
+	base := deps.baseEnv()
+	argv, err := resolveAgentCommand(deps.opencodeExe, "opencode", base)
 	if err != nil {
 		return nil, fmt.Errorf("opencode model catalog: %w", err)
 	}
-	base := deps.baseEnv()
+	exe := argv[0]
 	priv, err := newPrivateDir(base, catalogMemoryPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("opencode model catalog: %w", err)
 	}
-	defer priv.remove()
+	defer removeCatalogDir(priv, "opencode", &retErr)
 
 	env, cwd, err := prepareOpenCodeIsolation(base, priv)
 	if err != nil {
 		return nil, fmt.Errorf("opencode model catalog: %w", err)
 	}
-	versionOut, err := runCatalogProgram(ctx, deps, "opencode", exe, []string{"--version"}, env, cwd, false)
+	versionOut, err := runCatalogProgram(ctx, deps, "opencode", exe, catalogArgs(argv, "--version"), env, cwd, false)
 	if err != nil {
 		return nil, fmt.Errorf("check opencode version for model catalog: %w", err)
 	}
@@ -247,7 +264,7 @@ func listOpenCodeModels(ctx context.Context, deps catalogDeps) ([]core.ModelInfo
 	if !ok || !openCodeVersionAtLeast(version, openCodeMinPolicyVersion) {
 		return nil, fmt.Errorf("opencode model catalog requires OpenCode v%d.%d.%d or newer", openCodeMinPolicyVersion[0], openCodeMinPolicyVersion[1], openCodeMinPolicyVersion[2])
 	}
-	out, err := runCatalogProgram(ctx, deps, "opencode", exe, []string{"models", "--standalone", "--log-level", "none"}, env, cwd, false)
+	out, err := runCatalogProgram(ctx, deps, "opencode", exe, catalogArgs(argv, "models", "--standalone", "--log-level", "none"), env, cwd, false)
 	if err != nil {
 		return nil, err
 	}
@@ -332,11 +349,11 @@ func openCodeCatalogDB(base []string, privateDataHome string) (string, error) {
 
 // openCodeSourceDB derives the source OpenCode V2 login database path from the unsanitized base
 // environment: OPENCODE_DB (absolute, ":memory:", or relative to the data directory), then
-// XDG_DATA_HOME, then HOME/.local/share. This is the same resolution the CLI uses for its usual
+// XDG_DATA_HOME, then <home>/.local/share (HOME, or USERPROFILE on Windows). This is the same resolution the CLI uses for its usual
 // opencode.db.
 func openCodeSourceDB(base []string) string {
 	dataDir := envValue(base, "XDG_DATA_HOME")
-	home := envValue(base, "HOME")
+	home := envValue(base, userHomeVar)
 	if dataDir == "" {
 		if home == "" {
 			home, _ = os.UserHomeDir()
@@ -411,29 +428,24 @@ func openCodeVersionAtLeast(version, minimum [3]int) bool {
 // removes Claude-only credentials and controls that other agent CLIs do not need, and adds only
 // fazai-controlled isolation variables.
 func catalogEnv(base []string, overrides map[string]string) []string {
-	kept := map[string]string{}
-	for _, kv := range sanitizedEnv(base) {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			switch k {
-			case "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "MCP_TOOL_TIMEOUT", "DISABLE_AUTOUPDATER":
-				continue
+	kept := newEnvSet(sanitizedEnv(base), func(k string) bool {
+		for _, drop := range []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "MCP_TOOL_TIMEOUT", "DISABLE_AUTOUPDATER"} {
+			if envKeyEqual(k, drop) {
+				return false
 			}
-			kept[k] = v
 		}
-	}
+		return true
+	})
 	for k, v := range overrides {
-		kept[k] = v
+		kept.set(k, v)
 	}
-	keys := make([]string, 0, len(kept))
-	for k := range kept {
-		keys = append(keys, k)
+	// On Windows the profile variables follow the private HOME, XDG config/data and TMPDIR the
+	// caller chose, so no CLI falls back to the user's real profile. A no-op on Linux.
+	home, roaming, local, tmp := overrides["HOME"], overrides["XDG_CONFIG_HOME"], overrides["XDG_DATA_HOME"], overrides["TMPDIR"]
+	if home != "" && roaming != "" && local != "" && tmp != "" {
+		kept.setProfileDirs(home, roaming, local, tmp)
 	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+kept[k])
-	}
-	return out
+	return kept.list()
 }
 
 // runCatalogProgram runs one short metadata command through the reviewed shared process

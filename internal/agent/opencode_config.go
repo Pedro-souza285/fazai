@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -94,11 +93,23 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 		return nil, fmt.Errorf("agent: no OpenCode model catalog resolver")
 	}
 
+	baseEnv := opts.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	baseEnv = append([]string{}, baseEnv...)
+
 	// Resolve executables before any private working directory exists, so a relative executable
-	// or PATH lookup can never change meaning once the child has a new cwd.
-	opencodeExe, err := resolveExecutable(opts.Executable, "opencode")
+	// or PATH lookup can never change meaning once the child has a new cwd. opencodeCmd is the
+	// complete command prefix: on Linux just the absolute executable; on Windows an absolute .exe,
+	// or for an npm .cmd shim node.exe plus its script (never cmd.exe), found in the base
+	// environment's PATH rather than the daemon's.
+	opencodeCmd, err := resolveAgentCommand(opts.Executable, "opencode", baseEnv)
 	if err != nil {
-		return nil, err
+		return nil, openCodeResolveError(err)
+	}
+	if len(opencodeCmd) == 0 {
+		return nil, fmt.Errorf("agent: OpenCode executable did not resolve")
 	}
 	mcpExe := opts.MCPExecutable
 	if mcpExe == "" {
@@ -113,17 +124,11 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 		return nil, err
 	}
 
-	baseEnv := opts.Env
-	if baseEnv == nil {
-		baseEnv = os.Environ()
-	}
-	baseEnv = append([]string{}, baseEnv...)
-
 	// The launch catalog is the same bounded positive-vision ListModels query used by the
 	// picker, with this launch's already resolved executable and unsanitized base environment.
 	// Selection happens before the session credential database is located, copied or imported:
 	// a catalog with no vision model causes no auth import at all.
-	catalogModels, err := catalog(ctx, core.AgentOpenCode, catalogDeps{opencodeExe: opencodeExe, env: baseEnv})
+	catalogModels, err := catalog(ctx, core.AgentOpenCode, catalogDeps{opencodeExe: openCodeCatalogExecutable(opts.Executable, opencodeCmd), env: baseEnv})
 	if err != nil {
 		return nil, err
 	}
@@ -139,19 +144,15 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 	if err != nil {
 		return nil, err
 	}
-	runtimeRoot := envValue(baseEnv, "XDG_RUNTIME_DIR")
-	if runtimeRoot == "" {
-		return nil, fmt.Errorf("agent: OpenCode sessions require XDG_RUNTIME_DIR on a verified tmpfs")
-	}
-	// Unlike one-shot metadata probes, a session receives copied credentials. There is deliberately
-	// no /dev/shm fallback here: the private database must be under the user's verified runtime tmpfs.
-	priv, err := newPrivateDirIn([]string{runtimeRoot}, openCodeSessionMemoryPrefix)
+	// Unlike one-shot metadata probes, a session receives copied credentials, so its root comes
+	// only from the platform's session location (see openCodeSessionPrivateDir).
+	priv, err := openCodeSessionPrivateDir(baseEnv)
 	if err != nil {
 		return nil, err
 	}
 	// Lock the session root before any config write or auth command. Stale cleanup only removes
 	// unlocked marked roots, so the held lock protects preparation and the copied login database
-	// until the removed root is released by cleanup.
+	// until cleanup runs after the child is gone.
 	releaseLock, err := lockOpenCodeSession(priv)
 	if err != nil {
 		if removeErr := priv.remove(); removeErr != nil {
@@ -159,11 +160,7 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 		}
 		return nil, err
 	}
-	cleanup := func() error {
-		removeErr := priv.remove()
-		releaseErr := releaseLock()
-		return errors.Join(removeErr, releaseErr)
-	}
+	cleanup := openCodeSessionCleanup(priv, releaseLock)
 	success := false
 	defer func() {
 		if !success {
@@ -213,7 +210,7 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 
 	// Even the version probe is confined to the private database. The source login database is
 	// opened only for the credential export below, never for conversation or unrelated metadata.
-	versionOut, err := runOpenCodeCommand(ctx, run, opencodeExe, []string{"--version"}, readPrivateEnv, dirs["cwd"], nil, "version check")
+	versionOut, err := runOpenCodeCommand(ctx, run, opencodeCmd, []string{"--version"}, readPrivateEnv, dirs["cwd"], nil, "version check")
 	if err != nil {
 		return nil, err
 	}
@@ -234,10 +231,10 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 		}
 		return writeOpenCodeConfig(importConfigPath, importConfig)
 	}
-	seedResult, err := seedOpenCodeAuth(ctx, run, opencodeExe, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], selection.provider, prepareImport)
+	seedResult, err := seedOpenCodeAuth(ctx, run, opencodeCmd, exportEnv, importEnv, readPrivateEnv, dirs["cwd"], selection.provider, prepareImport)
 	if err != nil {
 		if seedResult.exportStage {
-			return nil, openCodeMissingProviderError(ctx, run, opencodeExe, exportEnv, dirs["cwd"], selection.provider, opts.Model, seedResult, err)
+			return nil, openCodeMissingProviderError(ctx, run, opencodeCmd, exportEnv, dirs["cwd"], selection.provider, opts.Model, seedResult, err)
 		}
 		return nil, err
 	}
@@ -256,8 +253,11 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 
 	success = true
 	return &openCodeLaunchSpec{
-		exe:     opencodeExe,
-		args:    []string{"acp", "--log-level", "none"},
+		// A Windows shim's fixed leading arguments (its script) go before acp, so the process
+		// layer starts exactly the program this preparation ran; on Linux the prefix is the
+		// executable alone and the argv is unchanged.
+		exe:     opencodeCmd[0],
+		args:    catalogArgs(opencodeCmd, "acp", "--log-level", "none"),
 		env:     sessionEnv,
 		cwd:     dirs["cwd"],
 		model:   selection.full,
@@ -617,69 +617,6 @@ func openCodeSessionConfig(mcpExe, cwd, socket, capability, provider, integratio
 	return out, nil
 }
 
-// writeOpenCodeConfig creates a config exclusively with mode 0600 and verifies the resulting
-// regular file before returning. The caller's private directory cleanup removes it on error.
-func writeOpenCodeConfig(path string, content []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create OpenCode config: %w", err)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("secure OpenCode config: %w", err)
-	}
-	if _, err := f.Write(content); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("write OpenCode config: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close OpenCode config: %w", err)
-	}
-	st, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("verify OpenCode config: %w", err)
-	}
-	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
-		return fmt.Errorf("OpenCode config has mode %v, want regular 0600", st.Mode())
-	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("OpenCode config owner information unavailable")
-	}
-	if int(sys.Uid) != os.Geteuid() {
-		return fmt.Errorf("OpenCode config is owned by uid %d, want %d", sys.Uid, os.Geteuid())
-	}
-	return nil
-}
-
-// prepareOpenCodePrivateDB creates the database parent and an empty database before any CLI
-// process runs. SQLite otherwise creates it through the process umask, commonly 0644; OpenCode
-// chmods it later, but credentials must never exist at that mode even transiently.
-func prepareOpenCodePrivateDB(path string) error {
-	parent := filepath.Dir(path)
-	if err := os.Mkdir(parent, 0o700); err != nil {
-		return fmt.Errorf("create OpenCode private database directory: %w", err)
-	}
-	if err := os.Chmod(parent, 0o700); err != nil {
-		return fmt.Errorf("secure OpenCode private database directory: %w", err)
-	}
-	if err := verifyPrivateRoot(parent); err != nil {
-		return fmt.Errorf("verify OpenCode private database directory: %w", err)
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create OpenCode private login database: %w", err)
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("secure OpenCode private login database: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("close OpenCode private login database: %w", err)
-	}
-	return verifyOpenCodePrivateDB(path)
-}
-
 type openCodeAuthSeedResult struct {
 	integrationID string
 	sourceList    *openCodeAuthListData
@@ -692,7 +629,7 @@ type openCodeAuthSeedResult struct {
 // Stdout and stdin both stay in memory and are bounded by the process runner. Credential buffers
 // are zeroed after use. No command output is included in errors because it can contain raw secrets.
 // exportStage reports that export or export scoping failed, before import could run.
-func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (openCodeAuthSeedResult, error) {
+func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, cmd []string, exportEnv, importEnv, listEnv []string, cwd, provider string, prepareImport func([]openCodeScopedCredential) error) (openCodeAuthSeedResult, error) {
 	seed := openCodeAuthSeedResult{integrationID: provider, exportStage: true}
 	// v2.5 auth export is not limited to registered integrations: handlers/auth/export.ts writes
 	// client.credential.list unchanged, while integration.list projects only registered integrations.
@@ -702,7 +639,7 @@ func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, 
 	var visible *openCodeAuthListData
 	if provider == "" || provider == openCodeGoProviderID {
 		seed.sourceListRun = true
-		sourceListOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, exportEnv, cwd, nil, "source auth list")
+		sourceListOut, err := runOpenCodeCommand(ctx, run, cmd, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, exportEnv, cwd, nil, "source auth list")
 		if err != nil {
 			zeroBytes(sourceListOut)
 			return seed, err
@@ -727,7 +664,7 @@ func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, 
 		exportArgs = append(exportArgs, seed.integrationID)
 	}
 	exportArgs = append(exportArgs, "--standalone", "--log-level", "none")
-	exportOut, err := runOpenCodeCommand(ctx, run, exe, exportArgs, exportEnv, cwd, nil, "auth export")
+	exportOut, err := runOpenCodeCommand(ctx, run, cmd, exportArgs, exportEnv, cwd, nil, "auth export")
 	if err != nil {
 		return seed, err
 	}
@@ -744,12 +681,12 @@ func seedOpenCodeAuth(ctx context.Context, run openCodeProcessFunc, exe string, 
 	if err := prepareImport(metadata); err != nil {
 		return seed, err
 	}
-	importOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "import", "--standalone", "--log-level", "none"}, importEnv, cwd, scoped, "auth import")
+	importOut, err := runOpenCodeCommand(ctx, run, cmd, []string{"auth", "import", "--standalone", "--log-level", "none"}, importEnv, cwd, scoped, "auth import")
 	zeroBytes(importOut)
 	if err != nil {
 		return seed, err
 	}
-	listOut, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, listEnv, cwd, nil, "auth list")
+	listOut, err := runOpenCodeCommand(ctx, run, cmd, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, listEnv, cwd, nil, "auth list")
 	if err != nil {
 		zeroBytes(listOut)
 		return seed, err
@@ -789,7 +726,7 @@ func openCodeGoCredentialIntegration(visible *openCodeAuthListData) string {
 // cancellation, deadline or a failed group kill occurred so a possibly leaked child is never
 // hidden; generic probe failures, malformed or unknown source schemas and missing logins leave
 // the original error.
-func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, exe string, sourceEnv []string, cwd, provider, requestedModel string, seed openCodeAuthSeedResult, cause error) error {
+func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, cmd []string, sourceEnv []string, cwd, provider, requestedModel string, seed openCodeAuthSeedResult, cause error) error {
 	if provider == "" || requestedModel == "" || ctx.Err() != nil {
 		return cause
 	}
@@ -811,7 +748,7 @@ func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, 
 		}
 		parsed = *seed.sourceList
 	} else {
-		out, err := runOpenCodeCommand(ctx, run, exe, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, sourceEnv, cwd, nil, "source auth list")
+		out, err := runOpenCodeCommand(ctx, run, cmd, []string{"auth", "list", "--format", "json", "--standalone", "--log-level", "none"}, sourceEnv, cwd, nil, "source auth list")
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return errors.Join(cause, err)
@@ -862,7 +799,7 @@ func openCodeAuthListProvesMissingProvider(parsed openCodeAuthListData, integrat
 // runOpenCodeCommand runs one bounded CLI command through the reviewed process supervisor. The
 // stdin byte slice is already bounded by the caller; stdout/stderr use the same cap. Nonzero exit
 // details stay generic because OpenCode writes auth errors (and possibly credential material) to stderr.
-func runOpenCodeCommand(ctx context.Context, run openCodeProcessFunc, exe string, args, env []string, cwd string, stdin []byte, action string) ([]byte, error) {
+func runOpenCodeCommand(ctx context.Context, run openCodeProcessFunc, cmd []string, args, env []string, cwd string, stdin []byte, action string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("agent: OpenCode %s: %w", action, err)
 	}
@@ -871,7 +808,10 @@ func runOpenCodeCommand(ctx context.Context, run openCodeProcessFunc, exe string
 	}
 	cctx, cancel := context.WithTimeout(ctx, openCodeAuthCommandTimeout)
 	defer cancel()
-	argv := append([]string{exe}, args...)
+	if len(cmd) == 0 || cmd[0] == "" {
+		return nil, fmt.Errorf("agent: OpenCode %s has no executable", action)
+	}
+	argv := append(append(make([]string, 0, len(cmd)+len(args)), cmd...), args...)
 	res, err := run(cctx, tools.Cmd{
 		Argv:      argv,
 		Env:       env,
@@ -1308,24 +1248,6 @@ func validateOpenCodeCredentialValue(fields map[string]json.RawMessage, valueTyp
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			return fmt.Errorf("agent: OpenCode auth export has malformed credential metadata")
 		}
-	}
-	return nil
-}
-
-func verifyOpenCodePrivateDB(path string) error {
-	st, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("agent: OpenCode private login database was not created")
-	}
-	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
-		return fmt.Errorf("agent: OpenCode private login database has mode %v, want regular 0600", st.Mode())
-	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("agent: OpenCode private login database owner information unavailable")
-	}
-	if int(sys.Uid) != os.Geteuid() {
-		return fmt.Errorf("agent: OpenCode private login database is owned by uid %d, want %d", sys.Uid, os.Geteuid())
 	}
 	return nil
 }

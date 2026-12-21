@@ -6,8 +6,10 @@ package main
 // MCP to the child named in its --mcp-config, exactly as Claude would. It never touches the real
 // desktop, Hex, the network or a Claude account, and it keeps images in memory only.
 //
-// The helper modes are selected by wrapper scripts written to a private temp dir (exec replacement,
-// so the wrapper's PID is the helper's); nothing outside that dir is touched.
+// The helper modes are selected by fake helper executables written to a private temp dir (wrapper
+// scripts with exec replacement on POSIX, so the wrapper's PID is the helper's; the test binary
+// itself with a sidecar on Windows; see daemon_core_fixture_test.go); nothing outside that dir is
+// touched.
 
 import (
 	"bufio"
@@ -34,7 +36,8 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	switch os.Getenv("FAZAI_TEST_HELPER") {
+	// Helper modes only: the Linux live harnesses select theirs from init.
+	switch testHelperMode() {
 	case "claude":
 		os.Exit(runFakeClaude())
 	case "mcp":
@@ -47,8 +50,6 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 		os.Exit(0)
-	case "live-target":
-		os.Exit(runLiveTarget())
 	}
 	os.Exit(m.Run())
 }
@@ -166,25 +167,7 @@ func recordPIDs(claude, mcpChild int) {
 	}
 }
 
-// procStat returns the process's start time in clock ticks since boot (field 22 of
-// /proc/<pid>/stat) and whether it is a zombie. ok is false when the process is gone.
-func procStat(pid int) (start string, zombie, ok bool) {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return "", false, false
-	}
-	s := string(b)
-	i := strings.LastIndexByte(s, ')')
-	if i < 0 || i+2 >= len(s) {
-		return "", false, false
-	}
-	f := strings.Fields(s[i+2:]) // state is field 3, so starttime (22) is index 19
-	if len(f) < 20 {
-		return "", false, false
-	}
-	return f[19], f[0] == "Z" || f[0] == "X", true
-}
-
+// procStart is the recorded identity of a process: its start time from the platform's procStat.
 func procStart(pid int) (string, bool) {
 	start, _, ok := procStat(pid)
 	return start, ok
@@ -522,7 +505,7 @@ func (fc *fakeClaudeProc) streamReply(text string) {
 
 // ---- test side ----
 
-// fakeEnv is the private directory holding the wrapper scripts, pid log and signal files.
+// fakeEnv is the private directory holding the fake helpers, pid log and signal files.
 type fakeEnv struct {
 	dir, claude, mcp, pids, signals string
 }
@@ -536,30 +519,24 @@ func newFakeEnv(t *testing.T, scenario string) fakeEnv {
 	// Cleanups run last-in first-out: the harness (registered after this) closes first, then the
 	// processes are checked, then the directory goes. This also holds when a test fails early.
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	// The fakes and the core inherit this test's per-user folders, never the real profile's.
+	isolateProfile(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := fakeEnv{dir: dir, claude: filepath.Join(dir, "claude"), mcp: filepath.Join(dir, "fazai"),
+	e := fakeEnv{dir: dir, claude: fakeHelperPath(dir, "claude"), mcp: fakeHelperPath(dir, "fazai"),
 		pids: filepath.Join(dir, "pids"), signals: filepath.Join(dir, "signals")}
 	if err := os.Mkdir(e.signals, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write := func(path, helper string) {
-		script := fmt.Sprintf("#!/bin/sh\nFAZAI_TEST_HELPER=%s FAZAI_FAKE_SCENARIO=%s FAZAI_FAKE_PIDS=%s FAZAI_FAKE_SIGNALS=%s exec %s \"$@\"\n",
-			shellQuote(helper), shellQuote(scenario), shellQuote(e.pids), shellQuote(e.signals), shellQuote(self))
-		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(e.claude, "claude")
-	write(e.mcp, "mcp")
+	// wantGone is registered before any helper exists or starts, so it runs even if setup fails.
 	t.Cleanup(func() { e.wantGone(t) })
+	writeFakeHelpers(t, self, map[string]string{
+		"FAZAI_FAKE_SCENARIO": scenario, "FAZAI_FAKE_PIDS": e.pids, "FAZAI_FAKE_SIGNALS": e.signals,
+	}, fakeHelper{e.claude, "claude"}, fakeHelper{e.mcp, "mcp"})
 	return e
 }
-
-// shellQuote single-quotes s for /bin/sh.
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func (e fakeEnv) signal(t *testing.T, name string) {
 	t.Helper()
@@ -603,11 +580,9 @@ func (e fakeEnv) recorded(t *testing.T) (claude, mcp []recProc) {
 }
 
 // alive is true only for the very process that was recorded: a gone or zombie process, or a pid
-// since reused by another process (different start time), is not alive.
-func (p recProc) alive() bool {
-	start, zombie, ok := procStat(p.pid)
-	return ok && !zombie && start == p.start
-}
+// since reused by another process (different start time), is not alive. One that cannot be
+// queried counts as alive (procAlive), so the check never passes on an access failure.
+func (p recProc) alive() bool { return procAlive(p.pid, p.start) }
 
 // wantGone fails the test if any recorded process is still running after a bounded wait. It only
 // observes: stopping children is the agent's job, and killing by a logged pid could hit a reused one.
