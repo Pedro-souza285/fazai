@@ -50,9 +50,9 @@ func checkHex(ctx context.Context, o HexOptions) Result {
 	case errors.Is(err, hexapi.ErrNotRunning):
 		return hexResult(Failed, "Hex isn't running", "Start Hex, then check again.", "")
 	case errors.Is(err, hexapi.ErrInvalidDiscovery):
-		return hexResult(Failed, "Hex's local API file isn't valid", "Restart Hex; if it keeps happening, update Hex.", err.Error())
+		return hexResult(Failed, "Hex's local API file isn't valid", "Restart Hex; if it keeps happening, update Hex.", errDetail(err))
 	default:
-		return hexResult(Failed, "Couldn't read Hex's local API file", "Check that your user can read Hex's data folder.", err.Error())
+		return hexResult(Failed, "Couldn't read Hex's local API file", "Check that your user can read Hex's data folder.", errDetail(err))
 	}
 	if err := dial(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(info.Port))); err != nil {
 		if ctx.Err() != nil {

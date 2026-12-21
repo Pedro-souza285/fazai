@@ -57,6 +57,10 @@ func runDaemon(args []string) (retErr error) {
 	if err := checkSession(opts, os.Getenv); err != nil {
 		return err
 	}
+	// Before the UI creates any window: on Windows the process must be DPI aware first.
+	if err := preparePlatform(opts); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -76,6 +80,8 @@ func runDaemon(args []string) (retErr error) {
 		}
 	}
 	defer func() { retErr = errors.Join(retErr, c.Close()) }()
+	// Before anything can drive the controller, so the trace sees the whole run.
+	defer traceDaemon(c.Controller(), os.Getenv)()
 
 	srv := &ipc.Server{}
 	registerCtl(srv, c.Controller(), ui)
@@ -187,13 +193,4 @@ func (*headlessUI) Run(ctx context.Context, ctl core.Controller) error {
 			fmt.Fprintln(os.Stderr, string(b))
 		}
 	}
-}
-
-// checkSession fails fast outside a Wayland session, so a systemd unit started before the
-// compositor exported its environment exits non-zero and is restarted instead of running blind.
-func checkSession(opts daemonOptions, getenv func(string) string) error {
-	if !opts.Demo && getenv("WAYLAND_DISPLAY") == "" {
-		return errors.New("WAYLAND_DISPLAY is missing; start fazai inside your Wayland session")
-	}
-	return nil
 }

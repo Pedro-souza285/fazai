@@ -2,6 +2,7 @@ package settings
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -851,5 +852,69 @@ func TestEvSettingsAndModelsIgnoredAfterClose(t *testing.T) {
 	}
 	if ctl.reads != reads {
 		t.Errorf("closed EvSettings read Settings %d times", ctl.reads-reads)
+	}
+}
+
+// yoloRefusal has the method the backend marks its Yolo refusal with.
+type yoloRefusal struct{ requiresIdle bool }
+
+func (e yoloRefusal) Error() string          { return "orchestrator: turn is running" }
+func (e yoloRefusal) YoloRequiresIdle() bool { return e.requiresIdle }
+
+// TestYoloRefusedWhileWorking: a Yolo save refused during a turn says when it will work,
+// keeps every draft and leaves the live settings alone; the same Save succeeds once idle.
+func TestYoloRefusedWhileWorking(t *testing.T) {
+	base := core.DefaultSettings()
+	ctl := newStub(t, base)
+	var log appliedLog
+	s := &state{ctl: ctl, applied: log.fn}
+	s.open()
+
+	s.form.Approvals = core.ApproveYolo
+	s.form.HUDEdge = "bottom"
+	s.edited()
+	ctl.fail = fmt.Errorf("update settings: %w", yoloRefusal{true})
+	s.save()
+
+	if want := copybook.Text(copybook.YoloRequiresIdle); s.failed != want || s.saved {
+		t.Errorf("refused Yolo: failed %q saved %v, want %q and false", s.failed, s.saved, want)
+	}
+	if s.form.Approvals != core.ApproveYolo || s.form.HUDEdge != "bottom" || !s.dirty() {
+		t.Errorf("drafts after the refusal: approvals %q edge %q dirty %v, want both kept", s.form.Approvals, s.form.HUDEdge, s.dirty())
+	}
+	if got := ctl.Controller.Settings(); got != base || len(log.got) != 0 {
+		t.Errorf("the refusal changed the live settings to %+v (%d applied), want %+v and none", got, len(log.got), base)
+	}
+
+	ctl.fail = nil
+	s.save()
+	want := base
+	want.Approvals = core.ApproveYolo
+	want.HUDEdge = "bottom"
+	if s.failed != "" || !s.saved || s.dirty() {
+		t.Errorf("retry when idle: failed %q saved %v dirty %v", s.failed, s.saved, s.dirty())
+	}
+	if got := ctl.Controller.Settings(); got != want || len(log.got) != 1 {
+		t.Errorf("retry stored %+v (%d applied), want %+v once", got, len(log.got), want)
+	}
+}
+
+// TestOtherSaveErrorsStayLiteral: only a true YoloRequiresIdle gets our copy.
+func TestOtherSaveErrorsStayLiteral(t *testing.T) {
+	for _, err := range []error{
+		errors.New("settings are locked"),
+		yoloRefusal{false},
+		fmt.Errorf("update settings: %w", yoloRefusal{false}),
+	} {
+		ctl := newStub(t, core.DefaultSettings())
+		s := &state{ctl: ctl}
+		s.open()
+		s.form.Approvals = core.ApproveYolo
+		s.edited()
+		ctl.fail = err
+		s.save()
+		if s.failed != err.Error() || !s.dirty() {
+			t.Errorf("save refused with %v: failed %q dirty %v, want the error as it came", err, s.failed, s.dirty())
+		}
 	}
 }

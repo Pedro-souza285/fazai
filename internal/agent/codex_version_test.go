@@ -3,7 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
-	"os"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
 func TestCodexVersionSupported(t *testing.T) {
@@ -107,92 +108,31 @@ func TestCodexInitializeUserAgentVersion(t *testing.T) {
 	}
 }
 
-func TestCodexIsolatedEnvUsesRuntimeOverrideDirs(t *testing.T) {
-	root := filepath.Join(string(filepath.Separator), "memory", "fazai-codex-test")
-	base := []string{
-		"PATH=/usr/bin:/bin",
-		"HOME=/home/user",
-		"LANG=C.UTF-8",
-		"XDG_CONFIG_HOME=/home/user/.config",
-		"XDG_DATA_HOME=/home/user/.local/share",
-		"XDG_STATE_HOME=/home/user/.local/state",
-		"XDG_CACHE_HOME=/home/user/.cache",
-		"XDG_RUNTIME_DIR=/run/user/1000",
-		"TMPDIR=/tmp/user",
-		"CODEX_HOME=/home/user/.codex",
-		"CODEX_SQLITE_HOME=/home/user/sqlite",
-		"OPENAI_API_KEY=secret",
-		"CLAUDE_CODE_OAUTH_TOKEN=secret",
-		"FAZAI_MCP_SESSION=secret",
-		"malformed",
-	}
-	got := CodexIsolatedEnv(base, root)
-	want := []string{
-		"CODEX_HOME=" + filepath.Join(root, "codex"),
-		"HOME=" + filepath.Join(root, "home"),
-		"LANG=C.UTF-8",
-		"PATH=/usr/bin:/bin",
-		"TMPDIR=" + filepath.Join(root, "tmp"),
-		"XDG_CACHE_HOME=" + filepath.Join(root, "cache"),
-		"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
-		"XDG_DATA_HOME=" + filepath.Join(root, "data"),
-		"XDG_RUNTIME_DIR=" + filepath.Join(root, "runtime"),
-		"XDG_STATE_HOME=" + filepath.Join(root, "state"),
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("CodexIsolatedEnv = %v, want exactly %v", got, want)
-	}
-	env := parseEnv(t, got)
-	for key, dir := range map[string]string{
-		"HOME":            "home",
-		"XDG_CONFIG_HOME": "config",
-		"XDG_DATA_HOME":   "data",
-		"XDG_STATE_HOME":  "state",
-		"XDG_CACHE_HOME":  "cache",
-		"XDG_RUNTIME_DIR": "runtime",
-		"TMPDIR":          "tmp",
-		"CODEX_HOME":      "codex",
-	} {
-		if env[key] != filepath.Join(root, dir) {
-			t.Errorf("%s = %q, want %q", key, env[key], filepath.Join(root, dir))
-		}
-	}
-	for key := range env {
-		if strings.HasPrefix(key, "CODEX_") && key != "CODEX_HOME" {
-			t.Errorf("environment kept provider override %q", key)
-		}
-		if strings.Contains(env[key], "secret") {
-			t.Errorf("environment value for %s kept a secret", key)
-		}
-	}
-}
-
-func TestResolveCodexExecutable(t *testing.T) {
-	dir := t.TempDir()
-	exe := filepath.Join(dir, "codex")
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	got, err := ResolveCodexExecutable("")
-	if err != nil || got != exe {
-		t.Fatalf("default lookup = %q, %v; want %q", got, err, exe)
-	}
-	got, err = ResolveCodexExecutable(exe)
-	if err != nil || got != exe {
-		t.Fatalf("explicit lookup = %q, %v; want %q", got, err, exe)
-	}
-	if _, err := ResolveCodexExecutable("missing-codex-for-test"); err == nil {
-		t.Fatal("missing executable resolved")
-	}
-}
-
 func codexVersionTestSpec(t *testing.T) *codexLaunchSpec {
 	t.Helper()
 	return &codexLaunchSpec{
 		exe: filepath.Join(t.TempDir(), "codex"),
 		env: []string{"PATH=/usr/bin:/bin", "HOME=/private/home"},
 		cwd: t.TempDir(),
+	}
+}
+
+// A resolved Windows npm shim runs as node.exe plus its script: the version probe must keep the
+// script before --version, exactly as the app-server launch does.
+func TestCheckCodexVersionKeepsShimLeadArguments(t *testing.T) {
+	spec := codexVersionTestSpec(t)
+	spec.lead = []string{filepath.Join(t.TempDir(), "codex.js")}
+	var got []string
+	run := func(_ context.Context, c tools.Cmd) (tools.CmdResult, error) {
+		got = append([]string(nil), c.Argv...)
+		return tools.CmdResult{Stdout: []byte("codex-cli 0.177.4\n")}, nil
+	}
+	if err := checkCodexVersion(context.Background(), spec, run); err != nil {
+		t.Fatalf("checkCodexVersion: %v", err)
+	}
+	want := []string{spec.exe, spec.lead[0], "--version"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv = %q, want %q", got, want)
 	}
 }
 
@@ -315,5 +255,57 @@ func TestCheckCodexVersionContextDeadlineIsPreserved(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("version cancellation took %v", elapsed)
+	}
+}
+
+// The launch's cleanup hands the login back and removes the private tree. It must not run while
+// the probe's processes may still be alive, and must run once after every other failure.
+func TestPreflightCodexVersionCleanup(t *testing.T) {
+	notDrained := &tools.GroupKillError{Err: fmt.Errorf("end the processes: %w", winsys.ErrJobNotDrained)}
+	killFailed := &tools.GroupKillError{Err: errors.New("operation not permitted")}
+	cleanErr := errors.New("cleanup failed")
+	good := "codex-cli " + CodexMinimumVersion + "\n"
+	for _, tc := range []struct {
+		name     string
+		stdout   string
+		runErr   error
+		cleanErr error
+		cleanups int
+		want     []error // identities the error must keep; none means success
+		refused  bool
+	}{
+		{name: "not drained", stdout: good, runErr: notDrained, want: []error{notDrained, winsys.ErrJobNotDrained}, refused: true},
+		{name: "not drained after a cancel", runErr: errors.Join(context.Canceled, notDrained),
+			want: []error{context.Canceled, notDrained, winsys.ErrJobNotDrained}, refused: true},
+		{name: "other kill failure", runErr: killFailed, cleanups: 1, want: []error{killFailed}},
+		{name: "cleanup failure is reported", runErr: killFailed, cleanErr: cleanErr, cleanups: 1, want: []error{killFailed, cleanErr}},
+		{name: "success keeps the launch", stdout: good},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := codexVersionTestSpec(t)
+			cleanups := 0
+			spec.cleanup = func() error { cleanups++; return tc.cleanErr }
+			err := preflightCodexVersion(context.Background(), spec, func(context.Context, tools.Cmd) (tools.CmdResult, error) {
+				// Fresh bytes every time: checkCodexVersion zeroes the output it was given.
+				return tools.CmdResult{Stdout: []byte(tc.stdout)}, tc.runErr
+			})
+			if cleanups != tc.cleanups {
+				t.Errorf("cleanup ran %d times, want %d", cleanups, tc.cleanups)
+			}
+			if (err == nil) != (len(tc.want) == 0) {
+				t.Fatalf("err = %v, want identities %v", err, tc.want)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("err = %v, want it to keep %v", err, want)
+				}
+			}
+			if got := errors.Is(err, errCleanupRefused); got != tc.refused {
+				t.Errorf("kept-files warning = %v, want %v: %v", got, tc.refused, err)
+			}
+			if err != nil && strings.Contains(err.Error(), spec.cwd) {
+				t.Errorf("error names the private folder: %v", err)
+			}
+		})
 	}
 }

@@ -5,15 +5,20 @@ export GOFLAGS += -trimpath
 PKGS := ./...
 RACE_PKGS := ./internal/core/... ./internal/ipc/... ./internal/takeover/... ./internal/orchestrator/... ./internal/agent/... ./internal/hexapi/... ./internal/tools/... ./internal/mcp/... ./internal/desktop/atspi/... ./internal/health/... ./internal/desktop/wayland/... ./internal/browser/...
 
-.PHONY: check fmt vet test race build run-demo js
+.PHONY: check fmt vet cross test race build run-demo js
 
-check: fmt vet test race build
+check: fmt vet cross test race build
 
 fmt:
 	@out=$$(gofmt -l cmd internal); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 vet:
 	$(GO) vet $(PKGS)
+
+# The Windows port shares most packages with Linux, so a change here must still compile there.
+# Pure Go (no cgo): it needs no Windows toolchain, and it keeps the exported GOFLAGS above.
+cross:
+	GOOS=windows CGO_ENABLED=0 $(GO) vet $(PKGS)
 
 test:
 	$(GO) test -count=1 $(PKGS)

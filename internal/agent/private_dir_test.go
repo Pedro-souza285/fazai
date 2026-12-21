@@ -1,229 +1,72 @@
 package agent
 
 import (
-	"os"
-	"path/filepath"
-	"strings"
+	"errors"
+	"io/fs"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
-// testMemoryRoot creates an isolated temp directory on a verified tmpfs/ramfs root. Tests put
-// XDG_RUNTIME_DIR there so private directory creation and cleanup never touch the user's real
-// runtime directory or disk.
-func testMemoryRoot(t *testing.T) string {
-	t.Helper()
-	for _, candidate := range []string{os.Getenv("XDG_RUNTIME_DIR"), "/dev/shm"} {
-		if candidate == "" || !filepath.IsAbs(candidate) {
-			continue
-		}
-		if err := verifyMemoryDir(candidate); err != nil {
-			continue
-		}
-		base, err := os.MkdirTemp(candidate, "fazai-test-")
-		if err != nil {
-			continue
-		}
-		if err := os.Chmod(base, 0o700); err != nil {
-			_ = os.RemoveAll(base)
-			continue
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(base) })
-		return base
-	}
-	t.Skip("no tmpfs/ramfs directory is available for private directory tests")
-	return ""
-}
-
-func TestVerifyMemoryDirRejectsUnverifiedPaths(t *testing.T) {
-	base := testMemoryRoot(t)
-	for name, path := range map[string]string{
-		"procfs":     "/proc",
-		"missing":    filepath.Join(base, "does-not-exist"),
-		"regular":    filepath.Join(base, "file"),
-		"symlink":    filepath.Join(base, "link"),
-		"empty":      "",
-		"relative":   "relative/path",
-		"brokenlink": filepath.Join(base, "broken"),
+func TestRetryHeldRemove(t *testing.T) {
+	errHeld := errors.New("held")
+	errOther := errors.New("other")
+	const never = 1 << 30
+	limitTries := int(heldRemoveLimit / heldRemoveStep)
+	for _, tc := range []struct {
+		name     string
+		first    error
+		heldFor  int   // tries that still find the root held
+		then     error // what remove returns after that
+		refuseAt int   // the check that refuses (0: none)
+		refusal  error
+		tries    int // remove calls
+		waits    int // steps slept
+		want     []error
+	}{
+		{name: "not held", first: errOther, want: []error{errOther}},
+		{name: "released", first: errHeld, heldFor: 3, tries: 4, waits: 4},
+		{name: "vanished before remove", first: errHeld, heldFor: 1, then: fs.ErrNotExist, tries: 2, waits: 2},
+		{name: "vanished before check", first: errHeld, heldFor: never, refuseAt: 2, refusal: fs.ErrNotExist, tries: 1, waits: 2},
+		{name: "other error stops", first: errHeld, heldFor: 1, then: errOther, tries: 2, waits: 2, want: []error{errHeld, errOther}},
+		{name: "refused check stops", first: errHeld, heldFor: never, refuseAt: 3, refusal: errOther, tries: 2, waits: 3, want: []error{errHeld, errOther}},
+		{name: "limit", first: errHeld, heldFor: never, tries: limitTries, waits: limitTries, want: []error{errHeld}},
 	} {
-		if name == "regular" {
-			if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if name == "symlink" {
-			dir := filepath.Join(base, "real")
-			if err := os.Mkdir(dir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(dir, path); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if name == "brokenlink" {
-			if err := os.Symlink(filepath.Join(base, "nope"), path); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := verifyMemoryDir(path); err == nil {
-			t.Errorf("%s (%q): verifyMemoryDir passed", name, path)
-		}
-	}
-}
-
-func TestNewPrivateDirInFailsClosedWithoutVerifiedRoot(t *testing.T) {
-	for _, candidates := range [][]string{nil, {}, {"/proc", "/nonexistent-fazai-root"}} {
-		dir, err := newPrivateDirIn(candidates, "fazai-test-")
-		if err == nil || dir != nil {
-			t.Fatalf("newPrivateDirIn(%v) = %v, %v; want error", candidates, dir, err)
-		}
-		if !strings.Contains(err.Error(), "no verified tmpfs/ramfs directory") {
-			t.Fatalf("error = %v, want clear reason", err)
-		}
-	}
-	for _, prefix := range []string{"../bad", "a/b", "bad\x00name"} {
-		if _, err := newPrivateDirIn([]string{testMemoryRoot(t)}, prefix); err == nil {
-			t.Errorf("prefix %q accepted", prefix)
-		}
-	}
-}
-
-func TestNewPrivateDirCreatesVerifiedTreeAndCleansUp(t *testing.T) {
-	base := testMemoryRoot(t)
-	dir, err := newPrivateDir([]string{"XDG_RUNTIME_DIR=" + base}, "fazai-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(dir.root, base+string(os.PathSeparator)) {
-		t.Fatalf("root = %q, want under %q", dir.root, base)
-	}
-	st, err := os.Lstat(dir.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || st.Mode().Perm() != 0o700 {
-		t.Fatalf("root mode = %v, want real directory 0700", st.Mode())
-	}
-	if err := verifyMemoryDir(dir.root); err != nil {
-		t.Fatalf("root on memory filesystem: %v", err)
-	}
-
-	sub, err := dir.mkdir("cwd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyMemoryDir(sub); err != nil {
-		t.Fatalf("subdirectory on memory filesystem: %v", err)
-	}
-	if st, err := os.Lstat(sub); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
-		t.Fatalf("subdirectory = %v, %v", st, err)
-	}
-	if _, err := dir.mkdir("cwd"); err == nil {
-		t.Fatal("creating the same subdirectory twice succeeded")
-	}
-	for _, bad := range []string{"", ".", "..", "a/b", "a\x00b"} {
-		if _, err := dir.mkdir(bad); err == nil {
-			t.Errorf("mkdir(%q) succeeded", bad)
-		}
-	}
-
-	// Cleanup removes the tree but must never follow a symlink out of it.
-	outside := filepath.Join(base, "outside-secret")
-	if err := os.WriteFile(outside, []byte("outside-secret"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(dir.root, "escape")); err != nil {
-		t.Fatal(err)
-	}
-	if err := dir.remove(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(dir.root); !os.IsNotExist(err) {
-		t.Fatalf("root still exists after remove: %v", err)
-	}
-	if err := dir.remove(); err != nil {
-		t.Fatalf("second remove = %v, want nil", err)
-	}
-	data, err := os.ReadFile(outside)
-	if err != nil {
-		t.Fatalf("outside target removed with symlink cleanup: %v", err)
-	}
-	if string(data) != "outside-secret" {
-		t.Fatalf("outside target content = %q", data)
-	}
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "outside-secret" {
-		t.Fatalf("base entries after cleanup = %v", entries)
-	}
-}
-
-func TestNewPrivateDirInRejectsSharedWritableNonStickyBase(t *testing.T) {
-	base := testMemoryRoot(t)
-	shared := filepath.Join(base, "shared")
-	if err := os.Mkdir(shared, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(shared, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyMemoryDir(shared); err == nil || !strings.Contains(err.Error(), "shared writable") {
-		t.Fatalf("verifyMemoryDir(shared 0777) = %v, want shared-writable rejection", err)
-	}
-	if dir, err := newPrivateDirIn([]string{shared}, "fazai-test-"); err == nil || dir != nil {
-		t.Fatalf("newPrivateDirIn(shared 0777) = %v, %v; want error", dir, err)
-	}
-	if entries, err := os.ReadDir(shared); err != nil || len(entries) != 0 {
-		t.Fatalf("shared base entries = %v, %v; want no private root created", entries, err)
-	}
-
-	// A sticky shared base (like /dev/shm) is allowed: others cannot delete our 0700 root.
-	sticky := filepath.Join(base, "sticky")
-	if err := os.Mkdir(sticky, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
-		t.Fatal(err)
-	}
-	if err := verifyMemoryDir(sticky); err != nil {
-		t.Fatalf("verifyMemoryDir(sticky 1777) = %v, want allowed", err)
-	}
-	dir, err := newPrivateDirIn([]string{sticky}, "fazai-test-")
-	if err != nil {
-		t.Fatalf("newPrivateDirIn(sticky 1777) = %v", err)
-	}
-	if err := dir.remove(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestNewPrivateDirFallsBackToDevShm(t *testing.T) {
-	if err := verifyMemoryDir("/dev/shm"); err != nil {
-		t.Skipf("/dev/shm is not verified tmpfs/ramfs: %v", err)
-	}
-	dir, err := newPrivateDir([]string{"XDG_RUNTIME_DIR=/proc"}, "fazai-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(dir.root, "/dev/shm"+string(os.PathSeparator)) {
-		t.Fatalf("root = %q, want /dev/shm fallback", dir.root)
-	}
-	root := dir.root
-	if err := dir.remove(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(root); !os.IsNotExist(err) {
-		t.Fatalf("fallback root still exists: %v", err)
-	}
-}
-
-func TestEnvValueUsesLastAssignment(t *testing.T) {
-	env := []string{"HOME=/first", "OTHER=x", "HOME=/second", "HOME"}
-	if got := envValue(env, "HOME"); got != "/second" {
-		t.Fatalf("envValue = %q, want /second", got)
-	}
-	if got := envValue(env, "MISSING"); got != "" {
-		t.Fatalf("envValue missing = %q, want empty", got)
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checks, tries := 0, 0
+				start := time.Now()
+				err := retryHeldRemove(tc.first,
+					func(err error) bool { return errors.Is(err, errHeld) },
+					func() error {
+						checks++
+						if checks == tc.refuseAt {
+							return tc.refusal
+						}
+						return nil
+					},
+					func() error {
+						tries++
+						if tries <= tc.heldFor {
+							return errHeld
+						}
+						return tc.then
+					})
+				if len(tc.want) == 0 && err != nil {
+					t.Errorf("err = %v, want nil", err)
+				}
+				for _, want := range tc.want {
+					if !errors.Is(err, want) {
+						t.Errorf("err = %v, want it to report %v", err, want)
+					}
+				}
+				if tries != tc.tries || checks != tc.waits {
+					t.Errorf("tries = %d, checks = %d; want %d, %d", tries, checks, tc.tries, tc.waits)
+				}
+				if got, want := time.Since(start), time.Duration(tc.waits)*heldRemoveStep; got != want {
+					t.Errorf("waited %v, want %v", got, want)
+				}
+			})
+		})
 	}
 }

@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-// The fake claude is this test binary re-executed through a tiny shell script that bakes in the
-// scenario (the session sanitizes the environment, so the scenario cannot travel in it). It
+// The fake claude is this test binary re-executed through writeFakeAgent: a tiny shell script
+// on POSIX, a renamed copy with a sidecar on Windows, either of which bakes in the scenario (the
+// session sanitizes the environment, so the scenario cannot travel in it). It
 // speaks just enough stream-json to exercise the session, never touches the network and never
 // reads real credentials.
 
@@ -20,9 +22,28 @@ const (
 	fakeRecordEnv      = "FAZAI_FAKE_REC"
 	fakeInputRecordEnv = "FAZAI_FAKE_INPUT_REC"
 	fakeImagePayload   = "claude-image-payload-should-never-leak"
+	// fakeIdleEnv makes the test binary a bounded idle process, whatever else is set: the
+	// stand-in for a child an agent leaves behind where there is no sleep program (Windows).
+	fakeIdleEnv = "FAZAI_FAKE_IDLE"
 )
 
 func TestMain(m *testing.M) {
+	// Checked before any sidecar: an idle child started from a fake agent's executable must not
+	// become that fake again.
+	if os.Getenv(fakeIdleEnv) == "1" {
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+	// A fake agent started as its own executable (Windows) finds its settings in a sidecar; it
+	// must be applied before any fake checks the environment for its scenario.
+	loadFakeSidecar()
+	maybeRunFakeCodex()
+	// An RPC fake started through a shim carries no -test.run flag to reach
+	// TestRPCProcessChild, so it is dispatched here, like every other RPC fake.
+	if sc := os.Getenv(rpcFakeEnv); sc != "" {
+		runRPCChild(sc)
+		os.Exit(0)
+	}
 	if sc := os.Getenv(fakeScenarioEnv); sc != "" {
 		runFakeClaude(sc)
 		os.Exit(0)
@@ -134,6 +155,20 @@ func runFakeClaude(scenario string) {
 		chunk := strings.Repeat("e", 1023) + "\n"
 		for i := 0; i < 1024; i++ {
 			os.Stderr.WriteString(chunk)
+		}
+	}
+
+	if scenario == "mcpchild" {
+		// Stands in for the MCP proxy Claude starts: it must not outlive the session.
+		child := idleChildCommand()
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		if err := os.WriteFile(os.Getenv(fakeRecordEnv)+".child", []byte(strconv.Itoa(child.Process.Pid)), 0o600); err != nil {
+			// An unrecorded child could not be checked or cleaned up by the test: end it now.
+			_ = child.Process.Kill()
+			_ = child.Wait()
+			os.Exit(2)
 		}
 	}
 

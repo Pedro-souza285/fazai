@@ -1,3 +1,5 @@
+//go:build !windows
+
 package ui
 
 // Live proof of the tray as the desktop's StatusNotifierHost sees it: the real App exports the

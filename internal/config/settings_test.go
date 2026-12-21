@@ -3,8 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -24,7 +24,7 @@ func newStore(t *testing.T) (*Store, string) {
 func writeSettings(t *testing.T, st *Store, body string) {
 	t.Helper()
 	path := st.SettingsPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if _, err := ensurePrivateDir("settings", st.configDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -155,16 +155,7 @@ func TestSaveLoadRoundtripAndPermissions(t *testing.T) {
 	if got != in {
 		t.Fatalf("roundtrip mismatch: got %+v, want %+v", got, in)
 	}
-	info, err := os.Stat(st.SettingsPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("settings mode %v, want 0600", info.Mode().Perm())
-	}
-	if d, err := os.Stat(cfgDir); err != nil || d.Mode().Perm() != 0o700 {
-		t.Fatalf("config dir mode %v, err %v, want 0700", d.Mode().Perm(), err)
-	}
+	assertPrivate(t, st.SettingsPath(), cfgDir)
 	data, err := os.ReadFile(st.SettingsPath())
 	if err != nil {
 		t.Fatal(err)
@@ -199,9 +190,7 @@ func TestSaveDoesNotWriteThroughSymlink(t *testing.T) {
 	if err := os.Remove(st.SettingsPath()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, st.SettingsPath()); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, st.SettingsPath())
 
 	set := core.DefaultSettings()
 	set.Model = "written"
@@ -234,12 +223,10 @@ func TestLoadRejectsSymlink(t *testing.T) {
 	if err := os.WriteFile(target, []byte(`{"hud_edge": "bottom"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(st.SettingsPath()), 0o700); err != nil {
+	if _, err := ensurePrivateDir("settings", st.configDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, st.SettingsPath()); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, st.SettingsPath())
 	got, err := st.LoadSettings()
 	if err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("want symlink rejection, got err %v", err)
@@ -258,9 +245,7 @@ func TestSaveRejectsSymlinkedConfigDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(dir, "cfg")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, link)
 	st, err := New(Dirs{Config: link})
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +260,7 @@ func TestSaveRejectsSymlinkedConfigDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 		t.Fatalf("linked dir mode changed to %v; chmod must not have run", info.Mode().Perm())
 	}
 }
@@ -339,19 +324,17 @@ func TestLoadMalformed(t *testing.T) {
 func TestLoadTooLarge(t *testing.T) {
 	st, _ := newStore(t)
 	writeSettings(t, st, `{"model": "x"}`+strings.Repeat(" ", maxSettingsSize))
-	if _, err := st.LoadSettings(); err == nil || !strings.Contains(err.Error(), "too large") {
+	if _, err := st.LoadSettings(); err == nil || !strings.Contains(err.Error(), tooLargeText) {
 		t.Fatalf("want too-large error, got %v", err)
 	}
 }
 
 func TestLoadRejectsNonRegularFile(t *testing.T) {
 	st, _ := newStore(t)
-	if err := os.MkdirAll(filepath.Dir(st.SettingsPath()), 0o700); err != nil {
+	if _, err := ensurePrivateDir("settings", st.configDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(st.SettingsPath(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkfifo(t, st.SettingsPath())
 	done := make(chan error, 1)
 	go func() {
 		_, err := st.LoadSettings()
@@ -370,7 +353,7 @@ func TestLoadRejectsNonRegularFile(t *testing.T) {
 func TestSaveFailureLeavesNoTempFile(t *testing.T) {
 	st, cfgDir := newStore(t)
 	// settings.json as a directory makes the rename fail after the temp write.
-	if err := os.MkdirAll(st.SettingsPath(), 0o700); err != nil {
+	if _, err := ensurePrivateDir("settings", st.configDir, settingsFile); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveSettings(core.DefaultSettings()); err == nil {
@@ -380,6 +363,7 @@ func TestSaveFailureLeavesNoTempFile(t *testing.T) {
 }
 
 func TestSaveFailureReadOnlyParent(t *testing.T) {
+	posixOnly(t)
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores permission bits")
 	}
@@ -420,7 +404,8 @@ func assertNoTemp(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".settings-") {
+		// .fazai- is the Windows temp name (winsys.WritePrivateFile).
+		if strings.HasPrefix(e.Name(), ".settings-") || strings.HasPrefix(e.Name(), ".fazai-") {
 			t.Fatalf("temp file left behind: %s", e.Name())
 		}
 	}
@@ -466,6 +451,7 @@ func TestNewXDGEnv(t *testing.T) {
 }
 
 func TestNewRelativeXDGEnvFallsBackToHome(t *testing.T) {
+	posixOnly(t)
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", "not-absolute")
 	t.Setenv("HOME", home)
@@ -480,6 +466,7 @@ func TestNewRelativeXDGEnvFallsBackToHome(t *testing.T) {
 }
 
 func TestNewNoHome(t *testing.T) {
+	posixOnly(t)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
 	if _, err := New(Dirs{}); err == nil {

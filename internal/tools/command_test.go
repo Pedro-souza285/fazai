@@ -57,7 +57,7 @@ func newConvDeps(t *testing.T) *convDeps {
 		Windows:     base.win,
 		Overlay:     c.ann,
 		ShowOverlay: func() bool { return c.overlay },
-		Exec:        Exec{Runner: c.cmds, Environ: func() []string { return c.environ }, Dir: "/work"},
+		Exec:        Exec{Runner: c.cmds, Environ: func() []string { return c.environ }, Dir: testWorkDir},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -142,12 +142,12 @@ func TestRunCommandDetailShowsExactCommandAndDir(t *testing.T) {
 	c := newConvDeps(t)
 	cmd := `rm -rf "$HOME/x" # ünï`
 	p := c.prepare(t, "run_command", jsonArgs(t, map[string]any{"command": cmd, "timeout_seconds": 7}))
-	want := cmd + "\n(in /work, stops after 7s)"
+	want := cmd + "\n(in " + testWorkDir + ", stops after 7s)"
 	if p.Step.Detail != want {
 		t.Fatalf("detail %q, want %q", p.Step.Detail, want)
 	}
 	p = c.prepare(t, "run_command", jsonArgs(t, map[string]any{"command": "ls", "consequential": true, "detail": "lists"}))
-	if p.Step.Detail != "ls\n(in /work, stops after 30s) — lists" {
+	if p.Step.Detail != "ls\n(in "+testWorkDir+", stops after 30s) — lists" {
 		t.Fatalf("detail %q", p.Step.Detail)
 	}
 }
@@ -162,8 +162,8 @@ func TestRunCommandExactArgvAndEnv(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("%d calls", len(calls))
 	}
-	wantArgv(t, calls[0], "/bin/sh", "-c", cmd)
-	if calls[0].Dir != "/work" || calls[0].MaxOutput != 32<<10 || !calls[0].ReapGroup || calls[0].Detached || calls[0].Stdin != nil {
+	wantArgv(t, calls[0], wantShellArgv(t, cmd)...)
+	if calls[0].Dir != testWorkDir || calls[0].MaxOutput != 32<<10 || !calls[0].ReapGroup || calls[0].Detached || calls[0].Stdin != nil {
 		t.Fatalf("cmd %+v", calls[0])
 	}
 	if strings.Join(calls[0].Env, ",") != "PATH=/bin,HOME=/home/u" {
@@ -192,11 +192,14 @@ func TestRunCommandEnvSanitized(t *testing.T) {
 }
 
 func TestSanitizeEnvAddsPath(t *testing.T) {
+	if fallbackPath() == "" {
+		t.Fatal("no fallback PATH")
+	}
 	got := sanitizeEnv([]string{"HOME=/h"})
-	if strings.Join(got, ",") != "HOME=/h,PATH="+defaultPath {
+	if strings.Join(got, ",") != "HOME=/h,PATH="+fallbackPath() {
 		t.Fatalf("env %q", got)
 	}
-	if got := sanitizeEnv(nil); len(got) != 1 || got[0] != "PATH="+defaultPath {
+	if got := sanitizeEnv(nil); len(got) != 1 || got[0] != "PATH="+fallbackPath() {
 		t.Fatalf("env %q", got)
 	}
 }
@@ -440,7 +443,7 @@ func TestRunCommandInvalid(t *testing.T) {
 
 func TestRunCommandMaxLengthAccepted(t *testing.T) {
 	c := newConvDeps(t)
-	c.prepare(t, "run_command", jsonArgs(t, map[string]any{"command": strings.Repeat("a", maxCommandLen)}))
+	c.prepare(t, "run_command", jsonArgs(t, map[string]any{"command": strings.Repeat("a", testMaxLine(t))}))
 	c.prepare(t, "run_command", `{"command":"ls","timeout_seconds":300}`)
 	c.prepare(t, "run_command", `{"command":"ls","timeout_seconds":1}`)
 }
@@ -459,18 +462,18 @@ func TestCommandDirResolution(t *testing.T) {
 
 	// Home resolved: shown in the approval detail and used as the directory.
 	fr := &fakeRunner{}
-	r := newReg(Exec{Runner: fr, HomeDir: func() (string, error) { return "/home/u", nil }})
+	r := newReg(Exec{Runner: fr, HomeDir: func() (string, error) { return testHome, nil }})
 	p, err := prep(r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(p.Step.Detail, "(in /home/u, ") {
+	if !strings.Contains(p.Step.Detail, "(in "+testHome+", ") {
 		t.Fatalf("detail %q", p.Step.Detail)
 	}
 	if _, err := p.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := fr.Calls()[0].Dir; got != "/home/u" {
+	if got := fr.Calls()[0].Dir; got != testHome {
 		t.Fatalf("dir %q", got)
 	}
 

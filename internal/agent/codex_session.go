@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
 const (
@@ -75,10 +75,7 @@ func newCodexWithProcessStarter(ctx context.Context, opts Options, startProc fun
 	if err != nil {
 		return nil, err
 	}
-	if err := checkCodexVersion(ctx, spec, tools.RunProcess); err != nil {
-		if cerr := spec.cleanup(); cerr != nil {
-			err = errors.Join(err, fmt.Errorf("remove Codex private state: %w", cerr))
-		}
+	if err := preflightCodexVersion(ctx, spec, tools.RunProcess); err != nil {
 		return nil, err
 	}
 	launch := rpcLaunch{
@@ -112,8 +109,23 @@ func newCodexWithProcessStarter(ctx context.Context, opts Options, startProc fun
 	return s, nil
 }
 
+// preflightCodexVersion runs the version probe and, when it fails, cleans up the launch: the login
+// is handed back and the private tree removed. If the probe's processes were not seen to end
+// (Windows only), both are skipped and the error says that private files were kept.
+func preflightCodexVersion(ctx context.Context, spec *codexLaunchSpec, run codexVersionProcessFunc) error {
+	err := checkCodexVersion(ctx, spec, run)
+	if err == nil {
+		return nil
+	}
+	drained := !errors.Is(err, winsys.ErrJobNotDrained)
+	if cerr := gatedCleanup(drained, spec.cleanup); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("remove Codex private state: %w", cerr))
+	}
+	return err
+}
+
 // Done is closed after the process is reaped, stragglers are killed and the private tree is
-// removed.
+// removed. If the processes were not seen to end, the tree is kept instead and Close reports it.
 func (s *CodexSession) Done() <-chan struct{} { return s.proc.Done() }
 
 // Spent reports whether the process can no longer be used.
@@ -254,7 +266,7 @@ func codexStartupVisibleError(err error) error {
 			return err
 		}
 	}
-	if errors.Is(err, syscall.EPIPE) {
+	if isBrokenPipe(err) {
 		return errors.Join(errors.New("Codex exited during startup. Run fazai doctor to check the installation."), err)
 	}
 	var closed *rpcClosedError

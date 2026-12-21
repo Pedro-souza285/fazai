@@ -5,13 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 const maxDiscoveryBytes = 64 * 1024
@@ -32,19 +27,6 @@ func (e endpoint) baseURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", e.info.Port)
 }
 
-// DefaultDiscoveryPath returns $XDG_DATA_HOME/hex/local-api.json when XDG_DATA_HOME is
-// set to an absolute path, falling back to ~/.local/share/hex/local-api.json otherwise.
-func DefaultDiscoveryPath() (string, error) {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-		return filepath.Join(xdg, "hex", "local-api.json"), nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory for Hex discovery: %w", err)
-	}
-	return filepath.Join(home, ".local", "share", "hex", "local-api.json"), nil
-}
-
 func readDiscovery(ctx context.Context, path string) (endpoint, error) {
 	if err := ctx.Err(); err != nil {
 		return endpoint{}, err
@@ -53,34 +35,9 @@ func readDiscovery(ctx context.Context, path string) (endpoint, error) {
 		return endpoint{}, fmt.Errorf("empty discovery path: %w", ErrInvalidDiscovery)
 	}
 
-	// Open with O_NONBLOCK so a FIFO (named pipe) at the discovery path never blocks open;
-	// regular files and symlinks to regular files open normally and pass the IsRegular check.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	data, err := readDiscoveryFile(path)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return endpoint{}, fmt.Errorf("Hex discovery file not found: %w", ErrNotRunning)
-		}
-		if errors.Is(err, syscall.ENXIO) {
-			return endpoint{}, fmt.Errorf("Hex discovery path is not a regular file: %w", ErrInvalidDiscovery)
-		}
-		return endpoint{}, fmt.Errorf("open Hex discovery file: %w", err)
-	}
-	defer f.Close()
-
-	st, err := f.Stat()
-	if err != nil {
-		return endpoint{}, fmt.Errorf("stat Hex discovery file: %w", err)
-	}
-	if !st.Mode().IsRegular() {
-		return endpoint{}, fmt.Errorf("Hex discovery path is not a regular file: %w", ErrInvalidDiscovery)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxDiscoveryBytes+1))
-	if err != nil {
-		return endpoint{}, fmt.Errorf("read Hex discovery file: %w", err)
-	}
-	if len(data) > maxDiscoveryBytes {
-		return endpoint{}, fmt.Errorf("Hex discovery file exceeds size limit: %w", ErrInvalidDiscovery)
+		return endpoint{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return endpoint{}, err

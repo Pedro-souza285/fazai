@@ -8,15 +8,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/tools"
 )
 
 const (
@@ -37,6 +34,7 @@ var (
 	errUnexpectedExit   = errors.New("Claude exited unexpectedly")
 	errSendCancelled    = errors.New("the message was cancelled while it was being sent")
 	errNotReaped        = errors.New("Claude did not exit after being killed")
+	errWriteTimeout     = errors.New("Claude stopped reading its input and was ended")
 )
 
 // inbound is one decoded stream message handed from the reader to the running Turn, tagged with
@@ -56,14 +54,17 @@ type controlReply struct {
 // Session is one warm Claude Code process serving sequential turns of a conversation. Turn,
 // Close, Done and Spent are safe to call from different goroutines; only one Turn runs at a time.
 type Session struct {
-	opts    Options
-	cmd     *exec.Cmd
-	dir     string
-	diag    *diagBuf
-	secrets []string
+	opts      Options
+	cmd       *exec.Cmd
+	group     *procGroup
+	dir       string
+	removeDir func() error
+	diag      *diagBuf
+	secrets   []string
 
-	stdin *os.File
-	wmu   sync.Mutex // serializes stdin writes
+	stdin      *os.File
+	stdinClose *stdinCloser // the only way stdin is closed: once, bounded on Windows
+	wmu        sync.Mutex   // serializes stdin writes
 
 	turnSem chan struct{}
 	inbound chan inbound
@@ -75,7 +76,7 @@ type Session struct {
 	reqSeq     uint64 // guarded by mu
 
 	// killMu orders group signals against the reap: after reapStarted the leader's pid may be
-	// reused, so nothing may be signalled any more.
+	// reused (POSIX) or the job released (Windows), so nothing may be signalled any more.
 	killMu      sync.Mutex
 	reapStarted bool
 
@@ -89,7 +90,8 @@ type Session struct {
 	waiters    map[string]chan controlReply
 	exitErr    error
 	cleanupErr error
-	forced     bool // the process was killed by fazai, so its exit status means nothing
+	killErr    error // a group kill that failed: descendants may still be running
+	forced     bool  // the process was killed by fazai, so its exit status means nothing
 
 	// Reader-goroutine only.
 	toolSet map[string]bool
@@ -184,11 +186,12 @@ func newSession(ctx context.Context, opts Options) (*Session, error) {
 	if opts.ShutdownTimeout <= 0 {
 		opts.ShutdownTimeout = defaultShutdownTimeout
 	}
-	// Resolve both executables now: the working directory changes below.
-	claudeExe, err := resolveExecutable(opts.Executable, "claude")
-	if err != nil {
-		return nil, err
+	baseEnv := opts.Env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
 	}
+	childEnv := sanitizedEnv(baseEnv)
+	var err error
 	self := ""
 	if opts.MCPExecutable == "" {
 		if self, err = os.Executable(); err != nil {
@@ -203,12 +206,12 @@ func newSession(ctx context.Context, opts Options) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	baseEnv := opts.Env
-	if baseEnv == nil {
-		baseEnv = os.Environ()
+	// Resolve Claude now, in the environment it runs with: the working directory changes below.
+	cmd, err := agentCommand(opts.Executable, "claude", buildArgs(opts, mcpJSON), childEnv)
+	if err != nil {
+		return nil, err
 	}
-	childEnv := sanitizedEnv(baseEnv)
-	dir, err := makePrivateDir(baseEnv)
+	dir, removeDir, err := newWorkDir(baseEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +219,7 @@ func newSession(ctx context.Context, opts Options) (*Session, error) {
 	s := &Session{
 		opts:       opts,
 		dir:        dir,
+		removeDir:  removeDir,
 		diag:       &diagBuf{},
 		secrets:    append([]string{opts.SessionCapability}, secretValues(childEnv)...),
 		turnSem:    make(chan struct{}, 1),
@@ -226,42 +230,55 @@ func newSession(ctx context.Context, opts Options) (*Session, error) {
 		waiters:    map[string]chan controlReply{},
 	}
 
+	startFailed := func(err error) (*Session, error) {
+		if rerr := removeDir(); rerr != nil {
+			return nil, errors.Join(err, fmt.Errorf("remove private working directory: %w", rerr))
+		}
+		return nil, err
+	}
 	inR, inW, err := os.Pipe()
 	if err != nil {
-		os.RemoveAll(dir)
-		return nil, fmt.Errorf("create stdin pipe: %w", err)
+		return startFailed(fmt.Errorf("create stdin pipe: %w", err))
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
 		inR.Close()
 		inW.Close()
-		os.RemoveAll(dir)
-		return nil, fmt.Errorf("create stdout pipe: %w", err)
+		return startFailed(fmt.Errorf("create stdout pipe: %w", err))
+	}
+	// Resolution and the private directory touched the disk: a ctx that ended meanwhile must
+	// not still start Claude.
+	if err := ctx.Err(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		return startFailed(err)
 	}
 
-	cmd := exec.Command(claudeExe, buildArgs(opts, mcpJSON)...)
 	cmd.Dir = dir
 	cmd.Env = childEnv
 	cmd.Stdin = inR
 	cmd.Stdout = outW
 	cmd.Stderr = s.diag
 	cmd.WaitDelay = time.Second
-	// Own process group so a kill also takes the MCP child.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// Own process group (a Job Object on Windows) so a kill also takes the MCP child.
+	group, err := startProcGroup(cmd)
+	if err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
-		os.RemoveAll(dir)
-		return nil, fmt.Errorf("start Claude: %w", err)
+		return startFailed(fmt.Errorf("start Claude: %w", err))
 	}
 	// The child holds its ends; closing ours makes EOF/EPIPE reflect the child's life.
 	inR.Close()
 	outW.Close()
 
 	s.cmd = cmd
+	s.group = group
 	s.stdin = inW
+	s.stdinClose = newStdinCloser(inW)
 
 	go s.readLoop(outR)
 	go s.waitLoop(outR)
@@ -273,29 +290,6 @@ func newSession(ctx context.Context, opts Options) (*Session, error) {
 		}
 	}()
 	return s, nil
-}
-
-// makePrivateDir creates an empty 0700 working directory, preferring the tmpfs runtime dir (when
-// it is an absolute path to an existing directory) so nothing Claude Code might write there
-// reaches disk.
-func makePrivateDir(env []string) (string, error) {
-	base := ""
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok && filepath.IsAbs(v) {
-			if st, err := os.Stat(v); err == nil && st.IsDir() {
-				base = v
-			}
-		}
-	}
-	dir, err := os.MkdirTemp(base, "fazai-claude-")
-	if err != nil {
-		return "", fmt.Errorf("create private working directory: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		os.RemoveAll(dir)
-		return "", fmt.Errorf("secure private working directory: %w", err)
-	}
-	return dir, nil
 }
 
 // Done is closed when the process is gone and reaped (closed, killed or exited). A spent Session
@@ -318,8 +312,21 @@ func (s *Session) signalGroup() {
 	s.killMu.Lock()
 	defer s.killMu.Unlock()
 	if !s.reapStarted {
-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+		s.recordKillErr(rpcKillProcessGroup(defaultRPCKillGroup, s.group, s.cmd.Process))
 	}
+}
+
+// recordKillErr keeps the first failed group kill (a *tools.GroupKillError): it is reported by
+// Close and by later errors, because descendants may still be running.
+func (s *Session) recordKillErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.killErr == nil {
+		s.killErr = err
+	}
+	s.mu.Unlock()
 }
 
 // closeStop marks the session unusable without signalling anything.
@@ -332,7 +339,7 @@ func (s *Session) kill() {
 	s.mu.Unlock()
 	s.closeStop()
 	s.signalGroup()
-	s.stdin.Close()
+	s.stdinClose.close()
 }
 
 // fail records the first cause and kills the process.
@@ -369,6 +376,7 @@ func (s *Session) closedErr() error {
 	cause := s.failErr
 	closing := s.closing
 	exitErr := s.exitErr
+	killErr := s.killErr
 	s.mu.Unlock()
 	if closing {
 		cause = nil
@@ -376,44 +384,41 @@ func (s *Session) closedErr() error {
 	if cause == errUnexpectedExit && exitErr != nil {
 		cause = fmt.Errorf("%w (%v)", errUnexpectedExit, exitErr)
 	}
-	return &closedError{cause: cause, diag: s.diag.Text(s.secrets...)}
-}
-
-// waitExit blocks until the process has exited without reaping it, so its pid stays reserved
-// while stragglers of its group are signalled. Any error means that could not be established.
-func waitExit(pid int) error {
-	var info unix.Siginfo
-	for {
-		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
-		if err != unix.EINTR {
-			return err
-		}
+	if killErr != nil {
+		// A failed group kill outranks whatever else ended Claude: it may still be running.
+		cause = errors.Join(killErr, cause)
 	}
+	return &closedError{cause: cause, diag: s.diag.Text(s.secrets...)}
 }
 
 // waitLoop reaps the process, kills stragglers of its group, lets the reader drain what the
 // process wrote before it exited, and releases resources.
 func (s *Session) waitLoop(outR *os.File) {
-	pid := s.cmd.Process.Pid
-	werr := waitExit(pid)
+	werr := s.group.waitExit()
 	s.killMu.Lock()
 	if werr == nil {
 		// The leader is a zombie or gone but not yet reaped: its pid is still ours.
 		// Grandchildren (the MCP proxy) must not outlive Claude or hold the stream open.
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		s.recordKillErr(rpcKillProcessGroup(defaultRPCKillGroup, s.group, s.cmd.Process))
 	}
 	// From here on the pid may be reused: never signal the group again.
 	s.reapStarted = true
 	s.killMu.Unlock()
 	if werr != nil {
-		// Ownership of the group is unproven (ECHILD or worse), so only the process we still
-		// hold a handle on is killed, never the group id.
-		if !errors.Is(werr, unix.ECHILD) {
-			_ = s.cmd.Process.Kill()
-		}
+		// Ownership of the group is unproven on POSIX (ECHILD or worse), so only the process
+		// we still hold a handle on is killed there, never the group id; on Windows the job
+		// is still ours and is ended through its handle.
+		s.group.abandon(s.cmd, werr)
 		s.fail(fmt.Errorf("wait for Claude to exit: %w", werr))
 	}
 	exitErr := s.cmd.Wait()
+	// Releasing waits for the group to be seen empty (Windows: the job, terminated
+	// asynchronously). Failing to release may leave descendants running, like a failed group
+	// kill; not seeing it empty also keeps the private directory below.
+	drained, relErr := s.group.release()
+	if relErr != nil {
+		s.recordKillErr(&tools.GroupKillError{Err: relErr})
+	}
 
 	// A valid terminal result written just before a natural exit is still in the pipe: the
 	// reader finishes it (and signals stop itself) before anyone is told the session ended.
@@ -427,16 +432,23 @@ func (s *Session) waitLoop(outR *os.File) {
 	}
 	t.Stop()
 	s.closeStop()
-	s.stdin.Close()
+	// Claude has exited, so a write still in flight fails and the close finishes.
+	var stdinErr error
+	if !s.stdinClose.settle(reapTimeout) {
+		stdinErr = errors.New("Claude's input did not close after it exited")
+	}
 	outR.Close()
-	rerr := os.RemoveAll(s.dir)
+	rerr := gatedCleanup(drained, s.removeDir)
 	s.mu.Lock()
 	s.exitErr = exitErr
 	if werr != nil {
 		s.exitErr = errors.Join(exitErr, werr)
 	}
 	if rerr != nil {
-		s.cleanupErr = fmt.Errorf("remove private working directory: %w", rerr)
+		rerr = fmt.Errorf("remove private working directory: %w", rerr)
+	}
+	if err := errors.Join(stdinErr, rerr); err != nil {
+		s.cleanupErr = err
 	}
 	s.mu.Unlock()
 	close(s.done)
@@ -449,7 +461,7 @@ func (s *Session) Close() error {
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
-	s.stdin.Close()
+	s.stdinClose.close()
 	t := time.NewTimer(s.opts.ShutdownTimeout)
 	select {
 	case <-s.done:
@@ -458,11 +470,17 @@ func (s *Session) Close() error {
 	}
 	t.Stop()
 	if err := s.waitReaped(); err != nil {
-		return err
+		s.mu.Lock()
+		killErr := s.killErr
+		s.mu.Unlock()
+		return errors.Join(killErr, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
+	if s.killErr != nil {
+		errs = append(errs, s.killErr)
+	}
 	if s.cleanupErr != nil {
 		errs = append(errs, s.cleanupErr)
 	}
@@ -476,7 +494,12 @@ func (s *Session) Close() error {
 func (s *Session) writeLine(b []byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_ = s.stdin.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := s.stdin.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		// Windows anonymous pipes have no deadlines: a write still blocked at writeTimeout
+		// ends the process instead, which unblocks it as the deadline would.
+		disarm := armWriteTimeout(writeTimeout, func() { s.fail(errWriteTimeout) })
+		defer disarm()
+	}
 	b = append(b[:len(b):len(b)], '\n')
 	if _, err := s.stdin.Write(b); err != nil {
 		return fmt.Errorf("write to Claude: %w", err)
@@ -537,7 +560,7 @@ func (s *Session) readLoop(outR io.Reader) {
 	default:
 		// An orderly close: the process is ending by itself, nothing is forced.
 		s.closeStop()
-		s.stdin.Close()
+		s.stdinClose.close()
 	}
 }
 

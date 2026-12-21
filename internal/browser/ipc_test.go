@@ -3,7 +3,6 @@ package browser
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +51,7 @@ func TestIPCWireRoundTrip(t *testing.T) {
 	b := newTestBridge(t)
 	var srv ipc.Server
 	b.Register(&srv)
-	path := filepath.Join(t.TempDir(), "fazai.sock")
+	path := testSocketPath(t)
 	if err := srv.Listen(path); err != nil {
 		t.Fatal(err)
 	}

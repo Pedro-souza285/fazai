@@ -1,8 +1,11 @@
+//go:build !windows
+
 package ui
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -11,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
+	"github.com/nathabonfim59/fazai/internal/ui/hudmodel"
 	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
@@ -200,8 +205,16 @@ type trayTestCtl struct {
 	calls       []string
 	updates     []core.Settings
 	updateErr   error
+	yoloGuard   bool   // refuse turning Yolo on outside idle, as the real controller does
+	onUpdate    func() // runs inside UpdateSettings, on the GTK thread
 	statusReads int
 }
+
+// yoloRefusal has the method the backend marks its Yolo refusal with.
+type yoloRefusal struct{ requiresIdle bool }
+
+func (e yoloRefusal) Error() string          { return "orchestrator: turn is running" }
+func (e yoloRefusal) YoloRequiresIdle() bool { return e.requiresIdle }
 
 func newTrayTestCtl(st core.Status) *trayTestCtl {
 	if st.Settings == (core.Settings{}) {
@@ -264,10 +277,18 @@ func (c *trayTestCtl) UpdateSettings(s core.Settings) error {
 	c.calls = append(c.calls, "update-settings")
 	c.updates = append(c.updates, s)
 	err := c.updateErr
+	turningOn := s.Approvals == core.ApproveYolo && c.settings.Approvals != core.ApproveYolo
+	if err == nil && c.yoloGuard && turningOn && c.state != core.StateIdle {
+		err = fmt.Errorf("update settings: %w", yoloRefusal{true})
+	}
 	if err == nil {
 		c.settings = s
 	}
+	hook := c.onUpdate
 	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if err != nil {
 		return err
 	}
@@ -893,6 +914,110 @@ func TestTrayToggleYoloRefusalDoesNotCheckOrPublish(t *testing.T) {
 	}
 	if err := stop(); err != nil {
 		t.Fatalf("Run error: %v", err)
+	}
+}
+
+func hudView(r *trayRig) hudmodel.View {
+	v, _, _, _, _ := r.loop.currentHUD().snapshot()
+	return v
+}
+
+// TestTrayYoloRefusedWhileActing: enabling Yolo during a turn puts the reason on the HUD and
+// changes nothing else; the same click works once idle, and turning Yolo off always does.
+func TestTrayYoloRefusedWhileActing(t *testing.T) {
+	runner := newTrayRunnerSpy()
+	runner.direct = true
+	r, stop := startTrayRig(t, idleStatus(), runner, func(c *trayTestCtl) { c.yoloGuard = true })
+	before := r.ctl.Settings()
+
+	r.ctl.setState(core.StateActing)
+	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateActing})
+	waitHUDState(t, r, core.StateActing)
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateActing}) {
+		t.Fatalf("snapshot while acting = %+v, want Yolo unchecked", got)
+	}
+
+	r.runner.invoke(t, tray.ToggleYolo)
+	want := copybook.Text(copybook.YoloRequiresIdle)
+	waitCondition(t, 3*time.Second, func() bool { return hudView(r).Notice == want })
+	if v := hudView(r); !v.Visible || v.State != core.StateActing || v.Turn != 1 || v.Yolo {
+		t.Fatalf("HUD after the refusal = %+v, want the acting turn visible without the Yolo marker", v)
+	}
+	if got := r.ctl.Settings(); got != before {
+		t.Fatalf("settings after the refusal = %+v, want %+v", got, before)
+	}
+	if got := r.ctl.callLog(); !slices.Equal(got, []string{"update-settings"}) {
+		t.Fatalf("controller calls = %v, want the one refused update", got)
+	}
+	noTrayUpdateQueued(t, runner)
+
+	r.ctl.setState(core.StateIdle)
+	r.ctl.Publish(core.Event{Kind: core.EvState, Conversation: "c1", Turn: 1, State: core.StateIdle})
+	waitHUDState(t, r, core.StateIdle)
+	if got := nextDirectTrayUpdate(t, runner); got != (tray.Snapshot{State: core.StateIdle}) {
+		t.Fatalf("snapshot back at idle = %+v, want Yolo unchecked", got)
+	}
+	r.runner.invoke(t, tray.ToggleYolo)
+	if got := nextDirectTrayUpdate(t, runner); !got.Yolo {
+		t.Fatalf("snapshot after the retry at idle = %+v, want Yolo checked", got)
+	}
+	waitCondition(t, 3*time.Second, func() bool { return hudView(r).Yolo })
+
+	r.ctl.setState(core.StateActing)
+	r.runner.invoke(t, tray.ToggleYolo)
+	if got := nextDirectTrayUpdate(t, runner); got.Yolo {
+		t.Fatalf("snapshot after turning off while acting = %+v, want Yolo unchecked", got)
+	}
+	if got := r.ctl.Settings().Approvals; got != core.ApproveConsequential {
+		t.Fatalf("approvals after turning off while acting = %q, want consequential", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}
+
+// TestTrayOtherRefusalsShowNoNotice: errors that are not the Yolo refusal stay in the log.
+func TestTrayOtherRefusalsShowNoNotice(t *testing.T) {
+	r, stop := startTrayRig(t, idleStatus(), nil)
+	for i, err := range []error{errors.New("settings are locked"), yoloRefusal{false}} {
+		r.ctl.setUpdateErr(err)
+		r.runner.invoke(t, tray.ToggleYolo)
+		r.loop.flush(t) // the click has run, so a notice would be queued ahead of the sentinel
+		syncTrayEvents(t, r, fmt.Sprintf("after refusal %d", i))
+		if got := hudView(r).Notice; got != "" {
+			t.Errorf("notice after %v = %q, want none", err, got)
+		}
+	}
+	if got := len(r.ctl.updateLog()); got != 2 {
+		t.Errorf("update attempts = %d, want 2", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+}
+
+// TestTrayRefusalDuringShutdownIsDropped: the dispatcher closing between the refused click
+// and its notice drops the notice, and one after Run returned is harmless.
+func TestTrayRefusalDuringShutdownIsDropped(t *testing.T) {
+	r, stop := startTrayRig(t, idleStatus(), nil)
+	r.ctl.mu.Lock()
+	r.ctl.updateErr = yoloRefusal{true}
+	r.ctl.onUpdate = r.app.dispatch.Close
+	r.ctl.mu.Unlock()
+	h := r.loop.currentHUD()
+
+	r.runner.invoke(t, tray.ToggleYolo)
+	r.loop.flush(t)
+	r.loop.flush(t)
+	if got := len(r.ctl.updateLog()); got != 1 {
+		t.Fatalf("update attempts = %d, want the one refused during shutdown", got)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	r.app.trayNotice(copybook.Text(copybook.YoloRequiresIdle))
+	if v, _, _, _, _ := h.snapshot(); v.Notice != "" {
+		t.Fatalf("notice after shutdown = %q, want none", v.Notice)
 	}
 }
 

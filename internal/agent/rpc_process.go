@@ -10,10 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
 )
@@ -24,6 +21,7 @@ var (
 	errRPCInvalid      = errors.New("agent process sent invalid JSON-RPC")
 	errRPCOversize     = errors.New("agent process sent an oversized message")
 	errRPCStdoutClosed = errors.New("agent process closed its output while still running")
+	errRPCWriteTimeout = errors.New("agent process stopped reading its input and was ended")
 )
 
 // rpcEOFExitGrace is how long a process that closed stdout may take to exit naturally before it
@@ -32,8 +30,17 @@ var (
 const rpcEOFExitGrace = 500 * time.Millisecond
 
 // rpcLaunch describes one stdio JSON-RPC process. The adapter owns the executable, arguments,
-// environment and working directory; cleanup runs exactly once, after the process is reaped or
-// immediately when startup fails. Child stderr is discarded, never stored or surfaced.
+// environment and working directory; cleanup runs at most once, after the process is reaped
+// and its group seen empty, or immediately when startup fails. Child stderr is discarded, never
+// stored or surfaced.
+//
+// The one exception: when the group could not be seen empty after the reap (Windows: the job
+// still counted processes when winsys Job.Drain gave up, or counting them failed), cleanup
+// never runs. Its private tree (working directory, a copied Codex auth.json not yet written
+// back) may still be in use, so it is left in place and Close and later errors report
+// errCleanupRefused. Only OpenCode's startup stale-session cleaner removes such a tree later;
+// a kept Codex tree stays until removed by hand, and a rotated Codex login in it is not
+// written back. A failed Terminate or Close of a job that was seen empty does not stop cleanup.
 type rpcLaunch struct {
 	exe     string
 	args    []string
@@ -42,19 +49,17 @@ type rpcLaunch struct {
 	cleanup func() error
 }
 
-// defaultRPCKillGroup kills the whole process group led by pid.
-func defaultRPCKillGroup(pid int) error {
-	return syscall.Kill(-pid, syscall.SIGKILL)
-}
+// defaultRPCKillGroup kills the whole process group (the Job Object on Windows).
+func defaultRPCKillGroup(g *procGroup) error { return g.kill() }
 
-// rpcKillProcessGroup kills the whole group led by pid. A group that is already gone (ESRCH) is
-// expected; any other failure is a structured cause because group members may still be running.
-// The caller holds killMu before reapStarted, so the leader is still owned and unreaped and can
-// be killed through its Process handle without naming a reusable numeric pid.
-func rpcKillProcessGroup(killGroup func(int) error, process *os.Process) error {
+// rpcKillProcessGroup kills the whole group. A group that is already gone (ESRCH, a released
+// job) is expected; any other failure is a structured cause because group members may still be
+// running. The caller holds killMu before reapStarted, so the leader is still owned and unreaped
+// and can be killed through its Process handle without naming a reusable numeric pid.
+func rpcKillProcessGroup(killGroup func(*procGroup) error, g *procGroup, process *os.Process) error {
 	pid := process.Pid
-	err := killGroup(pid)
-	if err == nil || errors.Is(err, syscall.ESRCH) {
+	err := killGroup(g)
+	if err == nil || groupGone(err) {
 		return nil
 	}
 	cause := fmt.Errorf("signal agent process group %d: %w", pid, err)
@@ -86,9 +91,12 @@ type rpcMessage struct {
 // call from different goroutines. recv cancellation never affects the process; a cancelled or
 // incomplete write does, because the peer may have received a partial frame.
 type rpcProcess struct {
-	cmd       *exec.Cmd
-	stdin     *os.File
-	killGroup func(int) error // captured at startup; tests inject failures
+	cmd   *exec.Cmd
+	group *procGroup
+	stdin *os.File
+	// stdinEnd is the only way stdin is closed: once, and bounded on Windows.
+	stdinEnd  *stdinCloser
+	killGroup func(*procGroup) error // captured at startup; tests inject failures
 
 	cleanup     func() error
 	cleanupOnce sync.Once
@@ -142,7 +150,7 @@ func startRPCProcess(ctx context.Context, launch rpcLaunch) (*rpcProcess, error)
 
 // startRPCProcessWithKill is startRPCProcess with the process-group signal function captured on
 // the process, so tests can inject signal failures without a shared global.
-func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup func(int) error) (*rpcProcess, error) {
+func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup func(*procGroup) error) (*rpcProcess, error) {
 	if killGroup == nil {
 		killGroup = defaultRPCKillGroup
 	}
@@ -157,7 +165,9 @@ func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup fu
 		writeSem:   make(chan struct{}, 1),
 	}
 	startErr := func(err error) (*rpcProcess, error) {
-		if cerr := p.runCleanup(); cerr != nil {
+		// Nothing of the agent's ever ran (winsys.Start reaps what it created), so cleanup is
+		// not gated here.
+		if cerr := p.runCleanup(true); cerr != nil {
 			return nil, errors.Join(err, cerr)
 		}
 		return nil, err
@@ -173,7 +183,10 @@ func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup fu
 	if launch.cwd == "" {
 		return startErr(errors.New("agent launch has no working directory"))
 	}
-	exe, err := resolveExecutable(launch.exe, "")
+	// Resolved in the environment the process runs with. On Windows an absolute .exe (a Codex
+	// or OpenCode argv prefix already resolved by its adapter) is used as is; a .cmd shim is
+	// read here, never run through cmd.exe.
+	cmd, err := agentCommand(launch.exe, "", launch.args, env)
 	if err != nil {
 		return startErr(err)
 	}
@@ -196,16 +209,16 @@ func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup fu
 		return startErr(err)
 	}
 
-	cmd := exec.Command(exe, launch.args...)
 	cmd.Dir = launch.cwd
 	cmd.Env = env
 	cmd.Stdin = inR
 	cmd.Stdout = outW
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = time.Second
-	// Own process group so a kill also takes children the server leaves behind.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// Own process group (a Contained Job Object on Windows) so a kill also takes children the
+	// server leaves behind.
+	group, err := startProcGroup(cmd)
+	if err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
@@ -217,7 +230,9 @@ func startRPCProcessWithKill(ctx context.Context, launch rpcLaunch, killGroup fu
 	outW.Close()
 
 	p.cmd = cmd
+	p.group = group
 	p.stdin = inW
+	p.stdinEnd = newStdinCloser(inW)
 
 	go p.readLoop(outR)
 	go p.waitLoop(outR)
@@ -258,7 +273,7 @@ func (p *rpcProcess) signalGroup() {
 	if p.reapStarted {
 		return
 	}
-	p.recordKillErr(rpcKillProcessGroup(p.killGroup, p.cmd.Process))
+	p.recordKillErr(rpcKillProcessGroup(p.killGroup, p.group, p.cmd.Process))
 }
 
 func (p *rpcProcess) recordKillErr(err error) {
@@ -280,7 +295,7 @@ func (p *rpcProcess) kill() {
 	p.mu.Unlock()
 	p.closeStop()
 	p.signalGroup()
-	p.stdin.Close()
+	p.stdinEnd.close()
 }
 
 // fail records the first cause and kills the process group at once. Adapters call it for
@@ -337,12 +352,12 @@ func (p *rpcProcess) closedErr() error {
 	return &rpcClosedError{cause: cause}
 }
 
-func (p *rpcProcess) runCleanup() error {
+// runCleanup runs the adapter's cleanup the first time it is called, and only if drained (see
+// rpcLaunch); a refusal consumes it too, so a later call never cleans up a tree that may still
+// be in use. It returns the recorded cleanup error.
+func (p *rpcProcess) runCleanup(drained bool) error {
 	p.cleanupOnce.Do(func() {
-		if p.cleanup == nil {
-			return
-		}
-		if err := p.cleanup(); err != nil {
+		if err := gatedCleanup(drained, p.cleanup); err != nil {
 			p.mu.Lock()
 			p.cleanupErr = fmt.Errorf("clean up agent process: %w", err)
 			p.mu.Unlock()
@@ -356,27 +371,32 @@ func (p *rpcProcess) runCleanup() error {
 // waitLoop reaps the leader, kills stragglers of its group before the pid can be reused, lets
 // stdout drain messages written before a natural exit, cleans up and only then closes Done.
 func (p *rpcProcess) waitLoop(outR *os.File) {
-	pid := p.cmd.Process.Pid
-	werr := waitExit(pid)
+	werr := p.group.waitExit()
 	p.killMu.Lock()
 	var groupErr error
 	if werr == nil {
 		// The leader is a zombie or gone but not yet reaped: its pid is still ours.
-		groupErr = rpcKillProcessGroup(p.killGroup, p.cmd.Process)
+		groupErr = rpcKillProcessGroup(p.killGroup, p.group, p.cmd.Process)
 	}
 	p.recordKillErr(groupErr)
 	// From here on the pid may be reused: never signal the group again.
 	p.reapStarted = true
 	p.killMu.Unlock()
 	if werr != nil {
-		// Ownership of the group is unproven (ECHILD or worse), so only the process we still
-		// hold a handle on is killed, never the group id.
-		if !errors.Is(werr, unix.ECHILD) {
-			_ = p.cmd.Process.Kill()
-		}
+		// Ownership of the group is unproven on POSIX (ECHILD or worse), so only the process
+		// we still hold a handle on is killed there, never the group id; on Windows the job is
+		// still ours and is ended through its handle.
+		p.group.abandon(p.cmd, werr)
 		p.fail(fmt.Errorf("wait for agent process to exit: %w", werr))
 	}
 	exitErr := p.cmd.Wait()
+	// Releasing waits for the group to be seen empty (Windows: the job, terminated
+	// asynchronously). Failing to release may leave descendants running, like a failed group
+	// kill; not seeing it empty also refuses the adapter's cleanup below.
+	drained, relErr := p.group.release()
+	if relErr != nil {
+		p.recordKillErr(&tools.GroupKillError{Err: relErr})
+	}
 
 	// Final messages written just before a natural exit are still in the pipe: the reader
 	// finishes queueing them (and closes the queue itself) before Done reports the end.
@@ -390,9 +410,12 @@ func (p *rpcProcess) waitLoop(outR *os.File) {
 	}
 	t.Stop()
 	p.closeStop()
-	p.stdin.Close()
+	// The process has exited, so a write still in flight fails and the close finishes.
+	if !p.stdinEnd.settle(reapTimeout) {
+		p.recordKillErr(errors.New("agent process input did not close after it exited"))
+	}
 	outR.Close()
-	p.runCleanup()
+	p.runCleanup(drained)
 	p.mu.Lock()
 	p.exitErr = exitErr
 	if werr != nil {
@@ -409,7 +432,7 @@ func (p *rpcProcess) Close() error {
 	p.mu.Lock()
 	p.closing = true
 	p.mu.Unlock()
-	p.stdin.Close()
+	p.stdinEnd.close()
 	t := time.NewTimer(defaultShutdownTimeout)
 	select {
 	case <-p.done:
@@ -498,7 +521,12 @@ func (p *rpcProcess) send(ctx context.Context, v any) error {
 }
 
 func (p *rpcProcess) writeLine(b []byte) error {
-	_ = p.stdin.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := p.stdin.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		// Windows anonymous pipes have no deadlines: a write still blocked at writeTimeout
+		// ends the process instead, which unblocks it as the deadline would.
+		disarm := armWriteTimeout(writeTimeout, func() { p.fail(errRPCWriteTimeout) })
+		defer disarm()
+	}
 	b = append(b[:len(b):len(b)], '\n')
 	for len(b) > 0 {
 		n, err := p.stdin.Write(b)
@@ -588,7 +616,7 @@ func (p *rpcProcess) readLoop(outR io.Reader) {
 	// closed stdout early is asked to terminate instead of lingering, and bound how long it
 	// may stay alive without exiting.
 	p.closeStop()
-	p.stdin.Close()
+	p.stdinEnd.close()
 	go p.watchEOFExit()
 }
 

@@ -3,22 +3,34 @@ package health
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
+
+// codexFilesKept is the fixed warning for a check whose private files were deliberately left.
+const codexFilesKept = "Private files were kept because Codex may still be using them"
+
+// withKeptFiles adds codexFilesKept to a result that already failed because a command could not
+// be stopped.
+func withKeptFiles(r Result) Result {
+	if r.Detail != "" {
+		r.Detail += ". "
+	}
+	r.Detail += codexFilesKept
+	return r
+}
 
 // CodexOptions configures CodexProbe. The zero value checks the `codex` on PATH.
 type CodexOptions struct {
 	Executable string                                    // "" = codex from PATH
-	LookPath   func(string) (string, error)              // test seam; production uses agent.ResolveCodexExecutable
+	LookPath   func(string) (string, error)              // test seam; production uses agent.ResolveCodexExecutable (agent.ResolveCodexCommand on Windows)
 	Env        []string                                  // KEY=VALUE base; default os.Environ(). Always passed through agent.CodexIsolatedEnv
 	Exec       CaptureExecFunc                           // default runs the program for real
-	MkdirTemp  func(dir, pattern string) (string, error) // default os.MkdirTemp; working and home dirs are always private
+	MkdirTemp  func(dir, pattern string) (string, error) // test seam; default the verified private tree; working and home dirs are always private
 }
 
 // CodexProbe checks that the Codex CLI exists, reports its version, and is logged in with a
@@ -26,8 +38,9 @@ type CodexOptions struct {
 // no model call. Production executable resolution, version parsing and the sanitized private
 // environment are the exact helpers used by Codex runtime sessions. The commands run in a private
 // empty working directory with isolated HOME, CODEX_HOME, XDG and TMPDIR paths, and the status
-// command forces the file auth store so no user config is loaded. Its only auth source is a
-// symlink to the user's existing regular auth.json (never a copy of credentials); provider config,
+// command forces the file auth store so no user config is loaded. Its only auth source is the
+// user's existing regular auth.json: a symlink on Linux (never a copy of credentials), and on
+// Windows the private copy Codex sessions use, handed back after the commands exit; provider config,
 // .env files, plugins, MCP servers, hooks and keyring auth in the user's Codex home are not
 // consulted. API-key variables, provider overrides and Claude tokens are stripped by the shared
 // Codex environment. Only the exact ChatGPT status line and version token are read; account
@@ -38,7 +51,7 @@ func CodexProbe(o CodexOptions) Probe {
 	}}
 }
 
-func checkCodex(ctx context.Context, o CodexOptions) Result {
+func checkCodex(ctx context.Context, o CodexOptions) (res Result) {
 	const (
 		label = "Codex CLI"
 		app   = "codex"
@@ -48,86 +61,79 @@ func checkCodex(ctx context.Context, o CodexOptions) Result {
 		name = app
 	}
 	lookupFailed := func(err error) Result {
-		if permissionDenied(err) {
-			return agentResult(label, Failed, "Codex CLI can't be run", "Check that the codex program is executable by your user.", err.Error())
-		}
-		return agentResult(label, Failed, "Codex CLI isn't installed",
-			"Install Codex CLI and make sure codex is on your PATH, then log in with codex login.", err.Error())
+		return lookupFailure(label, app, "Install Codex CLI and make sure codex is on your PATH, then log in with codex login.", err)
 	}
-	var path string
+	base := o.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	var prog agentProgram
 	var err error
 	if o.LookPath != nil {
 		// Tests keep the narrow LookPath seam; production below uses the exact runtime resolver so
-		// PATH shims (mise and similar) resolve identically before the private cwd is entered.
-		path, err = o.LookPath(name)
+		// PATH shims (mise and similar, npm shims on Windows) resolve identically before the
+		// private cwd is entered.
+		path, err := o.LookPath(name)
 		if err != nil {
 			return lookupFailed(err)
 		}
 		path, err = resolveExecutable(path)
 		if err != nil {
-			return agentResult(label, Failed, "Couldn't resolve the Codex CLI path", "Check that codex is on your PATH.", err.Error())
+			return agentResult(label, Failed, "Couldn't resolve the Codex CLI path", "Check that codex is on your PATH.", errDetail(err))
 		}
+		prog = agentProgram{exe: path}
 	} else {
-		path, err = agent.ResolveCodexExecutable(name)
+		prog, err = lookupCodex(name, sanitizedNonClaudeEnv(base))
 		if err != nil {
 			return lookupFailed(err)
 		}
 	}
 
-	base := o.Env
-	if base == nil {
-		base = os.Environ()
-	}
-	root, err := preparePrivateDir(base, o.MkdirTemp)
+	tree, err := preparePrivateDir(base, o.MkdirTemp)
 	if err != nil {
-		return agentResult(label, Failed, "Couldn't prepare a folder to check Codex CLI", "", err.Error())
+		return agentResult(label, Failed, "Couldn't prepare a folder to check Codex CLI", "", errDetail(err))
 	}
-	defer removePrivateDir(root)
+	root := tree.Root()
+	// One cleanup, in this order: the login is handed back (Windows writes a refreshed login back
+	// to the user's file) only after every child exited, and before the tree that holds the copy
+	// is removed. Both failures are reported. If a command's processes were not seen to end
+	// (Windows only), neither runs: a live Codex may still be using the login copy and the tree.
+	var finishLogin func() error
+	notDrained := false
+	defer func() {
+		if notDrained {
+			res = withKeptFiles(res)
+			return
+		}
+		handBack := cleanupStep{what: "hand back the Codex login",
+			fix: "Run codex login status in a terminal; if Codex asks you to log in, run codex login."}
+		if finishLogin != nil {
+			handBack.err = finishLogin()
+		}
+		res = withCleanup(res, label, handBack, removeStep(tree))
+	}()
 
-	cwd := filepath.Join(root, "cwd")
-	codexHome := filepath.Join(root, "codex")
+	var cwd, codexHome string
 	for _, name := range []string{"cwd", "home", "config", "data", "state", "cache", "runtime", "tmp", "codex"} {
-		if err := os.MkdirAll(filepath.Join(root, name), 0o700); err != nil {
-			return agentResult(label, Failed, "Couldn't prepare a folder to check Codex CLI", "", err.Error())
+		p, err := tree.Mkdir(name)
+		if err != nil {
+			return agentResult(label, Failed, "Couldn't prepare a folder to check Codex CLI", "", errDetail(err))
+		}
+		switch name {
+		case "cwd":
+			cwd = p
+		case "codex":
+			codexHome = p
 		}
 	}
 
-	sourceHome := envValue(base, "CODEX_HOME")
-	if sourceHome == "" {
-		sourceUserHome := envValue(base, "HOME")
-		if sourceUserHome == "" {
-			sourceUserHome, _ = os.UserHomeDir()
-		}
-		if sourceUserHome != "" {
-			sourceHome = filepath.Join(sourceUserHome, ".codex")
-		}
-	}
-	hasFileAuth := false
-	if sourceHome != "" {
-		sourceHome, err = filepath.Abs(sourceHome)
-		if err != nil {
-			return agentResult(label, Failed, "Couldn't resolve the Codex login folder", "Set HOME or CODEX_HOME to an absolute path, then check again.", err.Error())
-		}
-		sourceAuth := filepath.Join(sourceHome, "auth.json")
-		info, statErr := os.Stat(sourceAuth)
-		switch {
-		case statErr == nil:
-			if !info.Mode().IsRegular() {
-				return agentResult(label, Failed, "Codex login file isn't a regular file",
-					"Run codex login and sign in with ChatGPT.", "auth.json is not a regular file")
-			}
-			hasFileAuth = true
-			// Link the existing login file, never copy its contents. Runtime sessions consult the
-			// same auth source without loading the user's Codex configuration.
-			if err := os.Symlink(sourceAuth, filepath.Join(codexHome, "auth.json")); err != nil {
-				return agentResult(label, Failed, "Couldn't prepare a folder to check Codex CLI", "", err.Error())
-			}
-		case errors.Is(statErr, fs.ErrNotExist):
-			// No file login; the status check below reports it, including keyring-only logins.
-		default:
-			return agentResult(label, Failed, "Couldn't read Codex login state",
-				"Check permissions on your Codex auth file, then run codex login status in a terminal.", statErr.Error())
-		}
+	// The user's login, if any, becomes codexHome/auth.json: a link to the user's file on Linux, a
+	// private copy handed back by finishLogin on Windows. Nothing else of the user's Codex home is
+	// visible to the check.
+	hasFileAuth, finish, failed := linkCodexAuth(base, codexHome)
+	finishLogin = finish
+	if failed != nil {
+		return *failed
 	}
 
 	env := agent.CodexIsolatedEnv(base, root)
@@ -135,6 +141,15 @@ func checkCodex(ctx context.Context, o CodexOptions) Result {
 	if run == nil {
 		run = runCapture
 	}
+	capture := prog.capture(run)
+	run = func(ctx context.Context, exe string, args, env []string, dir string) ([]byte, []byte, error) {
+		stdout, stderr, err := capture(ctx, exe, args, env, dir)
+		if errors.Is(err, winsys.ErrJobNotDrained) {
+			notDrained = true
+		}
+		return stdout, stderr, err
+	}
+	path := prog.exe
 
 	version, failed := readVersionParsed(ctx, label, app, path, run, env, cwd, agent.ParseCodexVersion)
 	if failed != nil {
@@ -155,7 +170,7 @@ func checkCodex(ctx context.Context, o CodexOptions) Result {
 	var killErr *tools.GroupKillError
 	if errors.As(runErr, &killErr) {
 		return agentResult(label, Failed, "Couldn't stop the Codex CLI check",
-			"Run codex login status in a terminal to see what it is waiting for.", killErr.Error())
+			"Run codex login status in a terminal to see what it is waiting for.", errDetail(killErr))
 	}
 	if ctx.Err() != nil {
 		return agentResult(label, Failed, "Codex CLI didn't answer in time",

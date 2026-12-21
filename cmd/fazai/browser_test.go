@@ -5,34 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nathabonfim59/fazai/internal/browser"
 )
-
-// writeTestExecutable creates an executable file standing in for the fazai binary, so install
-// tests never resolve or touch a real one.
-func writeTestExecutable(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "bin", "fazai")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("mkdir executable dir: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatalf("write test executable: %v", err)
-	}
-	return path
-}
-
-func manifestPaths(configDir string) []string {
-	return []string{
-		filepath.Join(configDir, "google-chrome", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "chromium", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "net.imput.helium", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", "com.fazai.browser.json"),
-	}
-}
 
 func TestParseBrowserArgs(t *testing.T) {
 	tests := []struct {
@@ -78,173 +56,6 @@ func TestParseBrowserArgs(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestRunBrowserCommandInstallsAll(t *testing.T) {
-	dir := t.TempDir()
-	executable := writeTestExecutable(t, dir)
-	configDir := filepath.Join(dir, "config")
-	var out bytes.Buffer
-	if err := runBrowserCommand([]string{"install"}, configDir, executable, &out); err != nil {
-		t.Fatalf("runBrowserCommand install: %v", err)
-	}
-	paths := manifestPaths(configDir)
-	wantOut := strings.Join(paths, "\n") + "\n"
-	if out.String() != wantOut {
-		t.Fatalf("stdout = %q, want %q", out.String(), wantOut)
-	}
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Errorf("manifest %s: %v", path, err)
-			continue
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("manifest %s mode = %o, want 600", path, info.Mode().Perm())
-		}
-	}
-	wrapper := filepath.Join(configDir, "fazai", "browser-host")
-	info, err := os.Stat(wrapper)
-	if err != nil {
-		t.Fatalf("wrapper %s: %v", wrapper, err)
-	}
-	if info.Mode().Perm() != 0o700 {
-		t.Errorf("wrapper %s mode = %o, want 700", wrapper, info.Mode().Perm())
-	}
-}
-
-func TestRunBrowserCommandInstallsSingleBrowser(t *testing.T) {
-	tests := []struct {
-		name string
-		dir  string
-		args []string
-	}{
-		{name: "chrome", dir: "google-chrome", args: []string{"install", "--browser", "chrome"}},
-		{name: "chromium", dir: "chromium", args: []string{"install", "--browser=chromium"}},
-		{name: "helium", dir: "net.imput.helium", args: []string{"install", "--browser", "helium"}},
-		{name: "brave", dir: filepath.Join("BraveSoftware", "Brave-Browser"), args: []string{"install", "--browser", "brave"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			executable := writeTestExecutable(t, root)
-			configDir := filepath.Join(root, "config")
-			var out bytes.Buffer
-			if err := runBrowserCommand(tt.args, configDir, executable, &out); err != nil {
-				t.Fatalf("runBrowserCommand %q: %v", tt.args, err)
-			}
-			want := filepath.Join(configDir, tt.dir, "NativeMessagingHosts", "com.fazai.browser.json")
-			if out.String() != want+"\n" {
-				t.Fatalf("stdout = %q, want %q", out.String(), want+"\n")
-			}
-			for _, path := range manifestPaths(configDir) {
-				_, err := os.Stat(path)
-				if path == want {
-					if err != nil {
-						t.Errorf("expected manifest %s: %v", path, err)
-					}
-					continue
-				}
-				if !errors.Is(err, os.ErrNotExist) {
-					t.Errorf("unexpected manifest %s: stat error = %v", path, err)
-				}
-			}
-		})
-	}
-}
-
-// A later browser failing must still print the manifest written before it.
-func TestRunBrowserCommandPrintsPathsOnPartialError(t *testing.T) {
-	dir := t.TempDir()
-	executable := writeTestExecutable(t, dir)
-	configDir := filepath.Join(dir, "config")
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// A regular file where the chromium config directory belongs makes the second manifest fail.
-	if err := os.WriteFile(filepath.Join(configDir, "chromium"), []byte("not a directory\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	err := runBrowserCommand([]string{"install"}, configDir, executable, &out)
-	if err == nil {
-		t.Fatal("runBrowserCommand succeeded with a blocked chromium directory")
-	}
-	if !strings.Contains(err.Error(), "browser install") {
-		t.Fatalf("error = %q, want browser install context", err)
-	}
-	paths := manifestPaths(configDir)
-	wantOut := paths[0] + "\n"
-	if out.String() != wantOut {
-		t.Fatalf("stdout = %q, want %q", out.String(), wantOut)
-	}
-	if _, statErr := os.Stat(paths[0]); statErr != nil {
-		t.Errorf("first manifest %s: %v", paths[0], statErr)
-	}
-	if _, statErr := os.Stat(paths[2]); !errors.Is(statErr, os.ErrNotExist) {
-		t.Errorf("helium manifest was written despite the error: %v", statErr)
-	}
-}
-
-func TestRunBrowserCommandHelpAndErrors(t *testing.T) {
-	t.Run("help prints usage", func(t *testing.T) {
-		dir := t.TempDir()
-		configDir := filepath.Join(dir, "config")
-		var out bytes.Buffer
-		if err := runBrowserCommand([]string{"install", "--help"}, configDir, writeTestExecutable(t, dir), &out); err != nil {
-			t.Fatalf("help: %v", err)
-		}
-		if out.String() != browserUsage+"\n" {
-			t.Fatalf("stdout = %q, want %q", out.String(), browserUsage+"\n")
-		}
-		if _, err := os.Stat(configDir); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("help created config dir: %v", err)
-		}
-	})
-
-	t.Run("invalid browser writes nothing", func(t *testing.T) {
-		dir := t.TempDir()
-		configDir := filepath.Join(dir, "config")
-		var out bytes.Buffer
-		err := runBrowserCommand([]string{"install", "--browser", "safari"}, configDir, writeTestExecutable(t, dir), &out)
-		if err == nil {
-			t.Fatal("invalid browser succeeded")
-		}
-		if out.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty", out.String())
-		}
-		if _, statErr := os.Stat(configDir); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("invalid browser created config dir: %v", statErr)
-		}
-	})
-
-	t.Run("missing executable writes nothing", func(t *testing.T) {
-		dir := t.TempDir()
-		configDir := filepath.Join(dir, "config")
-		var out bytes.Buffer
-		err := runBrowserCommand([]string{"install"}, configDir, filepath.Join(dir, "missing-fazai"), &out)
-		if err == nil {
-			t.Fatal("missing executable succeeded")
-		}
-		if out.Len() != 0 {
-			t.Fatalf("stdout = %q, want empty", out.String())
-		}
-		if _, statErr := os.Stat(configDir); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("missing executable created config dir: %v", statErr)
-		}
-	})
-
-	t.Run("stdout error is reported", func(t *testing.T) {
-		dir := t.TempDir()
-		configDir := filepath.Join(dir, "config")
-		err := runBrowserCommand([]string{"install", "--browser", "chrome"}, configDir, writeTestExecutable(t, dir), failingWriter{})
-		if err == nil {
-			t.Fatal("runBrowserCommand succeeded with a failing stdout")
-		}
-		if !strings.Contains(err.Error(), "print manifest path") {
-			t.Fatalf("error = %q, want print manifest path context", err)
-		}
-	})
 }
 
 type failingWriter struct{}
@@ -319,5 +130,101 @@ func TestRunBrowserHostMissingOrigin(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "origin") {
 		t.Fatalf("error = %q, want origin context", err)
+	}
+}
+
+// The ordinary subcommands keep their dispatch; only a browser-host launch is special.
+func TestSplitCommandKeepsDaemonAndCtl(t *testing.T) {
+	origin := "chrome-extension://" + browser.ExtensionID + "/"
+	for _, tc := range []struct {
+		args     []string
+		wantCmd  string
+		wantArgs []string
+	}{
+		{nil, "daemon", nil},
+		{[]string{}, "daemon", []string{}},
+		{[]string{"--demo", "--headless"}, "daemon", []string{"--demo", "--headless"}},
+		{[]string{""}, "daemon", []string{""}},
+		{[]string{"daemon", "--demo"}, "daemon", []string{"--demo"}},
+		{[]string{"ctl", "talk"}, "ctl", []string{"talk"}},
+		{[]string{"mcp"}, "mcp", []string{}},
+		{[]string{"doctor"}, "doctor", []string{}},
+		{[]string{"browser", "install"}, "browser", []string{"install"}},
+		{[]string{"browser-host", origin}, "browser-host", []string{origin}},
+		{[]string{"version"}, "version", []string{}},
+		{[]string{"chrome-extension:/x"}, "chrome-extension:/x", []string{}},
+	} {
+		cmd, args := splitCommand(tc.args)
+		if cmd != tc.wantCmd || !slices.Equal(args, tc.wantArgs) {
+			t.Errorf("splitCommand(%q) = %q, %q; want %q, %q", tc.args, cmd, args, tc.wantCmd, tc.wantArgs)
+		}
+	}
+}
+
+// The usage text lists exactly the names browser.Install accepts on this platform.
+func TestBrowserUsageListsInstallBrowsers(t *testing.T) {
+	list := strings.Join(browser.InstallBrowsers(), "|") + "|all]"
+	if !strings.Contains(browserUsage, list) {
+		t.Errorf("browserUsage %q does not list %q", browserUsage, list)
+	}
+	if !strings.Contains(browserCommandsUsage, list) {
+		t.Errorf("browserCommandsUsage %q does not list %q", browserCommandsUsage, list)
+	}
+	if !strings.Contains(usage, browserCommandsUsage) {
+		t.Error("usage does not include the browser commands")
+	}
+	for _, name := range append(browser.InstallBrowsers(), "all") {
+		got, help, err := parseBrowserArgs([]string{"install", "--browser", name})
+		if err != nil || help || got != name {
+			t.Errorf("parseBrowserArgs(%q) = %q, %v, %v", name, got, help, err)
+		}
+	}
+}
+
+// Every path or key install reports is printed, the partial ones too, and nothing is printed or
+// installed for help or a refused name.
+func TestRunBrowserCommandWithFakeInstall(t *testing.T) {
+	var calls [][3]string
+	written := []string{`C:\fake\manifest.json`, `HKCU\Software\Chromium\NativeMessagingHosts\com.fazai.browser`}
+	partial := errors.New("browser install: set HKCU\\Software\\Microsoft\\Edge: access denied")
+	install := func(root, exe, name string) ([]string, error) {
+		calls = append(calls, [3]string{root, exe, name})
+		return written, partial
+	}
+
+	var out bytes.Buffer
+	err := runBrowserCommand([]string{"install"}, "root", "exe", &out, install)
+	if !errors.Is(err, partial) {
+		t.Fatalf("err = %v, want the partial install error", err)
+	}
+	if want := strings.Join(written, "\n") + "\n"; out.String() != want {
+		t.Errorf("stdout = %q, want %q", out.String(), want)
+	}
+	if len(calls) != 1 || calls[0] != [3]string{"root", "exe", "all"} {
+		t.Errorf("install calls = %q", calls)
+	}
+
+	calls = nil
+	out.Reset()
+	if err := runBrowserCommand([]string{"install", "-h"}, "root", "exe", &out, install); err != nil {
+		t.Fatalf("help: %v", err)
+	}
+	if out.String() != browserUsage+"\n" || calls != nil {
+		t.Errorf("help printed %q and called install %d times", out.String(), len(calls))
+	}
+
+	out.Reset()
+	if err := runBrowserCommand([]string{"install", "--browser", "firefox"}, "root", "exe", &out, install); err == nil {
+		t.Fatal("firefox was accepted")
+	}
+	if out.Len() != 0 || calls != nil {
+		t.Errorf("refused name printed %q and called install %d times", out.String(), len(calls))
+	}
+
+	err = runBrowserCommand([]string{"install"}, "root", "exe", failingWriter{}, func(string, string, string) ([]string, error) {
+		return written, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "print manifest path") {
+		t.Errorf("failing stdout: err = %v", err)
 	}
 }

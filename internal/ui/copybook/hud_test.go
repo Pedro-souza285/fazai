@@ -30,6 +30,8 @@ var englishHUD = map[copybook.Key]string{
 	copybook.HUDClose:    "Close",
 	copybook.HUDExpand:   "Expand",
 	copybook.HUDCollapse: "Collapse",
+	copybook.HUDPrevious: "Previous",
+	copybook.HUDNext:     "Next",
 
 	copybook.HUDA11yCapsule:       "fazai status",
 	copybook.HUDA11yEntry:         "Type a request",
@@ -41,6 +43,14 @@ func TestEnglishStrings(t *testing.T) {
 	for k, want := range englishHUD {
 		if got := copybook.Text(k); got != want {
 			t.Errorf("Text(%q) = %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestPageN(t *testing.T) {
+	for n, want := range map[int]string{1: "Page 1", 12: "Page 12"} {
+		if got := copybook.PageN(n); got != want {
+			t.Errorf("PageN(%d) = %q, want %q", n, got, want)
 		}
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !windows
+
 package settings
 
 import (
@@ -58,9 +60,9 @@ func claudeModels() []core.ModelInfo {
 // live-outputs.sh settings: hydration without a write, select on press (gesture signal) and
 // by keyboard with exactly one segment pressed, a refused draft kept across a
 // reopen, a refused controller write, the retry applying once, overlay and HUD edge saved
-// with Enter, the Setup link, notices, a 540 wide page under a very long notice and the
-// close. Six frames are captured across both appearances, each with positive pixel
-// checks; every other state is asserted on widgets.
+// with Enter, the Setup link, notices, a Yolo save refused during a turn, a 540 wide page
+// under a very long notice and the close. Frames are captured across both appearances, each
+// with positive pixel checks; every other state is asserted on widgets.
 func TestLiveSettings(t *testing.T) {
 	w := pagetest.New(t, style.WindowClass)
 
@@ -375,7 +377,12 @@ func TestLiveSettings(t *testing.T) {
 	if got := ctl.Controller.Settings().Approvals; got != core.ApproveConsequential {
 		t.Fatalf("the second Yolo draft changed live approvals to %q before Save", got)
 	}
-	updates := ctl.updates
+	beforeRefusals := ctl.updates
+	requireYoloRefusal(t, w, p, ctl, &log)
+	updates := ctl.updates           // before the retry
+	if updates != beforeRefusals+3 { // English, pt-BR and de-DE
+		t.Fatalf("the refused Yolo saves made %d attempts, want 3", updates-beforeRefusals)
+	}
 	applied := len(log.got)
 	activate(t, w, "save Yolo", p.save)
 	if ctl.updates != updates+1 {
@@ -495,9 +502,9 @@ func TestLiveSettings(t *testing.T) {
 	p.setup.Activate()
 	p.save.Activate()
 	w.Settle()
-	if ctl.reads != reads || p.notice.Visible() || setups != 1 || ctl.updates != 4 || len(log.got) != 3 {
-		t.Errorf("closed page still works: reads %d→%d notice %v setups %d updates %d applied %d",
-			reads, ctl.reads, p.notice.Visible(), setups, ctl.updates, len(log.got))
+	if ctl.reads != reads || p.notice.Visible() || setups != 1 || ctl.updates != updates+1 || len(log.got) != 3 {
+		t.Errorf("closed page still works: reads %d→%d notice %v setups %d updates %d (want %d) applied %d",
+			reads, ctl.reads, p.notice.Visible(), setups, ctl.updates, updates+1, len(log.got))
 	}
 }
 
@@ -1239,6 +1246,69 @@ func activate(t *testing.T, w *pagetest.Window, what string, b *gtk.Button) {
 		t.Fatalf("%s: the button did not activate", what)
 	}
 	w.Until(what, func() bool { return clicks == 1 })
+}
+
+// requireYoloRefusal saves the page's Yolo draft against a controller that is working: the
+// reason shows in the failure strip, the draft stays and the live settings do not move. It
+// expects the light style and leaves the page in it at full width, with the draft unsaved and
+// the controller accepting again, so the caller's next Save is the retry.
+func requireYoloRefusal(t *testing.T, w *pagetest.Window, p *Page, ctl *pickerCtl, log *appliedLog) {
+	t.Helper()
+	yolo := string(core.ApproveYolo)
+	button := &segment(t, p.approvals, yolo).Button
+	before, applied := ctl.Controller.Settings(), len(log.got)
+	refuse := func(what string, err error, text string) {
+		t.Helper()
+		ctl.fail = err
+		updates := ctl.updates
+		activate(t, w, what, p.save)
+		if ctl.updates != updates+1 {
+			t.Errorf("%s: %d updates, want one refused attempt", what, ctl.updates-updates)
+		}
+		if got, want := p.failure.Text(), copybook.SettingsSaveFailed(text); !p.failure.Visible() || got != want {
+			t.Errorf("%s: failure %q visible %v, want %q", what, got, p.failure.Visible(), want)
+		}
+		if got := ctl.Controller.Settings(); got != before || len(log.got) != applied {
+			t.Errorf("%s: live settings %+v (%d applied), want them unchanged", what, got, len(log.got)-applied)
+		}
+		requirePressed(t, what, p.approvals, yolo) // the draft is kept
+		scrollIntoView(t, w, p, button, p.approvalWarning)
+		requireInside(t, p, what+" failure line", p.failure, p.strips)
+	}
+	capture := func(scene string, pal style.Palette) {
+		t.Helper()
+		c := w.Capture(scene)
+		requireText(t, c, p, scene+" failure line", p.failure, pal.Panel)
+		requireSegment(t, c, p, p.approvals, yolo, pal)
+		requireButton(t, c, p, scene+" Save", p.save, true)
+		requireButton(t, c, p, scene+" Discard", p.discard, true)
+	}
+
+	refuse("refused Yolo", yoloRefusal{true}, copybook.Text(copybook.YoloRequiresIdle))
+	capture("settings-yolo-refused-light", style.Light)
+	w.Style(style.WindowCSS(false))
+	w.Settle()
+	capture("settings-yolo-refused-dark", style.Dark)
+	w.Style(style.WindowCSS(true))
+	w.Settle()
+
+	// The copybook is English only. These translations are fixtures that arrive as literal
+	// controller errors: they prove the strip fits longer text at the narrowest page.
+	p.root.SetMarginEnd(p.root.Width() - maxPageMinW)
+	w.Settle()
+	for _, tr := range []struct{ scene, text string }{
+		{"settings-yolo-refused-ptbr-540-light", "O modo Yolo só pode ser ativado quando o fazai estiver ocioso, sem nenhuma solicitação em andamento."},
+		{"settings-yolo-refused-dede-540-light", "Der Yolo-Modus kann erst eingeschaltet werden, wenn fazai im Leerlauf ist und keine Anfrage mehr bearbeitet."},
+	} {
+		refuse(tr.scene, errors.New(tr.text), tr.text)
+		if p.root.Width() != maxPageMinW {
+			t.Errorf("%s: page is %d wide, want %d", tr.scene, p.root.Width(), maxPageMinW)
+		}
+		capture(tr.scene, style.Light)
+	}
+	p.root.SetMarginEnd(0)
+	w.Settle()
+	ctl.fail = nil
 }
 
 // press activates the segment holding v by keyboard, also when it is already pressed.

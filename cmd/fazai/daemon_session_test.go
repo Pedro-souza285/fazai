@@ -1,7 +1,10 @@
+//go:build !windows
+
 package main
 
 import "testing"
 
+// Windows has no WAYLAND_DISPLAY: session_windows_test.go covers its session check.
 func TestCheckSession(t *testing.T) {
 	none := func(string) string { return "" }
 	wl := func(k string) string {

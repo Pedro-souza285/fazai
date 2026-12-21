@@ -1,3 +1,5 @@
+//go:build !windows
+
 package ui
 
 import (
@@ -5,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
@@ -13,10 +16,11 @@ type trayRunFunc func(ctx context.Context, initial tray.Snapshot, changes <-chan
 // trayHost owns one StatusNotifierItem runner. setState, setYolo and stop belong to the
 // GTK thread; the runner and its menu callbacks stay off it until enqueueAction posts.
 type trayHost struct {
-	ctl  core.Controller
-	post func(func()) bool
-	show func(string)
-	quit func()
+	ctl    core.Controller
+	post   func(func()) bool
+	show   func(string)
+	notify func(string) // puts a notice on the HUD
+	quit   func()
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -25,10 +29,10 @@ type trayHost struct {
 	snapshot tray.Snapshot
 }
 
-func newTrayHost(ctl core.Controller, initial tray.Snapshot, post func(func()) bool, show func(string), quit func(), run trayRunFunc) *trayHost {
+func newTrayHost(ctl core.Controller, initial tray.Snapshot, post func(func()) bool, show, notify func(string), quit func(), run trayRunFunc) *trayHost {
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &trayHost{
-		ctl: ctl, post: post, show: show, quit: quit,
+		ctl: ctl, post: post, show: show, notify: notify, quit: quit,
 		ctx: ctx, cancel: cancel,
 		changes: make(chan tray.Snapshot, 1), done: make(chan struct{}),
 		snapshot: initial,
@@ -48,7 +52,16 @@ func newTrayHost(ctl core.Controller, initial tray.Snapshot, post func(func()) b
 // startTray begins the tray at the end of a successful GTK activation.
 func (a *App) startTray(quit func(), run trayRunFunc) {
 	initial := tray.Snapshot{State: a.model.View().State, Yolo: a.settings.yolo}
-	a.tray = newTrayHost(a.ctl, initial, a.dispatch.Post, a.Show, quit, run)
+	a.tray = newTrayHost(a.ctl, initial, a.dispatch.Post, a.Show, a.trayNotice, quit, run)
+}
+
+// trayNotice shows text like a controller notice: queued behind the events already waiting
+// and drawn by the same refresh. It belongs to no conversation or turn, so the HUD takes it
+// in any state.
+func (a *App) trayNotice(text string) {
+	if !a.dispatch.EnqueueEvent(core.Event{Kind: core.EvNotice, Text: text}) {
+		slog.Debug("ui: tray notice dropped, the UI is shutting down", "notice", text)
+	}
 }
 
 func traySnapshot(state core.State, settings core.Settings) tray.Snapshot {
@@ -156,5 +169,10 @@ func (h *trayHost) toggleYolo() {
 	}
 	if err := h.ctl.UpdateSettings(settings); err != nil {
 		slog.Warn("ui: tray yolo update refused", "err", err)
+		// The menu gives no feedback of its own. Its check mark follows EvSettings only, so
+		// it still shows the real mode.
+		if text := copybook.YoloRefusal(err); text != "" {
+			h.notify(text)
+		}
 	}
 }

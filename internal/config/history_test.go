@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -54,7 +53,7 @@ func sampleConv() core.Conversation {
 func writeHistFile(t *testing.T, st *Store, name, body string) {
 	t.Helper()
 	path := filepath.Join(st.HistoryDir(), name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -105,19 +104,7 @@ func TestSaveLoadRoundtripRestart(t *testing.T) {
 		t.Fatalf("got %+v want %+v", got, in)
 	}
 
-	info, err := os.Stat(st.conversationPath("conv-1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("history file mode %v, want 0600", info.Mode().Perm())
-	}
-	if d, err := os.Stat(histDir); err != nil || d.Mode().Perm() != 0o700 {
-		t.Fatalf("history dir mode %v, err %v, want 0700", d.Mode().Perm(), err)
-	}
-	if d, err := os.Stat(filepath.Dir(histDir)); err != nil || d.Mode().Perm() != 0o700 {
-		t.Fatalf("state dir mode %v, err %v, want 0700", d.Mode().Perm(), err)
-	}
+	assertPrivate(t, st.conversationPath("conv-1"), histDir, filepath.Dir(histDir))
 }
 
 func TestSaveWritesTextOnly(t *testing.T) {
@@ -302,12 +289,10 @@ func TestLoadConvRejectsSymlink(t *testing.T) {
 	if err := os.WriteFile(target, []byte(`{"format": 1, "id": "c1"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(st.HistoryDir(), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, st.conversationPath("c1")); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, st.conversationPath("c1"))
 	if _, err := st.LoadConversation("c1"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("want symlink rejection, got %v", err)
 	}
@@ -315,12 +300,10 @@ func TestLoadConvRejectsSymlink(t *testing.T) {
 
 func TestLoadConvRejectsNonRegularFile(t *testing.T) {
 	st, _ := newHistStore(t)
-	if err := os.MkdirAll(st.HistoryDir(), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(st.conversationPath("c1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	mkfifo(t, st.conversationPath("c1"))
 	done := make(chan error, 1)
 	go func() {
 		_, err := st.LoadConversation("c1")
@@ -339,7 +322,7 @@ func TestLoadConvRejectsNonRegularFile(t *testing.T) {
 func TestLoadConvTooLarge(t *testing.T) {
 	st, _ := newHistStore(t)
 	writeHistFile(t, st, "c1.json", `{"format": 1, "id": "c1"}`+strings.Repeat(" ", maxHistorySize))
-	if _, err := st.LoadConversation("c1"); err == nil || !strings.Contains(err.Error(), "too large") {
+	if _, err := st.LoadConversation("c1"); err == nil || !strings.Contains(err.Error(), tooLargeText) {
 		t.Fatalf("want too-large error, got %v", err)
 	}
 }
@@ -351,12 +334,10 @@ func TestSaveRejectsSymlinkedHistoryDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := filepath.Join(dir, "state")
-	if err := os.MkdirAll(state, 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", state); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, filepath.Join(state, historyDirName)); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, filepath.Join(state, historyDirName))
 	st, err := New(Dirs{Config: filepath.Join(dir, "cfg"), State: state})
 	if err != nil {
 		t.Fatal(err)
@@ -379,12 +360,10 @@ func TestSaveConvDoesNotWriteThroughSymlink(t *testing.T) {
 	if err := os.WriteFile(target, []byte(`{"format": 1, "id": "conv-1"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(st.HistoryDir(), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, st.conversationPath("conv-1")); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, st.conversationPath("conv-1"))
 	if err := st.SaveConversation(sampleConv()); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +402,7 @@ func TestSaveOverExisting(t *testing.T) {
 func TestSaveConvFailureLeavesNoTempFile(t *testing.T) {
 	st, histDir := newHistStore(t)
 	// conv-1.json as a directory makes the rename fail after the temp write.
-	if err := os.MkdirAll(st.conversationPath("conv-1"), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName, "conv-1.json"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveConversation(sampleConv()); err == nil {
@@ -434,7 +413,8 @@ func TestSaveConvFailureLeavesNoTempFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".history-") {
+		// .fazai- is the Windows temp name (winsys.WritePrivateFile).
+		if strings.HasPrefix(e.Name(), ".history-") || strings.HasPrefix(e.Name(), ".fazai-") {
 			t.Fatalf("temp file left behind: %s", e.Name())
 		}
 	}
@@ -520,11 +500,8 @@ func TestDeleteConversation(t *testing.T) {
 
 func TestDeleteRefusesNonRegular(t *testing.T) {
 	st, _ := newHistStore(t)
-	if err := os.MkdirAll(st.HistoryDir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	// A directory where the file belongs is refused, not removed.
-	if err := os.MkdirAll(st.conversationPath("dir"), 0o700); err != nil {
+	if _, err := ensurePrivateDir("history", st.stateDir, historyDirName, "dir.json"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.DeleteConversation("dir"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
@@ -538,9 +515,7 @@ func TestDeleteRefusesNonRegular(t *testing.T) {
 	if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(target, st.conversationPath("link")); err != nil {
-		t.Fatal(err)
-	}
+	symlink(t, target, st.conversationPath("link"))
 	if err := st.DeleteConversation("link"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("want not-a-regular-file refusal, got %v", err)
 	}
@@ -586,6 +561,7 @@ func TestNewXDGStateEnv(t *testing.T) {
 }
 
 func TestNewStateFallbackHome(t *testing.T) {
+	posixOnly(t)
 	home := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", "not-absolute")
 	t.Setenv("HOME", home)

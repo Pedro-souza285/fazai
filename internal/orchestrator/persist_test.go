@@ -235,9 +235,27 @@ func (n *notices) none(d time.Duration) {
 	}
 }
 
+// tickingClock is deterministic test time that moves forward on every read. Tests whose expected
+// history order depends on one conversation being updated after another use it: the real wall
+// clock is coarse on some platforms, and equal timestamps fall back to ordering random ids.
+type tickingClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newTickingClock() *tickingClock { return &tickingClock{t: time.Unix(1_700_000_000, 0)} }
+
+func (c *tickingClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(time.Millisecond)
+	return c.t
+}
+
 func TestPersistRestartRealStore(t *testing.T) {
+	clk := newTickingClock()
 	st, dirs := realStore(t)
-	h := newHarness(t, withStore(st))
+	h := newHarness(t, withStore(st), withDeps(func(d *Dependencies) { d.Now = clk.now }))
 	a := h.runTurn(nil, "first question", "first answer")
 	h.runTurn(a, "second question", "second answer")
 	first := h.c.Status().Conversation
@@ -266,7 +284,7 @@ func TestPersistRestartRealStore(t *testing.T) {
 	if loaded.Model != "opus" || loaded.HUDEdge != "bottom" {
 		t.Fatalf("settings after restart %+v", loaded)
 	}
-	h2 := newHarness(t, withStore(st2), withSettings(func(s *core.Settings) { *s = loaded }))
+	h2 := newHarness(t, withStore(st2), withDeps(func(d *Dependencies) { d.Now = clk.now }), withSettings(func(s *core.Settings) { *s = loaded }))
 	if err := h2.c.LoadErr(); err != nil {
 		t.Fatalf("LoadErr: %v", err)
 	}
@@ -726,8 +744,9 @@ func TestPersistDeleteDoesNotOvertakeQueuedSaves(t *testing.T) {
 }
 
 func TestPersistArchiveSavedAndDeleted(t *testing.T) {
+	clk := newTickingClock()
 	fst := newFakeStore()
-	h := newHarness(t, withStore(fst))
+	h := newHarness(t, withStore(fst), withDeps(func(d *Dependencies) { d.Now = clk.now }))
 	h.runTurn(nil, "one", "r1")
 	id1 := h.c.Status().Conversation.ID
 	h.c.NewConversation()

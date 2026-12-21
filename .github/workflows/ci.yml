@@ -37,3 +37,63 @@ jobs:
             GOPATH=/home/builder/go-cache/path GOCACHE=/home/builder/go-cache/build make check'
       - name: Browser extension tests
         run: su builder -c 'cd "$GITHUB_WORKSPACE" && make js'
+      - name: Upload Linux binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: fazai-linux-amd64
+          path: bin/fazai
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    # Native Windows: pure Go, no GTK, no secrets. Inherits the read-only workflow permissions.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '0'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # gofmt and the embedded CSS tests need LF files; the runner's git defaults to CRLF. Set for
+      # this step's git only, without touching any git config file.
+      - uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+      - name: Sync script tests
+        run: ./scripts/windows/sync-upstream.test.ps1
+      # Mocked and offline: no Sandbox starts and nothing injects input here.
+      - name: Sandbox script tests
+        run: ./scripts/windows-sandbox/run.test.ps1
+      - name: Sandbox inside script tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-sandbox/inside.test.ps1
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      # pwsh steps stop on the first cmdlet error and exit with the last native exit code, so a
+      # step runs one native command, or checks $LASTEXITCODE itself before the next one.
+      - name: gofmt
+        run: |
+          $out = gofmt -l cmd internal
+          if ($LASTEXITCODE -ne 0) { throw "gofmt failed (exit $LASTEXITCODE)" }
+          if ($out) { 'gofmt needed:'; $out; exit 1 }
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -count=1 ./...
+      - name: Build script tests
+        run: ./scripts/windows/build.test.ps1
+      - name: Release build embeds no local paths
+        run: ./scripts/windows/build.ps1 -Check -Out "$env:RUNNER_TEMP\fazai.exe"
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: fazai-windows-amd64
+          path: ${{ runner.temp }}/fazai.exe
+          if-no-files-found: error
+          retention-days: 14

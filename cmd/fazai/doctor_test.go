@@ -29,7 +29,7 @@ func fixedProbe(rs ...health.Result) health.Probe {
 func TestDoctorAllWorkingExitsClean(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
 		fixedProbe(health.Result{Check: health.Claude, Required: true, Status: health.OK, Summary: "Logged in with a Claude subscription"}),
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Skipped, Summary: "Accessibility bus isn't checked in this build"}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Skipped, Summary: a11ySkippedText}),
 	}}
 	var out bytes.Buffer
 	if err := doctor(context.Background(), &out, ck); err != nil {
@@ -37,7 +37,7 @@ func TestDoctorAllWorkingExitsClean(t *testing.T) {
 	}
 	want := "fazai doctor\n\n" +
 		"  ok    Claude Code        Logged in with a Claude subscription\n" +
-		"  skip  Accessibility bus  Accessibility bus isn't checked in this build\n" +
+		a11ySkippedLine +
 		"\nEverything fazai needs is working.\n"
 	if out.String() != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out.String(), want)
@@ -48,7 +48,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
 		fixedProbe(health.Result{Check: health.Hex, Required: true, Status: health.Failed, Summary: "Hex isn't running", Fix: "Start Hex, then check again.", Detail: "not found"}),
 		fixedProbe(health.Result{Check: health.Claude, Required: true, Status: health.Failed, Summary: "Claude Code isn't logged in", Fix: "Run claude auth login and choose your Claude subscription."}),
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: "The accessibility bus isn't available", Fix: "Optional."}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: a11yMissingText, Fix: "Optional."}),
 	}}
 	var out bytes.Buffer
 	err := doctor(context.Background(), &out, ck)
@@ -62,7 +62,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 		"  fail  Hex                Hex isn't running\n",
 		"                           Start Hex, then check again.\n",
 		"                           (not found)\n",
-		"  warn  Accessibility bus  The accessibility bus isn't available\n",
+		a11yMissingLine,
 		"\n2 problems to fix.\n",
 	} {
 		if !strings.Contains(got, want) {
@@ -79,7 +79,7 @@ func TestDoctorRequiredFailureIsAnError(t *testing.T) {
 
 func TestDoctorOptionalFailureAloneIsNotAnError(t *testing.T) {
 	ck := &health.Checker{Probes: []health.Probe{
-		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: "The accessibility bus isn't available"}),
+		fixedProbe(health.Result{Check: health.A11y, Status: health.Failed, Summary: a11yMissingText}),
 	}}
 	var out bytes.Buffer
 	if err := doctor(context.Background(), &out, ck); err != nil {
@@ -160,15 +160,19 @@ func TestDoctorTakeoverRequirementFollowsSettings(t *testing.T) {
 func TestDoctorMalformedSettingsIsAContextualError(t *testing.T) {
 	cfg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
-	if err := os.MkdirAll(filepath.Join(cfg, "fazai"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cfg, "fazai", "settings.json"), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// The store resolves both roles up front; without this, Windows tests (whose profile folders
+	// sandbox_windows_test.go neutralizes) would stop at the state folder before reading settings.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// A private fixture, so the store reaches the JSON parse instead of refusing the folder.
+	writeSettingsFixture(t, cfg, []byte("{not json"))
 	err := runDoctor(nil)
 	if err == nil || !strings.Contains(err.Error(), "doctor: settings:") || !strings.Contains(err.Error(), "settings.json") {
 		t.Fatalf("err %v", err)
+	}
+	// The store got as far as the JSON: a refused folder or file would not be a syntax error.
+	var syntax *json.SyntaxError
+	if !errors.As(err, &syntax) || !strings.Contains(err.Error(), "cannot parse settings") {
+		t.Fatalf("err %v, want the settings parse error", err)
 	}
 }
 
@@ -230,6 +234,7 @@ func TestDoctorCheckerUsesSelectedAgentProbe(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			posixOnly(t) // the fake CLIs are shell scripts
 			bin := t.TempDir()
 			p := filepath.Join(bin, string(c.agent))
 			if err := os.WriteFile(p, []byte("#!/bin/sh\n"+c.script+"\n"), 0o700); err != nil {
@@ -305,12 +310,7 @@ func TestDoctorProductionProbesCoverEveryCheck(t *testing.T) {
 
 func fakeBrowserStatusIPC(t *testing.T, handler ipc.Handler) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "fzdoc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "s.sock")
+	sock := testSocket(t)
 	srv := &ipc.Server{}
 	srv.Handle("browser.status", handler)
 	if err := srv.Listen(sock); err != nil {
@@ -369,12 +369,8 @@ func TestDoctorBrowserStatusThroughIPCIsOptional(t *testing.T) {
 	})
 
 	t.Run("daemon offline", func(t *testing.T) {
-		dir, err := os.MkdirTemp("", "fzdoc")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		got, err := doctorOnlyBrowser(context.Background(), filepath.Join(dir, "missing.sock"))
+		// Nothing listens and the run directory was never made: no daemon on either platform.
+		got, err := doctorOnlyBrowser(context.Background(), testSocket(t))
 		if err != nil {
 			t.Fatalf("offline daemon made doctor fail: %v\n%s", err, got)
 		}
@@ -451,5 +447,66 @@ func TestDoctorBrowserStatusQueryIsBounded(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("timeout output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// The portable half of TestDoctorCheckerUsesSelectedAgentProbe, run on every platform: doctor
+// probes the CLI the settings select, under that CLI's label. PATH holds only an empty folder,
+// so no CLI is found and nothing is started on either platform.
+func TestDoctorCheckerSelectsAgentWithoutRunningIt(t *testing.T) {
+	cases := []struct {
+		agent core.AgentKind
+		label string
+	}{
+		{core.AgentClaude, "Claude Code"},
+		{core.AgentCodex, "Codex CLI"},
+		{core.AgentOpenCode, "OpenCode"},
+	}
+	for _, c := range cases {
+		t.Run(string(c.agent), func(t *testing.T) {
+			t.Setenv("PATH", t.TempDir())
+			s := core.DefaultSettings()
+			s.Agent = c.agent
+			var probes []health.Probe
+			for _, p := range doctorChecker(s, failingWatcher{}).Probes {
+				if len(p.Checks) == 1 && p.Checks[0] == health.Claude {
+					probes = append(probes, p)
+				}
+			}
+			if len(probes) != 1 {
+				t.Fatalf("expected one selected-agent probe, got %d", len(probes))
+			}
+			var out bytes.Buffer
+			if err := doctor(context.Background(), &out, &health.Checker{Probes: probes}); err == nil {
+				t.Fatalf("a missing %s passed doctor:\n%s", c.label, out.String())
+			}
+			got := out.String()
+			if !strings.Contains(got, "  fail  "+c.label) || !strings.Contains(got, "isn't installed") {
+				t.Fatalf("output lacks the missing %s:\n%s", c.label, got)
+			}
+			if c.agent != core.AgentClaude && strings.Contains(got, "Claude Code") {
+				t.Fatalf("output says Claude Code for %s:\n%s", c.agent, got)
+			}
+		})
+	}
+}
+
+// Doctor's probes run in a fixed order on every platform: agent, Hex, takeover, the desktop
+// probes, then the browser extension.
+func TestDoctorProbeOrder(t *testing.T) {
+	var got []string
+	for _, p := range doctorChecker(core.DefaultSettings(), failingWatcher{}).Probes {
+		var cs []string
+		for _, c := range p.Checks {
+			cs = append(cs, string(c))
+		}
+		got = append(got, strings.Join(cs, "+"))
+	}
+	want := []string{
+		string(health.Claude), string(health.Hex), string(health.Takeover),
+		string(health.Input) + "+" + string(health.Capture), string(health.A11y), string(health.Browser),
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("doctor probes %v, want %v", got, want)
 	}
 }
