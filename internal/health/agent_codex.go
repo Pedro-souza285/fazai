@@ -8,7 +8,21 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
+
+// codexFilesKept is the fixed warning for a check whose private files were deliberately left.
+const codexFilesKept = "Private files were kept because Codex may still be using them"
+
+// withKeptFiles adds codexFilesKept to a result that already failed because a command could not
+// be stopped.
+func withKeptFiles(r Result) Result {
+	if r.Detail != "" {
+		r.Detail += ". "
+	}
+	r.Detail += codexFilesKept
+	return r
+}
 
 // CodexOptions configures CodexProbe. The zero value checks the `codex` on PATH.
 type CodexOptions struct {
@@ -82,9 +96,15 @@ func checkCodex(ctx context.Context, o CodexOptions) (res Result) {
 	root := tree.Root()
 	// One cleanup, in this order: the login is handed back (Windows writes a refreshed login back
 	// to the user's file) only after every child exited, and before the tree that holds the copy
-	// is removed. Both failures are reported.
+	// is removed. Both failures are reported. If a command's processes were not seen to end
+	// (Windows only), neither runs: a live Codex may still be using the login copy and the tree.
 	var finishLogin func() error
+	notDrained := false
 	defer func() {
+		if notDrained {
+			res = withKeptFiles(res)
+			return
+		}
 		handBack := cleanupStep{what: "hand back the Codex login",
 			fix: "Run codex login status in a terminal; if Codex asks you to log in, run codex login."}
 		if finishLogin != nil {
@@ -121,7 +141,14 @@ func checkCodex(ctx context.Context, o CodexOptions) (res Result) {
 	if run == nil {
 		run = runCapture
 	}
-	run = prog.capture(run)
+	capture := prog.capture(run)
+	run = func(ctx context.Context, exe string, args, env []string, dir string) ([]byte, []byte, error) {
+		stdout, stderr, err := capture(ctx, exe, args, env, dir)
+		if errors.Is(err, winsys.ErrJobNotDrained) {
+			notDrained = true
+		}
+		return stdout, stderr, err
+	}
 	path := prog.exe
 
 	version, failed := readVersionParsed(ctx, label, app, path, run, env, cwd, agent.ParseCodexVersion)

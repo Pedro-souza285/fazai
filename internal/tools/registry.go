@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"math"
 	"strings"
 	"sync"
@@ -68,11 +69,18 @@ type Prepared struct {
 
 // shot is the retained metadata of one output's last screenshot: enough to map image pixels back
 // to logical coordinates and to detect geometry changes. The pixels themselves are never kept.
+//
+// A zoomed screenshot shows only part of its output: rect is that part, out the whole output.
+// Pointer pixels map through rect; geometry checks compare out, so a zoom never makes an
+// unchanged output look moved.
 type shot struct {
-	rect  desktop.Rect // output logical rectangle at capture time
-	scale float64      // output scale at capture time
-	w, h  int          // scaled image pixels
-	rev   uint64       // bump on every recorded screenshot; supersedes earlier shots
+	rect   desktop.Rect    // logical rectangle the image shows: the whole output or a zoomed area
+	out    desktop.Rect    // whole output logical rectangle at capture time
+	scale  float64         // output scale at capture time
+	nat    image.Rectangle // native capture pixels the image covers, relative to the capture's Min
+	nw, nh int             // native capture size of the whole output
+	w, h   int             // image pixels sent to the model
+	rev    uint64          // bump on every recorded screenshot; supersedes earlier shots
 }
 
 func (s shot) toLogical(x, y float64) desktop.Point {
@@ -216,8 +224,10 @@ func (r *Registry) generation() uint64 {
 
 // recordShot stores the capture metadata of a screenshot run after the image is fully encoded.
 // Under the lock it rejects a canceled context or a generation that was reset mid-capture, so a
-// stale or interrupted capture can never populate the map.
-func (r *Registry) recordShot(ctx context.Context, gen uint64, name string, s shot) error {
+// stale or interrupted capture can never populate the map. A zoom passes the revision of the shot
+// its box was drawn on as base (0 for a full screenshot): if that output got another screenshot
+// meanwhile, the zoom is refused instead of replacing the newer image.
+func (r *Registry) recordShot(ctx context.Context, gen uint64, name string, s shot, base uint64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -225,6 +235,9 @@ func (r *Registry) recordShot(ctx context.Context, gen uint64, name string, s sh
 	}
 	if gen != r.gen {
 		return errors.New("tools: conversation reset during capture")
+	}
+	if base != 0 && r.shots[name].rev != base {
+		return fmt.Errorf("tools: output %q got a newer screenshot during the zoom; zoom again on the new one", name)
 	}
 	r.rev++
 	s.rev = r.rev
@@ -243,7 +256,7 @@ func groundPixel(s shot, name string, x, y float64) (desktop.Point, error) {
 		return desktop.Point{}, fmt.Errorf("tools: point (%v, %v) is outside the %s screenshot (%dx%d)", x, y, name, s.w, s.h)
 	}
 	p := s.toLogical(x, y)
-	if !p.Finite() || !s.rect.Contains(p) {
+	if !p.Finite() || !s.rect.Contains(p) || !s.out.Contains(p) {
 		return desktop.Point{}, fmt.Errorf("tools: point (%v, %v) overflows output %q", x, y, name)
 	}
 	return p, nil
@@ -287,7 +300,7 @@ func (r *Registry) verifyTarget(ctx context.Context, g ground) error {
 	}
 	for _, o := range outs {
 		if o.Name == g.out {
-			if o.Logical != g.s.rect || o.Scale != g.s.scale {
+			if o.Logical != g.s.out || o.Scale != g.s.scale {
 				return fmt.Errorf("tools: output %q moved or rescaled since the screenshot; take a new one", g.out)
 			}
 			return nil
@@ -322,6 +335,16 @@ func (r *Registry) passThrough(ctx context.Context, fn func() error) error {
 		return fn()
 	}
 	return r.deps.Overlay.PassThrough(ctx, fn)
+}
+
+// keyboardInput runs a keyboard action. On Windows it takes the same barrier as pointer actions:
+// fazai's tray callbacks are suppressed only while PassThrough runs, and injected keys could
+// otherwise trigger them. Elsewhere keys go straight to the focused window, with no barrier.
+func (r *Registry) keyboardInput(ctx context.Context, windows bool, fn func() error) error {
+	if !windows {
+		return fn()
+	}
+	return r.passThrough(ctx, fn)
 }
 
 func (r *Registry) showOverlay() bool {

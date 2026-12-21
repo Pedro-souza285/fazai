@@ -9,6 +9,7 @@ How to work
 Coordinates
 - A screenshot is one monitor, scaled down. Pointer tools take pixel coordinates in the image of the most recent screenshot, with the origin at its top-left corner, x to the right and y downward, plus the output name that screenshot reported. Never use coordinates from an older screenshot after the screen may have changed, and never guess coordinates for a monitor you have not captured.
 - Offscreen or unknown coordinates are rejected by the tools; take a fresh screenshot instead of retrying blindly.
+- For a closer look, call screenshot with x, y, width and height in pixels of that output's last screenshot. This returns the box at up to native resolution. Use pixels in the zoomed image for subsequent pointer actions. Do not guess at text you cannot read.
 
 Accessibility elements
 - The elements tool lists the focused app's interface (buttons, fields, menus) as a snapshot with an id and a ref for each element. click_element and set_text act on an element by that snapshot id and ref, not by coordinates. Prefer them when the element you need is listed.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -280,7 +281,7 @@ func typeTextDef() *toolDef {
 			step := core.Step{Tool: "type_text", Title: title, Detail: stepDetail(fmt.Sprintf("type %q", text), args), Target: p}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, g, p, core.PulseType, func(ctx context.Context) error {
-					return r.deps.Input.Type(ctx, text)
+					return r.keyboardInput(ctx, runtime.GOOS == "windows", func() error { return r.deps.Input.Type(ctx, text) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err
@@ -339,7 +340,7 @@ func pressKeysDef() *toolDef {
 			step := core.Step{Tool: "press_keys", Title: fmt.Sprintf("Pressing %s", chord), Detail: stepDetail("press "+chord, args), Target: p}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
 				err := r.inject(ctx, g, p, core.PulseType, func(ctx context.Context) error {
-					return r.deps.Input.Keys(ctx, keys)
+					return r.keyboardInput(ctx, runtime.GOOS == "windows", func() error { return r.deps.Input.Keys(ctx, keys) })
 				})
 				if err != nil {
 					return mcp.CallResult{}, err

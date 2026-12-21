@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
+	"github.com/nathabonfim59/fazai/internal/tools"
 	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
@@ -491,6 +492,70 @@ func TestWindowsCodexRefreshedLoginIsHandedBack(t *testing.T) {
 		if _, err := os.Stat(codexHome); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("private Codex home left behind: %v", err)
 		}
+	}
+}
+
+// While a Codex process may still be running, a refreshed login is neither handed back nor
+// removed; after any other failed stop it still is.
+func TestWindowsCodexNotDrainedKeepsLoginCopy(t *testing.T) {
+	const before, after = `{"tokens":{"refresh_token":"refresh-secret-1"}}`, `{"tokens":{"refresh_token":"refresh-secret-2"}}`
+	notDrained := &tools.GroupKillError{Err: fmt.Errorf("end the processes of %s: %w", sentinel, winsys.ErrJobNotDrained)}
+	killFailed := &tools.GroupKillError{Err: windows.ERROR_ACCESS_DENIED}
+	for _, tc := range []struct {
+		name   string
+		failOn string // first argument of the command that fails
+		err    error
+		kept   bool
+	}{
+		{"version not drained", "--version", notDrained, true},
+		{"status not drained", "login", notDrained, true},
+		{"version kill failure", "--version", killFailed, false},
+		{"status kill failure", "login", killFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := privateFixture(t, "profile")
+			src := codexSource(t, profile, []byte(before))
+			root := privateFixture(t, "health")
+			copied := filepath.Join(root, "codex", "auth.json")
+			fake := &fakeCapture{fn: func(_ context.Context, _ string, args, _ []string, _ string) ([]byte, []byte, error) {
+				if len(args) == 0 {
+					t.Error("codex was run without arguments")
+					return nil, nil, errors.New("no arguments")
+				}
+				if args[0] != tc.failOn {
+					return []byte("codex-cli " + agent.CodexMinimumVersion + "\n"), nil, nil
+				}
+				if err := os.WriteFile(copied, []byte(after), 0o600); err != nil {
+					t.Errorf("refresh the login copy: %v", err)
+				}
+				return nil, nil, tc.err
+			}}
+			r := checkCodex(context.Background(), CodexOptions{
+				LookPath:  func(string) (string, error) { return `C:\fake\codex.exe`, nil },
+				Env:       strictEnv(t, privateFixture(t, "bin"), profile),
+				Exec:      fake.run,
+				MkdirTemp: func(string, string) (string, error) { return root, nil },
+			})
+			if r.Status != Failed || strings.Contains(r.Detail, "Private files were kept") != tc.kept {
+				t.Fatalf("%+v", r)
+			}
+			noSentinel(t, r)
+			noAccountIn(t, r, "refresh-secret")
+			want := after
+			if tc.kept {
+				want = before
+			}
+			if got, err := os.ReadFile(src); err != nil || string(got) != want {
+				t.Errorf("user's login file is not as expected (handed back should be %v): read error %v", !tc.kept, err)
+			}
+			got, err := os.ReadFile(copied)
+			if tc.kept && (err != nil || string(got) != after) {
+				t.Errorf("login copy not kept unchanged: read error %v", err)
+			}
+			if !tc.kept && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("login copy left behind: %v", err)
+			}
+		})
 	}
 }
 

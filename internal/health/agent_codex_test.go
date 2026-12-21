@@ -7,6 +7,7 @@ package health
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/tools"
+	"github.com/nathabonfim59/fazai/internal/winsys"
 )
 
 func noLeakAny(t *testing.T, r Result, secrets []string) {
@@ -769,5 +771,63 @@ func TestCodexIncompleteStatusAndFailedKill(t *testing.T) {
 	r = checkCodex(context.Background(), o)
 	if r.Status != Failed || !strings.Contains(r.Summary, "Couldn't stop") {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// The private tree is kept, with a fixed warning, only when a command's processes were not seen
+// to end; any other outcome still removes it.
+func TestCodexKeepsPrivateFilesOnlyWhenNotDrained(t *testing.T) {
+	notDrained := &tools.GroupKillError{Err: fmt.Errorf("end the processes: %w", winsys.ErrJobNotDrained)}
+	killFailed := &tools.GroupKillError{Err: errors.New("operation not permitted")}
+	for _, tc := range []struct {
+		name                  string
+		versionErr, statusErr error
+		calls                 int
+		kept                  bool
+		status                Status
+	}{
+		{"version not drained", notDrained, nil, 1, true, Failed},
+		{"status not drained", nil, notDrained, 2, true, Failed},
+		{"status not drained after a timeout", nil, errors.Join(context.DeadlineExceeded, notDrained), 2, true, Failed},
+		{"version kill failure", killFailed, nil, 1, false, Failed},
+		{"status kill failure", nil, killFailed, 2, false, Failed},
+		{"success", nil, nil, 2, false, OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.Mkdir(filepath.Join(home, ".codex"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".codex", "auth.json"), []byte(`{"token":"secret-token-value"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			fake := &fakeCapture{fn: func(_ context.Context, _ string, args, _ []string, _ string) ([]byte, []byte, error) {
+				if slices.Equal(args, []string{"--version"}) {
+					return []byte("codex-cli " + agent.CodexMinimumVersion + "\n"), nil, tc.versionErr
+				}
+				return nil, []byte("Logged in using ChatGPT\n"), tc.statusErr
+			}}
+			r := checkCodex(context.Background(), CodexOptions{
+				LookPath:  func(string) (string, error) { return "/fake/bin/codex", nil },
+				Env:       []string{"PATH=/usr/bin:/bin", "HOME=" + home},
+				Exec:      fake.run,
+				MkdirTemp: func(string, string) (string, error) { return root, nil },
+			})
+			if r.Status != tc.status || len(fake.calls) != tc.calls {
+				t.Fatalf("%d calls, result %+v", len(fake.calls), r)
+			}
+			_, err := os.Lstat(filepath.Join(root, "codex", "auth.json"))
+			if tc.kept && err != nil {
+				t.Errorf("private files were removed: %v", err)
+			}
+			if _, err := os.Stat(root); !tc.kept && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("private folder left behind: %v", err)
+			}
+			if got := strings.Contains(r.Detail, "Private files were kept"); got != tc.kept {
+				t.Errorf("kept-files warning = %v, want %v: %+v", got, tc.kept, r)
+			}
+			noLeakAny(t, r, []string{"secret-token-value", root, home})
+		})
 	}
 }
