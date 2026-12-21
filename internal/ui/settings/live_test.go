@@ -379,7 +379,7 @@ func TestLiveSettings(t *testing.T) {
 	}
 	beforeRefusals := ctl.updates
 	requireYoloRefusal(t, w, p, ctl, &log)
-	updates := ctl.updates // before the retry
+	updates := ctl.updates           // before the retry
 	if updates != beforeRefusals+3 { // English, pt-BR and de-DE
 		t.Fatalf("the refused Yolo saves made %d attempts, want 3", updates-beforeRefusals)
 	}
