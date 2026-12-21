@@ -94,7 +94,8 @@ func clickDef(name, verb, did, what string, kind core.PulseKind, b desktop.Butto
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				return textResult(fmt.Sprintf("%s at pixel (%g, %g) of the %s screenshot.", did, x, y, g.out)), nil
+				msg := fmt.Sprintf("%s at pixel (%g, %g) of the %s screenshot.", did, x, y, g.out)
+				return textResult(msg + r.elementHintAt(p)), nil
 			}}, nil
 		},
 	}

@@ -167,6 +167,38 @@ func (r *Registry) actA11y(ctx context.Context, g a11yGround, target *desktop.Po
 	return do(ctx)
 }
 
+// elementHintAt returns a one-line suggestion when a coordinate click lands on an actionable
+// accessible element of the latest snapshot, so the model can switch to click_element, which acts
+// by name and is steadier than a pixel. It returns "" when no snapshot is held (for example after
+// a Reset, so the hint never points at a stale layout) or no actionable element covers the point.
+// When elements overlap, the smallest covering one wins, since that is the innermost control.
+func (r *Registry) elementHintAt(p desktop.Point) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.snap == nil {
+		return ""
+	}
+	var best desktop.A11yNode
+	var bestArea float64
+	found := false
+	for _, n := range r.snap.nodes {
+		if len(n.Actions) == 0 || n.Bounds.Empty() || !n.Bounds.Contains(p) {
+			continue
+		}
+		if area := n.Bounds.W * n.Bounds.H; !found || area < bestArea {
+			best, bestArea, found = n, area, true
+		}
+	}
+	if !found {
+		return ""
+	}
+	who := best.Role
+	if best.Name != "" {
+		who = fmt.Sprintf("%s %q", best.Role, best.Name)
+	}
+	return fmt.Sprintf(" That point is inside the %s (snapshot %q, ref %d); click_element acts by name and is steadier than a coordinate.", who, r.snap.id, best.Ref)
+}
+
 func elementsDef() *toolDef {
 	return &toolDef{
 		name: "elements",
