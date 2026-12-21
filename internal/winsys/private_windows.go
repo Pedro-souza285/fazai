@@ -61,7 +61,10 @@ const (
 	// A target under replacement is held without FILE_SHARE_WRITE, so nobody writes it in place
 	// while it is checked; delete sharing is what lets the final rename replace it.
 	denyWriteShare = windows.FILE_SHARE_READ | windows.FILE_SHARE_DELETE
-	tempAccess     = windows.GENERIC_WRITE | windows.READ_CONTROL | windows.WRITE_DAC | windows.DELETE
+	// A temporary file is written and gets the target's DACL. ntCreate adds FILE_READ_ATTRIBUTES
+	// for its kind check; create adds READ_CONTROL for verification and DELETE for the rename or
+	// discard by handle.
+	tempAccess = windows.GENERIC_WRITE | windows.WRITE_DAC
 )
 
 // CurrentUserSID returns a copy of the SID of the user the process token runs as.
@@ -436,8 +439,9 @@ func (d privateDir) create(name, user string, access, share uint32) (*os.File, e
 		return nil, fmt.Errorf("winsys: build private file descriptor: %w", err)
 	}
 	path := filepath.Join(d.path, name)
-	// DELETE lets a file that fails verification be removed through its own handle.
-	h, err := ntCreate(d.h, name, access|windows.DELETE, share|windows.FILE_SHARE_DELETE,
+	// READ_CONTROL lets verifyHandle read the new DACL whatever the caller asked for; DELETE lets
+	// a file that fails verification be removed through its own handle.
+	h, err := ntCreate(d.h, name, access|windows.READ_CONTROL|windows.DELETE, share|windows.FILE_SHARE_DELETE,
 		windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE, sd)
 	if err != nil {
 		return nil, &os.PathError{Op: "create", Path: path, Err: err}
@@ -625,7 +629,9 @@ func ntCreate(parent windows.Handle, name string, access, share, disposition, op
 	oa.Length = uint32(unsafe.Sizeof(oa))
 	var h windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE, &oa, &iosb, nil,
+	// SYNCHRONIZE for synchronous I/O; FILE_READ_ATTRIBUTES for the checkKind below, which
+	// otherwise fails with access denied on handles opened for writing only.
+	err = windows.NtCreateFile(&h, access|windows.SYNCHRONIZE|windows.FILE_READ_ATTRIBUTES, &oa, &iosb, nil,
 		windows.FILE_ATTRIBUTE_NORMAL, share, disposition,
 		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	runtime.KeepAlive(us)

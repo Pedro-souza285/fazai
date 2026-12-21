@@ -1,6 +1,7 @@
 package winsys
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"os"
@@ -335,19 +336,190 @@ func TestWritePrivateFile(t *testing.T) {
 	assertNoTemp(t, dir)
 }
 
-func TestVerifyPrivateDenied(t *testing.T) {
-	user := userSID(t)
-	file := filepath.Join(t.TempDir(), "locked")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
+// setDACLHandle replaces the DACL of an open handle with the protected DACL in sddl. Access was
+// checked when h was opened, so it works even after the DACL stops granting it.
+func setDACLHandle(h windows.Handle, sddl string) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	runtime.KeepAlive(sd)
+	return err
+}
+
+// tokenPrivilegesCap bounds the TOKEN_PRIVILEGES request; a token has a few dozen privileges at
+// most, 12 bytes each.
+const tokenPrivilegesCap = 64 << 10
+
+// backupPrivilegeEnabled reports whether the process token has SeBackupPrivilege enabled, which
+// with FILE_FLAG_BACKUP_SEMANTICS grants READ_CONTROL regardless of the DACL.
+//
+// TOKEN_PRIVILEGES on the wire: a little-endian ULONG PrivilegeCount, then PrivilegeCount
+// LUID_AND_ATTRIBUTES of 12 bytes each (LUID LowPart uint32, HighPart int32; Attributes uint32),
+// packed at 4-byte alignment on every architecture. It is decoded from bytes, without unsafe.
+func backupPrivilegeEnabled(t *testing.T) bool {
+	t.Helper()
+	const entrySize = 12
+	if size := binary.Size(windows.LUIDAndAttributes{}); size != entrySize {
+		t.Fatalf("LUID_AND_ATTRIBUTES encodes as %d bytes, want %d", size, entrySize)
+	}
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Denying FILE_READ_ATTRIBUTES (0x80) makes the verifying open fail, while the owner's
-	// implicit READ_CONTROL and WRITE_DAC keep the cleanup possible.
-	setDACL(t, file, "D:P(D;;0x80;;;"+user+")(A;;FA;;;"+user+")")
-	t.Cleanup(func() { setDACL(t, file, "D:P(A;;FA;;;"+user+")") })
-	if err := VerifyPrivate(file); !errors.Is(err, os.ErrPermission) {
+	defer tok.Close()
+	name, err := windows.UTF16PtrFromString("SeBackupPrivilege")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var luid windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, name, &luid); err != nil {
+		t.Fatal(err)
+	}
+	var need uint32
+	err = windows.GetTokenInformation(tok, windows.TokenPrivileges, nil, 0, &need)
+	if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || need < 4 || need > tokenPrivilegesCap {
+		t.Fatalf("size token privileges: %d bytes, %v", need, err)
+	}
+	buf := make([]byte, need)
+	var n uint32
+	if err := windows.GetTokenInformation(tok, windows.TokenPrivileges, &buf[0], uint32(len(buf)), &n); err != nil {
+		t.Fatal(err)
+	}
+	if n < 4 || n > need {
+		t.Fatalf("token privileges returned %d bytes for a %d-byte buffer", n, len(buf))
+	}
+	buf = buf[:n]
+	count := binary.LittleEndian.Uint32(buf)
+	if count > (n-4)/entrySize {
+		t.Fatalf("token privileges claim %d entries in %d bytes", count, n)
+	}
+	enabled := false
+	for i := uint32(0); i < count; i++ {
+		var p windows.LUIDAndAttributes
+		off := 4 + i*entrySize
+		if _, err := binary.Decode(buf[off:off+entrySize], binary.LittleEndian, &p); err != nil {
+			t.Fatalf("decode privilege %d: %v", i, err)
+		}
+		if p.Luid == luid && p.Attributes&windows.SE_PRIVILEGE_ENABLED != 0 {
+			enabled = true
+		}
+	}
+	return enabled
+}
+
+func TestVerifyPrivateDenied(t *testing.T) {
+	user := userSID(t)
+	dir, err := MkdirPrivate(t.TempDir(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Owned by the current user, private from creation.
+	f, err := CreatePrivateFile(dir, "locked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "locked")
+	// The cleanup handle is opened before the DACL is restricted, so it keeps WRITE_DAC and
+	// READ_CONTROL to restore a usable DACL for t.TempDir's removal. The handle is closed even
+	// when the restore fails.
+	h, err := openAny(file, windows.WRITE_DAC|windows.READ_CONTROL, allShare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		defer windows.CloseHandle(h)
+		if err := setDACLHandle(h, "D:P(A;;FA;;;"+user+")"); err != nil {
+			t.Errorf("restore the fixture DACL: %v", err)
+		}
+	})
+	// Deny READ_CONTROL to the user's SID and to OWNER RIGHTS (S-1-3-4), which replaces the
+	// owner's implicit READ_CONTROL and WRITE_DAC; the user's ACE grants the rest.
+	if err := setDACLHandle(h, "D:P(D;;RC;;;"+user+")(D;;RC;;;S-1-3-4)(A;;FA;;;"+user+")"); err != nil {
+		t.Fatalf("restrict the fixture DACL: %v", err)
+	}
+
+	// Check the fixture independently, with the same open VerifyPrivate makes. Only an enabled
+	// backup privilege, confirmed from the token, may explain an open that succeeds.
+	probe, err := openAny(file, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, allShare)
+	if err == nil {
+		windows.CloseHandle(probe)
+		if backupPrivilegeEnabled(t) {
+			t.Skip("SeBackupPrivilege is enabled: backup semantics read the DACL despite the deny")
+		}
+		t.Fatal("the fixture DACL does not deny READ_CONTROL to this token")
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("probe open = %v, want access denied", err)
+	}
+	if _, err := windows.GetNamedSecurityInfo(file, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("reading the fixture DACL = %v, want access denied", err)
+	}
+
+	err = VerifyPrivate(file)
+	if !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("VerifyPrivate(unreadable DACL) = %v, want permission denied", err)
 	}
+	if errors.Is(err, ErrNotPrivate) || errors.Is(err, ErrReparse) {
+		t.Fatalf("VerifyPrivate(unreadable DACL) = %v, want only the access error", err)
+	}
+}
+
+// TestCreateAddsAccessItNeeds: a handle opened for writing only must still pass the kind check
+// (FILE_READ_ATTRIBUTES) and the DACL check (READ_CONTROL). Before the fix every temporary file
+// failed with "file information: Access is denied".
+func TestCreateAddsAccessItNeeds(t *testing.T) {
+	user := userSID(t)
+	dir, err := MkdirPrivate(t.TempDir(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, _, err := openPrivateDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(d.h)
+	for _, tc := range []struct {
+		name   string
+		access uint32
+	}{
+		{"write-data", windows.FILE_WRITE_DATA},
+		{"generic-write", windows.GENERIC_WRITE},
+		{"temp", tempAccess},
+	} {
+		f, err := d.create(tc.name, user, tc.access, 0)
+		if err != nil {
+			t.Fatalf("create with %s access: %v", tc.name, err)
+		}
+		if _, err := f.Write([]byte("x")); err != nil {
+			t.Errorf("write with %s access: %v", tc.name, err)
+		}
+		if err := discard(f); err != nil {
+			t.Errorf("discard with %s access: %v", tc.name, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, tc.name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s file left after discard: %v", tc.name, err)
+		}
+	}
+	existing := filepath.Join(dir, "existing")
+	if err := os.WriteFile(existing, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ntCreate(d.h, "existing", windows.FILE_WRITE_DATA, allShare, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE, nil)
+	if err != nil {
+		t.Fatalf("open an existing file for writing only: %v", err)
+	}
+	windows.CloseHandle(h)
+	assertNoTemp(t, dir)
 }
 
 func TestReadFileNoFollow(t *testing.T) {
