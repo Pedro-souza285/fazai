@@ -130,15 +130,24 @@ func helperExe(t *testing.T) string {
 	return exe
 }
 
-// helperCmd runs this test binary in role with a minimal environment of its own.
+// helperCmd runs this test binary in role with a minimal environment of its own. A binary built
+// with -cover warns on stderr when GOCOVERDIR is unset, which would break the exact stderr
+// checks: each helper gets a private, empty coverage directory of its own (helperCoverEnv).
 func helperCmd(t *testing.T, dir, role string, args ...string) Cmd {
 	t.Helper()
 	return Cmd{
 		Argv:      append([]string{helperExe(t)}, args...),
 		Dir:       dir,
-		Env:       []string{helperRoleEnv + "=" + role, "SystemRoot=" + os.Getenv("SystemRoot")},
+		Env:       []string{helperRoleEnv + "=" + role, "SystemRoot=" + os.Getenv("SystemRoot"), helperCoverEnv(t)},
 		MaxOutput: 1 << 16,
 	}
+}
+
+// helperCoverEnv is GOCOVERDIR=<a fresh temporary directory> for one helper. It is test
+// fixture only: sanitizeEnv never passes GOCOVERDIR on to a real command.
+func helperCoverEnv(t *testing.T) string {
+	t.Helper()
+	return "GOCOVERDIR=" + t.TempDir()
 }
 
 // openDescendant waits for the helper to record its descendant, opens it by handle while it is
@@ -285,7 +294,21 @@ func TestWindowsRunnerEnvIsExactlyWhatWasPassed(t *testing.T) {
 	if err := json.Unmarshal(res.Stdout, &env); err != nil {
 		t.Fatalf("stdout %q: %v", res.Stdout, err)
 	}
+	coverDir := ""
+	for _, kv := range c.Env {
+		if v, ok := strings.CutPrefix(kv, "GOCOVERDIR="); ok {
+			coverDir = v
+		}
+	}
+	if coverDir == "" {
+		t.Fatal("the helper fixture has no GOCOVERDIR")
+	}
+	// The fixture's GOCOVERDIR is never what production passes on, in any case.
+	if got := sanitizeEnv([]string{"GOCOVERDIR=" + coverDir, "gocoverdir=x", `Path=C:\p`}); strings.Join(got, ",") != `Path=C:\p` {
+		t.Fatalf("sanitized env %q", got)
+	}
 	want := map[string]string{
+		"GOCOVERDIR":  coverDir,
 		helperRoleEnv: "env",
 		"SYSTEMROOT":  os.Getenv("SystemRoot"),
 		"PATH":        `C:\nowhere`,
@@ -599,7 +622,8 @@ func TestWindowsRunCommandRealTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The role variable is set by the line itself: the sanitized environment drops FAZAI_*.
-	line := `set ` + helperRoleEnv + `=spawn-wait& "` + helper + `" "` + pidFile + `"`
+	// So is the helper's GOCOVERDIR (see helperCmd).
+	line := `set "` + helperCoverEnv(t) + `"& set ` + helperRoleEnv + `=spawn-wait& "` + helper + `" "` + pidFile + `"`
 	p, err := r.Prepare(winCtx(t), "run_command", json.RawMessage(jsonArgs(t, map[string]any{"command": line, "timeout_seconds": 3})))
 	if err != nil {
 		t.Fatal(err)
