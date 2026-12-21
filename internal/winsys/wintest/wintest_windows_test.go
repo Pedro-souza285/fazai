@@ -71,19 +71,18 @@ func TestRecordNeverBlocks(t *testing.T) {
 	}
 }
 
-// TestOpenRefusesOutsideSandbox: no window ever opens on the user's desktop, opt-in or not.
-func TestOpenRefusesOutsideSandbox(t *testing.T) {
-	if winsys.InWindowsSandbox() {
-		t.Skip("running inside Windows Sandbox")
-	}
-	for _, v := range []string{"", "1"} {
+// TestOpenRefusesWithoutOptIn: with the opt-in off no window ever opens, on any machine. The
+// opt-in is never turned on here; the environment half of the gate is covered by winsys' pure
+// gate tests.
+func TestOpenRefusesWithoutOptIn(t *testing.T) {
+	for _, v := range []string{"", "0", "true"} {
 		t.Setenv(winsys.LiveInputEnv, v)
 		w, err := Open("fazai wintest", 0, 0, 100, 100)
-		if w != nil || !errors.Is(err, winsys.ErrNotSandbox) {
+		if w != nil || !errors.Is(err, winsys.ErrLiveInputNotEnabled) {
 			if w != nil {
 				w.Close()
 			}
-			t.Fatalf("opt-in %q: got %v, %v; want ErrNotSandbox", v, w, err)
+			t.Fatalf("opt-in %q: got %v, %v; want ErrLiveInputNotEnabled", v, w, err)
 		}
 	}
 }
