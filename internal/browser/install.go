@@ -1,7 +1,8 @@
+//go:build !windows
+
 package browser
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,14 +24,6 @@ var installBrowserDirs = []installBrowser{
 	{"chromium", "chromium"},
 	{"helium", "net.imput.helium"},
 	{"brave", filepath.Join("BraveSoftware", "Brave-Browser")},
-}
-
-type installHostManifest struct {
-	Name           string   `json:"name"`
-	Description    string   `json:"description"`
-	Path           string   `json:"path"`
-	Type           string   `json:"type"`
-	AllowedOrigins []string `json:"allowed_origins"`
 }
 
 // Install writes fazai's per-user native messaging host wrapper and manifest for browser
@@ -124,6 +117,15 @@ func resolveInstallExecutable(path string) (string, error) {
 	return resolved, nil
 }
 
+// InstallBrowsers names the browsers Install accepts besides "all", in install order.
+func InstallBrowsers() []string {
+	names := make([]string, 0, len(installBrowserDirs))
+	for _, b := range installBrowserDirs {
+		names = append(names, b.name)
+	}
+	return names
+}
+
 func selectInstallBrowsers(browser string) ([]installBrowser, error) {
 	if browser == "all" {
 		return installBrowserDirs, nil
@@ -144,20 +146,6 @@ func installWrapperScript(executable string) []byte {
 // cannot split the command or make the forwarded "$@" expand inside another word.
 func installShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func installManifest(wrapper string) ([]byte, error) {
-	data, err := json.MarshalIndent(installHostManifest{
-		Name:           HostName,
-		Description:    "fazai browser integration",
-		Path:           wrapper,
-		Type:           "stdio",
-		AllowedOrigins: []string{"chrome-extension://" + ExtensionID + "/"},
-	}, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("browser install: encode host manifest: %w", err)
-	}
-	return append(data, '\n'), nil
 }
 
 // writeInstallFile writes atomically and privately: a temp file in the final directory is
