@@ -107,6 +107,12 @@ func TestCheckName(t *testing.T) {
 		if err := checkName(name); err == nil {
 			t.Errorf("checkName(%q) = nil, want an error", name)
 		}
+		if err := CheckWindowsName(name); err == nil {
+			t.Errorf("CheckWindowsName(%q) = nil, want an error", name)
+		}
+	}
+	if err := CheckWindowsName("fazai.sock"); err != nil {
+		t.Errorf("CheckWindowsName(fazai.sock) = %v", err)
 	}
 }
 

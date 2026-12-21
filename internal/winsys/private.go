@@ -149,6 +149,11 @@ func checkPathElems(rest string) error {
 	return nil
 }
 
+// CheckWindowsName applies checkName for callers that name a path element winsys never sees,
+// such as the leaf of a socket path inside a private directory. It is pure, so it is usable and
+// testable on every platform.
+func CheckWindowsName(name string) error { return checkName(name) }
+
 // checkName accepts one plain path element that Win32 and NT resolve the same way: valid UTF-8,
 // no separators, stream or drive colons, wildcards, dot elements, trailing dots or spaces (Win32
 // strips them), control characters or DOS device names (including COM and LPT with a
