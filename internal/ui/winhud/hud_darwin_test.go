@@ -193,6 +193,21 @@ func TestMacDisplaysComeAndGo(t *testing.T) {
 	})
 }
 
+// AppKit may tell of new displays in the middle of a pass. The HUD follows them after it.
+func TestMacDisplaysChangeInsideAPass(t *testing.T) {
+	r := newMacRig(t)
+	r.ctl.state(core.StateThinking)
+	r.until("the capsule", func() bool { return r.capsule().visible })
+	small := cocoa.Screen{Name: "display-2", Frame: cocoa.Rect{W: 1024, H: 768}, Visible: cocoa.Rect{W: 1024, H: 743}, Scale: 1, FPS: 60}
+	r.main(func() {
+		r.h.pass(func() {
+			r.m.ss = []cocoa.Screen{small}
+			r.m.h.Screens()
+		})
+	})
+	r.until("the capsule on the new display", func() bool { return r.capsule().at.W == float64(r.capsule().w) })
+}
+
 // A wake or a timer that arrives while a pass runs is put off, not lost and not run inside it.
 func TestMacPassesDoNotNest(t *testing.T) {
 	r := newMacRig(t)

@@ -137,7 +137,8 @@ func (h *HUD) quit() {
 }
 
 // pass is one batch of work on the main thread: do, then whatever was posted, then the loop's
-// step. Should AppKit run events from inside a pass, the pass in them is put off.
+// step. Should AppKit run events from inside a pass, the pass in them is put off and its do is
+// dropped: only tick has one, and it checks first.
 func (h *HUD) pass(do func()) {
 	if h.busy {
 		h.host.signal()
@@ -225,8 +226,9 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	if err := h.host.start(cocoa.Handler{
 		Wake:  func() { h.pass(nil) },
 		Timer: h.tick,
+		// Queued, not a pass of its own: one that came inside another would be lost.
 		Screens: func() {
-			h.pass(func() {
+			h.later("follow the displays", func() {
 				h.prompt.close() // its place is the old display's
 				l.displaysChanged()
 			})
