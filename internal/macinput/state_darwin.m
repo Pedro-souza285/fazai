@@ -37,5 +37,22 @@ fz_macinput_state fz_macinput_read(void) {
 	return s;
 }
 
-bool fz_macinput_post_allowed(void) { return CGPreflightPostEventAccess(); }
-bool fz_macinput_listen_allowed(void) { return CGPreflightListenEventAccess(); }
+bool fz_macinput_post_allowed(void) {
+	@autoreleasepool {
+		@try {
+			return CGPreflightPostEventAccess();
+		} @catch (id e) {
+			return false;
+		}
+	}
+}
+
+bool fz_macinput_listen_allowed(void) {
+	@autoreleasepool {
+		@try {
+			return CGPreflightListenEventAccess();
+		} @catch (id e) {
+			return false;
+		}
+	}
+}

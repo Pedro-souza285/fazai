@@ -29,32 +29,37 @@ static void revive(fz_tap *t) {
 	fzTakeoverDisabled(t->h, back);
 }
 
+// The thread's own pool is only drained when the watch ends, so each callback has one.
 static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
-	fz_tap *t = info;
-	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-		revive(t);
+	@autoreleasepool {
+		fz_tap *t = info;
+		if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+			revive(t);
+			return event;
+		}
+		fz_takeover_event e = {
+			.type = type,
+			.pid = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID),
+			.tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData),
+			.flags = CGEventGetFlags(event),
+		};
+		if (type == kCGEventKeyDown || type == kCGEventFlagsChanged) {
+			e.key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+			e.repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+		} else if (type == 14 /* NX_SYSDEFINED */) {
+			e.subtype = CGEventGetIntegerValueField(event, FZ_TAKEOVER_SUBTYPE);
+		}
+		fzTakeoverEvent(t->h, e);
 		return event;
 	}
-	fz_takeover_event e = {
-		.type = type,
-		.pid = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID),
-		.tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData),
-		.flags = CGEventGetFlags(event),
-	};
-	if (type == kCGEventKeyDown || type == kCGEventFlagsChanged) {
-		e.key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
-		e.repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-	} else if (type == 14 /* NX_SYSDEFINED */) {
-		e.subtype = CGEventGetIntegerValueField(event, FZ_TAKEOVER_SUBTYPE);
-	}
-	fzTakeoverEvent(t->h, e);
-	return event;
 }
 
 static void on_turn(CFRunLoopTimerRef timer, void *info) {
-	fz_tap *t = info;
-	if (!CFMachPortIsValid(t->port) || !CGEventTapIsEnabled(t->port)) revive(t);
-	if (!fzTakeoverTurn(t->h)) CFRunLoopStop(CFRunLoopGetCurrent());
+	@autoreleasepool {
+		fz_tap *t = info;
+		if (!CFMachPortIsValid(t->port) || !CGEventTapIsEnabled(t->port)) revive(t);
+		if (!fzTakeoverTurn(t->h)) CFRunLoopStop(CFRunLoopGetCurrent());
+	}
 }
 
 // The events macOS really lets this process's tap see; 0 when the tap isn't listed.

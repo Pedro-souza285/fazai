@@ -149,28 +149,40 @@ void fz_input_source(double *suppression, uint32_t *after_event, uint32_t *durin
 }
 
 const char *fz_input_pointer(double *x, double *y) {
-	CGEventRef e = CGEventCreate(NULL);
-	if (!e) return "macOS didn't say where the pointer is";
-	CGPoint p = CGEventGetLocation(e);
-	CFRelease(e);
-	*x = p.x;
-	*y = p.y;
-	return NULL;
+	@autoreleasepool {
+		@try {
+			CGEventRef e = CGEventCreate(NULL);
+			if (!e) return "macOS didn't say where the pointer is";
+			CGPoint p = CGEventGetLocation(e);
+			CFRelease(e);
+			*x = p.x;
+			*y = p.y;
+			return NULL;
+		} @catch (id e) {
+			return "macOS raised an exception while reading the pointer position";
+		}
+	}
 }
 
 const char *fz_input_displays(fz_input_rect *out, int *n) {
-	CGDirectDisplayID ids[FZ_INPUT_MAX_DISPLAYS];
-	uint32_t count = 0;
-	*n = 0;
-	if (CGGetActiveDisplayList(FZ_INPUT_MAX_DISPLAYS, ids, &count) != kCGErrorSuccess || count == 0) {
-		return "macOS reports no active display";
+	@autoreleasepool {
+		@try {
+			CGDirectDisplayID ids[FZ_INPUT_MAX_DISPLAYS];
+			uint32_t count = 0;
+			*n = 0;
+			if (CGGetActiveDisplayList(FZ_INPUT_MAX_DISPLAYS, ids, &count) != kCGErrorSuccess || count == 0) {
+				return "macOS reports no active display";
+			}
+			for (uint32_t i = 0; i < count; i++) {
+				CGRect r = CGDisplayBounds(ids[i]);
+				out[i] = (fz_input_rect){r.origin.x, r.origin.y, r.size.width, r.size.height};
+			}
+			*n = (int)count;
+			return NULL;
+		} @catch (id e) {
+			return "macOS raised an exception while listing the displays";
+		}
 	}
-	for (uint32_t i = 0; i < count; i++) {
-		CGRect r = CGDisplayBounds(ids[i]);
-		out[i] = (fz_input_rect){r.origin.x, r.origin.y, r.size.width, r.size.height};
-	}
-	*n = (int)count;
-	return NULL;
 }
 
 // The layout's 'uchr' data. Main thread only.
