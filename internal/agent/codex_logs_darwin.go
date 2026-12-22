@@ -38,7 +38,9 @@ func blockCodexLogs(root string) (string, error) {
 
 // checkCodexLogsBlocked confirms it on the running process group pgid. An organization's managed
 // Codex settings outrank fazai's and can name another log folder, so it looks at the files Codex has
-// open, wherever they are. Not being able to look is a failure too.
+// open, wherever they are. Not being able to look is a failure too, and so is a group without the
+// state database: Codex always holds that one, so the process that writes to disk isn't in view (a
+// wrapper may have moved it to a group of its own).
 func checkCodexLogsBlocked(ctx context.Context, pgid int, logDir string) error {
 	st, err := os.Lstat(logDir)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != 0 {
@@ -54,18 +56,21 @@ func checkCodexLogsBlocked(ctx context.Context, pgid int, logDir string) error {
 	if err != nil || len(out) == 0 {
 		return errors.New("couldn't check which files Codex has open")
 	}
-	if listsCodexLogs(string(out)) {
+	if listsCodexDatabase(string(out), "logs") {
 		return errors.New("Codex opened a log database on disk")
+	}
+	if !listsCodexDatabase(string(out), "state") {
+		return errors.New("couldn't find the databases Codex has open")
 	}
 	return nil
 }
 
-// listsCodexLogs reports whether lsof's field output names a Codex log database (logs_2.sqlite today)
-// or one of its side files.
-func listsCodexLogs(fields string) bool {
+// listsCodexDatabase reports whether lsof's field output names a Codex database whose file name
+// starts with prefix (logs_2.sqlite and state_5.sqlite today) or one of its side files.
+func listsCodexDatabase(fields, prefix string) bool {
 	for line := range strings.Lines(fields) {
 		name, ok := strings.CutPrefix(strings.TrimSpace(line), "n")
-		if base := filepath.Base(name); ok && strings.HasPrefix(base, "logs") && strings.Contains(base, ".sqlite") {
+		if base := filepath.Base(name); ok && strings.HasPrefix(base, prefix) && strings.Contains(base, ".sqlite") {
 			return true
 		}
 	}

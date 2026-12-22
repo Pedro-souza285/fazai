@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -70,6 +71,10 @@ func TestCheckCodexLogsBlocked(t *testing.T) {
 	if checkCodexLogsBlocked(t.Context(), holding("logs_2.sqlite"), guard) == nil {
 		t.Error("an open log database was accepted")
 	}
+	// A wrapper alone, with the real Codex somewhere else: nothing was checked.
+	if checkCodexLogsBlocked(t.Context(), holding("other"), guard) == nil {
+		t.Error("a process group without Codex's databases was accepted")
+	}
 	gone := exec.Command("/usr/bin/true")
 	gone.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := gone.Run(); err != nil {
@@ -100,5 +105,44 @@ func TestCodexVersionLimitOnMac(t *testing.T) {
 		if got := CodexVersionSupported(version); got != want {
 			t.Errorf("%s supported = %v, want %v", version, got, want)
 		}
+	}
+}
+
+func TestNewCodexChecksOpenDatabases(t *testing.T) {
+	for scenario, want := range map[string]string{
+		"logsopen": "opened a log database",
+		"nostate":  "couldn't find the databases",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			sess, rec, err := newCodexSessionForTest(t, scenario, nil)
+			if err == nil || sess != nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("NewCodex = %v, %v; want %q", sess, err, want)
+			}
+			requireFakeCodexCleanup(t, rec)
+		})
+	}
+}
+
+// Codex sends its warning once its first log write fails, which can be during a turn or after one.
+func TestCodexTurnAcceptsLogsBlockedWarning(t *testing.T) {
+	warning := opNotify("warning", fakeWarningParams(nil, codexLogsBlockedWarning))
+	goPath := filepath.Join(t.TempDir(), "go")
+	sentPath := filepath.Join(t.TempDir(), "sent")
+	first := append([]map[string]any{warning}, fakeTerminalOnlyTurnOps("turn-logs-1")...)
+	first = append(first, opWaitFile(goPath), warning, opWriteFile(sentPath))
+	sess, _ := newTurnSession(t, turnScriptScenario(t,
+		fakeCodexTurnOps{Start: first},
+		fakeCodexTurnOps{Start: fakeTerminalOnlyTurnOps("turn-logs-2")},
+	), nil)
+	if _, err := sess.Turn(turnTestContext(t), "one", nil); err != nil {
+		t.Fatalf("during a turn: %v", err)
+	}
+	if err := os.WriteFile(goPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requireFileExists(t, sentPath)
+	requireQueuedInbound(t, sess, 1)
+	if _, err := sess.Turn(turnTestContext(t), "two", nil); err != nil {
+		t.Fatalf("between turns: %v", err)
 	}
 }
