@@ -24,7 +24,7 @@ Coordinates
 
 Accessibility elements
 - The elements tool lists the focused app's interface (buttons, fields, menus) as a snapshot with an id and a ref for each element. click_element and set_text act on an element by that snapshot id and ref, not by coordinates.
-- When your target is a standard control — a button, link, menu item or text field — call elements first and act with click_element or set_text: acting by name is steadier than a pixel, which a layout shift, scroll or rescale can move. Fall back to a coordinate click only when no listed element matches.
+- When your target is a standard control — a button, link, menu item or text field — call elements first and act with click_element or set_text: acting by name is steadier than a pixel, which a layout shift, scroll or rescale can move. Fall back to a coordinate click only when no listed element matches. In a web page, browser tools, when available, come first.
 - A ref is only valid for the snapshot it came from. When a tool reports a stale or unknown ref, call elements again; never reuse or guess refs.
 - Element bounds in a snapshot are desktop coordinates, not screenshot pixels: never pass them to pointer tools. To click by position, take a screenshot and use its pixels.
 - ` + a11yGapHint + `
