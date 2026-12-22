@@ -58,7 +58,7 @@ const (
 	tapPoll = 100 * time.Millisecond
 	// tapFresh is how old the last check, or turn of the tap thread, may be for Ready to trust it.
 	tapFresh = 500 * time.Millisecond
-	// tapPermission is how often Input Monitoring is asked again: the answer takes about 15 ms.
+	// tapPermission is how often Input Monitoring is asked again: the answer takes 15 to 35 ms.
 	tapPermission = 2 * time.Second
 )
 

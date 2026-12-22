@@ -99,6 +99,19 @@ func TestInputStopsAndReleasesAtEveryPoint(t *testing.T) {
 	}
 }
 
+// macOS drops events silently once the post permission is gone, so a long action must notice.
+func TestInputNoticesARevokedPostPermission(t *testing.T) {
+	f := newInputFake()
+	f.onSend = func(n int) { f.noPost = n >= 3 }
+	err := f.input().Type(context.Background(), strings.Repeat("0123456789", 500))
+	if !errors.Is(err, macinput.ErrAccessibility) {
+		t.Fatalf("Type = %v", err)
+	}
+	if most := 3 + int(inputPostFresh/inputTextDelay); len(f.batches) > most {
+		t.Errorf("%d batches went out, want at most %d", len(f.batches), most)
+	}
+}
+
 func TestInputDragReleasesWhereThePointerIs(t *testing.T) {
 	f := newInputFake()
 	ctx, cancel := context.WithCancel(context.Background())

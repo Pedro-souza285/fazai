@@ -38,7 +38,12 @@ func newInputFake() *inputFake {
 
 func (f *inputFake) input() *Input {
 	e := newInput(f, func() error { return f.watchErr })
-	e.pause = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	clock := time.Unix(1000, 0)
+	e.now = func() time.Time { return clock }
+	e.pause = func(ctx context.Context, d time.Duration) error {
+		clock = clock.Add(d)
+		return ctx.Err()
+	}
 	return e
 }
 

@@ -22,7 +22,7 @@ func Read() State {
 }
 
 // PostAllowed reports whether macOS lets fazai post events. It never prompts, but asks the
-// permission service each time (about 15 ms), so it is for the start of an action, not each event.
+// permission service each time (15 to 35 ms), so it is for the start of an action, not each event.
 func PostAllowed() bool { return bool(C.fz_macinput_post_allowed()) }
 
 // ListenAllowed reports whether macOS lets fazai watch events (Input Monitoring). It never prompts

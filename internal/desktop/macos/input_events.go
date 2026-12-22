@@ -33,6 +33,10 @@ const (
 	inputMaxWheel   = 10000
 
 	inputMaxChord = 16
+
+	// inputPostFresh is how long the post-event permission is trusted within an action: asking takes
+	// 15 to 35 ms, too long for every step of a glide.
+	inputPostFresh = 500 * time.Millisecond
 )
 
 // errInputUnwatched means nobody passed a takeover watcher to NewInput.
@@ -86,15 +90,18 @@ type Input struct {
 	ready   func() error
 	held    map[uint16]bool
 	buttons map[desktop.Button]bool
-	x, y    float64 // where the last pointer event was sent
+	x, y    float64   // where the last pointer event was sent
+	postAt  time.Time // when the post-event permission was last confirmed; zero asks again
 
-	pause func(context.Context, time.Duration) error // tests replace it
+	// Tests replace these.
+	pause func(context.Context, time.Duration) error
+	now   func() time.Time
 }
 
 var _ desktop.Input = (*Input)(nil)
 
 func newInput(sys inputSystem, ready func() error) *Input {
-	return &Input{sys: sys, ready: ready, held: map[uint16]bool{}, buttons: map[desktop.Button]bool{}, pause: inputSleep}
+	return &Input{sys: sys, ready: ready, held: map[uint16]bool{}, buttons: map[desktop.Button]bool{}, pause: inputSleep, now: time.Now}
 }
 
 // run serializes an action. Anything still held from an earlier failure is released first, and
@@ -105,11 +112,9 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.postAt = time.Time{}
 	if err := e.guard(ctx); err != nil {
 		return err
-	}
-	if !e.sys.postAllowed() {
-		return fmt.Errorf("macos: %w", macinput.ErrAccessibility)
 	}
 	if err := e.releaseLocked(); err != nil {
 		return err
@@ -125,6 +130,13 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 func (e *Input) guard(ctx context.Context) error {
 	if e.ready == nil {
 		return fmt.Errorf("macos: %w", errInputUnwatched)
+	}
+	// First, because it is slow: the rest must be true right before the events go out.
+	if now := e.now(); e.postAt.IsZero() || now.Sub(e.postAt) >= inputPostFresh {
+		if !e.sys.postAllowed() {
+			return fmt.Errorf("macos: %w", macinput.ErrAccessibility)
+		}
+		e.postAt = now
 	}
 	if err := e.sys.state().ActErr(); err != nil {
 		return fmt.Errorf("macos: %w", err)
