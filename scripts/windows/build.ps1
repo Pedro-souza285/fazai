@@ -4,6 +4,9 @@
 # file path (C:\Users\<name>\...) is written into it, and -s -w to drop the symbol and DWARF tables.
 # Needs PowerShell 7 or later (pwsh), not Windows PowerShell 5.1.
 #
+# internal/winres first writes the icon, version and manifest into cmd/fazai as a .syso object that
+# go build links in. It is removed again, so a later plain go build can't pick up an old version.
+#
 #   pwsh scripts/windows/build.ps1                                # <checkout>\bin\fazai.exe
 #   pwsh scripts/windows/build.ps1 -Out out\fazai.exe -Check      # relative to your location
 #
@@ -113,6 +116,8 @@ try {
     foreach ($name in $buildEnv.Keys) {
         Set-Item -LiteralPath "Env:$name" -Value $buildEnv[$name]
     }
+    & go run ./internal/winres -version $version -dir cmd/fazai
+    if ($LASTEXITCODE -ne 0) { throw "writing the Windows resources failed (exit $LASTEXITCODE)" }
     & go build -trimpath "-ldflags=-s -w -X main.version=$version" -o $outPath ./cmd/fazai
     if ($LASTEXITCODE -ne 0) { throw "go build failed (exit $LASTEXITCODE)" }
     if (-not (Test-Path -LiteralPath $outPath -PathType Leaf)) { throw "go build wrote no binary: $outPath" }
@@ -137,6 +142,7 @@ try {
     }
 }
 finally {
+    Remove-Item -Path (Join-Path $root 'cmd\fazai\rsrc_windows_*.syso') -ErrorAction Ignore
     # One the caller never set is removed again; an empty one stays empty.
     foreach ($name in $savedEnv.Keys) {
         Restore-EnvValue $name $savedEnv[$name]

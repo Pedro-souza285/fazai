@@ -2,6 +2,7 @@ bin/
 dist/
 .tty59/
 *.test
+*.syso
 node_modules/
 site/.vitepress/cache/
 site/.vitepress/dist/
