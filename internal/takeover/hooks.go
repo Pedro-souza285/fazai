@@ -59,6 +59,12 @@ const (
 	// programs' hooks in the chain for little gain. A failed replacement is retried sooner.
 	hookRearm      = 5 * time.Second
 	hookRearmRetry = time.Second
+	// hookLate is a gap between two turns of the hook loop that a callback may have timed out in:
+	// the pulse timer turns it every hookPulse, so a longer gap means the thread was stuck (in a
+	// slow callback, or starved), which is what makes Windows drop a hook. The hooks are then
+	// replaced at once rather than up to hookRearm later. It stays under the 1 s cap Windows 7 and
+	// later put on LowLevelHooksTimeout; a false alarm costs only a replacement.
+	hookLate = 2 * hookPulse
 )
 
 var (
@@ -375,6 +381,7 @@ type hookSet struct {
 	released        bool
 
 	armed  time.Time // when the hooks were last replaced, or first seen by tick
+	turned time.Time // when tick last ran
 	failed bool      // the last replacement didn't fully succeed
 }
 
@@ -438,17 +445,19 @@ func (s *hookSet) pump(sink *hookSink, next func() (bool, error), quit func() bo
 }
 
 // tick runs on every turn of the hook thread's message loop and replaces the hooks when that is
-// due or was asked for.
+// due, was asked for, or the loop has just come back late (see hookLate).
 func (s *hookSet) tick(sink *hookSink) {
 	now := sink.now()
 	if s.armed.IsZero() {
 		s.armed = now
 	}
+	late := !s.turned.IsZero() && now.Sub(s.turned) > hookLate
+	s.turned = now
 	wait := hookRearm
 	if s.failed {
 		wait = hookRearmRetry
 	}
-	if asked := sink.rearm.Swap(false); !asked && now.Sub(s.armed) < wait {
+	if asked := sink.rearm.Swap(false); !asked && !late && now.Sub(s.armed) < wait {
 		return
 	}
 	s.armed = now
@@ -485,6 +494,11 @@ func (s *hookSet) replace(name string, h *uintptr, install func() (uintptr, erro
 	}
 	old := *h
 	*h = next
+	if next == old {
+		// Windows had freed the old hook and handed its handle to the new one: removing "the old"
+		// would take the new hook out.
+		return nil
+	}
 	// A failure most likely means Windows had removed the old hook already. The handle is dropped
 	// rather than retried: its value may be reused, and whatever a thread still has installed goes
 	// when the thread ends.

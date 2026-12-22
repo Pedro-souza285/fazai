@@ -759,6 +759,16 @@ func armedSet(t *testing.T, api *fakeAPI) (*hookSet, *hookSink, *fakeClock) {
 	return set, sink, clk
 }
 
+// idle lets d pass with the loop turning every hookPulse, as the pulse timer makes it.
+func idle(set *hookSet, sink *hookSink, clk *fakeClock, d time.Duration) {
+	for d > 0 {
+		step := min(d, hookPulse)
+		clk.advance(step)
+		set.tick(sink)
+		d -= step
+	}
+}
+
 func requireCalls(t *testing.T, api *fakeAPI, want string) {
 	t.Helper()
 	if got := strings.Join(api.log, " "); got != want {
@@ -772,8 +782,7 @@ func TestHookSetRearmsWhenDueWithoutAGap(t *testing.T) {
 	set, sink, clk := armedSet(t, api)
 	kbd, mouse := set.keyboard, set.mouse
 
-	clk.advance(hookRearm - time.Millisecond)
-	set.tick(sink)
+	idle(set, sink, clk, hookRearm-time.Millisecond)
 	requireCalls(t, api, "")
 
 	clk.advance(time.Millisecond)
@@ -796,6 +805,49 @@ func TestHookSetRearmsWhenDueWithoutAGap(t *testing.T) {
 	requireCalls(t, api, "-pulse -mouse -keyboard")
 	if len(api.gone) != 2 || api.gone[0] != mouse || api.gone[1] != kbd {
 		t.Fatalf("shutdown removed %v, want the current handles %d and %d", api.gone, mouse, kbd)
+	}
+}
+
+// A loop that comes back late may have let a callback time out, so the hooks are replaced at once.
+func TestHookSetRearmsAfterALateLoop(t *testing.T) {
+	api := &fakeAPI{}
+	set, sink, clk := armedSet(t, api)
+	idle(set, sink, clk, time.Second)
+	requireCalls(t, api, "")
+	clk.advance(hookLate)
+	set.tick(sink)
+	requireCalls(t, api, "")
+	clk.advance(hookLate + time.Millisecond)
+	set.tick(sink)
+	requireCalls(t, api, "+keyboard -keyboard +mouse -mouse")
+	idle(set, sink, clk, hookRearm-time.Millisecond) // the period starts again
+	requireCalls(t, api, "")
+}
+
+// reusingAPI hands out a freed handle again, as Windows may for a hook it removed itself.
+type reusingAPI struct{ *fakeAPI }
+
+func (r reusingAPI) installKeyboard() (uintptr, error) {
+	r.log = append(r.log, "+keyboard")
+	return 1, nil
+}
+
+func TestHookSetKeepsANewHookThatReusedTheOldHandle(t *testing.T) {
+	api := reusingAPI{&fakeAPI{}}
+	set, err := installHooks(api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := newHookSink(newFakeClock().now)
+	api.log = nil
+	sink.rearm.Store(true)
+	set.tick(sink)
+	requireCalls(t, api.fakeAPI, "+keyboard +mouse -mouse")
+	if set.keyboard != 1 {
+		t.Fatalf("keyboard handle %d, want 1", set.keyboard)
+	}
+	if h := sink.health(); !h.OK() {
+		t.Fatalf("health %+v", h)
 	}
 }
 
@@ -879,8 +931,7 @@ func TestHookSetKeepsTheOldHookWhenReplacingFails(t *testing.T) {
 			}
 
 			// Retried sooner than the usual interval, then healthy again.
-			clk.advance(hookRearmRetry - time.Millisecond)
-			set.tick(sink)
+			idle(set, sink, clk, hookRearmRetry-time.Millisecond)
 			requireCalls(t, api, "")
 			api.failAt = ""
 			clk.advance(time.Millisecond)
