@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -165,6 +167,25 @@ func TestCheckCodexVersionDiscardsOutputAfterParsing(t *testing.T) {
 	}
 }
 
+// A cold or loaded machine takes seconds just to start the CLI, so by default the probe may take
+// as long as the app-server's startup.
+func TestCheckCodexVersionDefaultLimit(t *testing.T) {
+	const want = 15 * time.Second
+	var left time.Duration
+	run := func(ctx context.Context, _ tools.Cmd) (tools.CmdResult, error) {
+		if deadline, ok := ctx.Deadline(); ok {
+			left = time.Until(deadline)
+		}
+		return tools.CmdResult{Stdout: []byte("codex-cli 0.177.4\n")}, nil
+	}
+	if err := checkCodexVersion(context.Background(), codexVersionTestSpec(t), run); err != nil {
+		t.Fatal(err)
+	}
+	if left <= want-5*time.Second || left > want {
+		t.Fatalf("the probe had %v left, want about %v", left, want)
+	}
+}
+
 func TestCheckCodexVersionMalformedOutputIsGenericAndRedacted(t *testing.T) {
 	secret := "version-stderr-secret-should-never-leak"
 	for _, tc := range []struct {
@@ -256,6 +277,42 @@ func TestCheckCodexVersionContextDeadlineIsPreserved(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("version cancellation took %v", elapsed)
 	}
+}
+
+// A CLI that never answers --version is stopped at the probe's own limit, with a real process:
+// the error says it timed out and the child is gone.
+func TestCheckCodexVersionTimeoutStopsTheProcess(t *testing.T) {
+	exe, rec := newFakeCodex(t, "versionhang")
+	// Long enough for a loaded machine to start the fake and let it record its PID.
+	const limit = 3 * time.Second
+	spec := &codexLaunchSpec{exe: exe, env: os.Environ(), cwd: t.TempDir(), probeTimeout: limit}
+	// What the child did, kept for the failure message before the probe discards it.
+	var child string
+	probe := func(ctx context.Context, c tools.Cmd) (tools.CmdResult, error) {
+		res, err := tools.RunProcess(ctx, c)
+		child = fmt.Sprintf("exit %d, err %v, stdout %q, stderr %q", res.ExitCode, err, res.Stdout, res.Stderr)
+		return res, err
+	}
+	start := time.Now()
+	err := checkCodexVersion(context.Background(), spec, probe)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "version probe timed out") {
+		t.Fatalf("error = %v, want a probe timeout; child: %s", err, child)
+	}
+	if elapsed < limit || elapsed >= codexVersionProbeTimeout {
+		t.Fatalf("took %v, want the %v limit then a prompt stop", elapsed, limit)
+	}
+	data, err := os.ReadFile(rec)
+	if err != nil {
+		t.Fatalf("the sleeping child never ran: %v", err)
+	}
+	var run struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal(data, &run); err != nil || run.PID <= 0 {
+		t.Fatalf("version record %q: %v", data, err)
+	}
+	waitGone(t, run.PID)
 }
 
 // The launch's cleanup hands the login back and removes the private tree. It must not run while

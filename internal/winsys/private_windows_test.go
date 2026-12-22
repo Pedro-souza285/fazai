@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -865,5 +866,33 @@ func TestDiscardReportsFailure(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "gone")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("discarded file still exists: %v", err)
+	}
+}
+
+// The SID readers agree with the known fields of a SID held in Go memory, where x/sys's own
+// accessors abort a race build.
+func TestSIDReaders(t *testing.T) {
+	for _, c := range []struct {
+		sid  string
+		auth windows.SidIdentifierAuthority
+		sub  []uint32
+	}{
+		{"S-1-5-21-1-2-3-1001", windows.SECURITY_NT_AUTHORITY, []uint32{21, 1, 2, 3, 1001}},
+		{"S-1-5-18", windows.SECURITY_NT_AUTHORITY, []uint32{18}},
+		{"S-1-1-0", windows.SECURITY_WORLD_SID_AUTHORITY, []uint32{0}},
+	} {
+		sid, err := windows.StringToSid(c.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := sidSubAuthorityCount(sid); int(n) != len(c.sub) {
+			t.Errorf("%s: %d sub-authorities, want %d", c.sid, n, len(c.sub))
+		}
+		if a := sidAuthority(sid); a != c.auth {
+			t.Errorf("%s: authority %v, want %v", c.sid, a, c.auth)
+		}
+		if sub := sidSubAuthorities(sid); !slices.Equal(sub, c.sub) {
+			t.Errorf("%s: sub-authorities %v, want %v", c.sid, sub, c.sub)
+		}
 	}
 }

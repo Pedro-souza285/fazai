@@ -46,9 +46,10 @@ jobs:
           retention-days: 14
 
   windows:
-    # Native Windows: pure Go, no GTK, no secrets. Inherits the read-only workflow permissions.
+    # Native Windows: pure Go (cgo only for the race step), no GTK, no secrets. Inherits the
+    # read-only workflow permissions.
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CGO_ENABLED: '0'
     defaults:
@@ -86,6 +87,19 @@ jobs:
         run: go vet ./...
       - name: test
         run: go test -count=1 ./...
+      # The Makefile's RACE_PKGS that build on Windows (desktop/atspi does not), plus winsys.
+      # The race detector needs cgo and so a C compiler; the other steps stay pure Go. agent is left
+      # out: its tests start many race-built fakes, which takes too long and isn't stable here yet.
+      - name: race
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            throw "gcc isn't on PATH: the race detector needs a C compiler (MinGW-w64) on this runner"
+          }
+          $pkgs = 'core', 'ipc', 'takeover', 'orchestrator', 'hexapi', 'tools', 'mcp', 'health',
+            'desktop/wayland', 'browser', 'winsys' | ForEach-Object { "./internal/$_/..." }
+          go test -race -count=1 -timeout 15m $pkgs
       - name: Build script tests
         run: ./scripts/windows/build.test.ps1
       - name: Release build embeds no local paths

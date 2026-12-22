@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -29,6 +30,9 @@ type codexLaunchSpec struct {
 	cwd     string
 	cleanup func() error
 	secrets []string
+	// probeTimeout bounds the --version probe; zero means codexVersionProbeTimeout. Only tests
+	// set it, so the timeout path runs without waiting out the real limit.
+	probeTimeout time.Duration
 }
 
 // prepareCodexLaunch prepares Codex's isolated configuration and private directory tree. It

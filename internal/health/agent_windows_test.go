@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -26,7 +27,7 @@ import (
 )
 
 // These tests start real Windows processes: they run on Windows CI, never on the laptop. The
-// test binary doubles as every fake agent CLI. A copy named claude.exe, codex.exe or opencode.exe
+// test binary doubles as every fake agent CLI. A link (or copy) named claude.exe, codex.exe or opencode.exe
 // sits in a private folder next to a "<exe>.role" file; started with a role file, the binary
 // plays that role once and exits, never the tests. The role travels in a file, not in the
 // environment, because the checks pass the CLI a strictly sanitized environment. Every role ends
@@ -39,7 +40,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "health tests: can't find the test binary:", err)
 		os.Exit(2)
 	}
-	// A copy installed under an agent's name is always a fake: without a readable role it exits
+	// A binary installed under an agent's name is always a fake: without a readable role it exits
 	// at once, never running the suite (which would start more fakes).
 	switch strings.ToLower(filepath.Base(exe)) {
 	case "claude.exe", "codex.exe", "opencode.exe":
@@ -150,27 +151,58 @@ func fakeAgent(t *testing.T, dir, name, role string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := os.Open(self)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
 	exe := filepath.Join(dir, name+".exe")
-	dst, err := os.OpenFile(exe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		t.Fatal(err)
-	}
-	if err := dst.Close(); err != nil {
-		t.Fatal(err)
+	// A hard link shares the test binary's content: only the sidecar files may be written.
+	if err := os.Link(self, exe); err != nil {
+		if err := copyBinary(self, exe); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(exe+".role", []byte(role), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return exe
+}
+
+// copyBinary is the fallback where linking fails (TEMP on another volume). It never overwrites.
+func copyBinary(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// warmFake runs a fake once, untimed: the first start of a new executable can be slow enough
+// (antivirus scan, cold cache) to use up a timed probe before the child runs its role. It then
+// puts back role and drops the warm run's record.
+func warmFake(t *testing.T, exe, role string) {
+	t.Helper()
+	// An unknown role records the run and exits at once.
+	if err := os.WriteFile(exe+".role", []byte("warm"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fakeLife)
+	defer cancel()
+	var exit *exec.ExitError
+	if err := exec.CommandContext(ctx, exe).Run(); !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Fatalf("warm run of the fake: %v", err)
+	}
+	if err := os.WriteFile(exe+".role", []byte(role), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(exe + ".seen"); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func seenRuns(t *testing.T, exe string) []seenRun {
@@ -428,7 +460,8 @@ func TestWindowsUnsupportedLauncherIsNamed(t *testing.T) {
 func TestWindowsAgentTimeoutStopsTheProcess(t *testing.T) {
 	bin := privateFixture(t, "bin")
 	exe := fakeAgent(t, bin, "claude", "sleep")
-	// Long enough for a cold Windows CI runner to start the copied binary, far below its own
+	warmFake(t, exe, "sleep")
+	// Long enough for a cold Windows CI runner to start the fake, far below its own
 	// fakeLife, so only the probe's deadline can end it.
 	const deadline = 5 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
