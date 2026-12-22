@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -686,9 +687,13 @@ func runFakeCodex(scenario string) {
 							if scenario == "v01671" || scenario == "uashimold" {
 								userAgent = fakeCodexUserAgent("0.167.1")
 							}
+							family, system := codexPlatform(runtime.GOOS)
+							if scenario == "wrongplatform" {
+								system = "elsewhere"
+							}
 							fakeCodexAnswer(answerID, map[string]any{
 								"userAgent": userAgent, "codexHome": home,
-								"platformFamily": "unix", "platformOs": "linux",
+								"platformFamily": family, "platformOs": system,
 							})
 							if scenario == "v01671" || scenario == "configwarning" || scenario == "conditionalmetadata" {
 								fakeCodexEmit01671InitializeNotifications()
@@ -1859,6 +1864,7 @@ func TestNewCodexFailsClosedOnContractMismatch(t *testing.T) {
 		want     string
 	}{
 		{"wronghome", "Codex home"},
+		{"wrongplatform", "unsupported platform"},
 		{"apikey", "ChatGPT"},
 		{"accountnull", "ChatGPT"},
 		{"accountmissingplan", "account metadata"},
@@ -1959,6 +1965,19 @@ func TestCanonicalCodexFazaiTool(t *testing.T) {
 		got, ok := canonicalCodexFazaiTool(tc.raw)
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("canonicalCodexFazaiTool(%q) = %q, %v; want %q, %v", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// The names are Rust's std::env::consts::FAMILY and OS, which Codex reports as they are.
+func TestCodexPlatformNames(t *testing.T) {
+	for goos, want := range map[string][2]string{
+		"linux":   {"unix", "linux"},
+		"windows": {"windows", "windows"},
+		"darwin":  {"unix", "macos"},
+	} {
+		if family, system := codexPlatform(goos); family != want[0] || system != want[1] {
+			t.Errorf("%s: %s/%s, want %s/%s", goos, family, system, want[0], want[1])
 		}
 	}
 }
