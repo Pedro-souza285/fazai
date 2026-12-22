@@ -3,7 +3,7 @@
  * A replica of the HUD capsule over a small mock desktop, playing one real turn: listening,
  * transcribing, looking, clicking (with the click pulse), typing, asking before sending, done.
  * Colors, radii and the spring come from docs/design.md. It pauses off screen, in a hidden tab
- * and on the pause button; with reduced motion the capsule jumps instead of springing.
+ * and on the pause button. The steps below follow the turn, and a click jumps to one; with reduced motion the capsule jumps instead of springing.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
@@ -18,6 +18,9 @@ interface Scene {
   approval?: boolean
   sent?: boolean
 }
+
+interface Step { title: string; state: string; scenes: number[]; details: string }
+defineProps<{ steps: Step[] }>()
 
 const reply = 'Sure, see you at eight'
 const scenes: Scene[] = [
@@ -101,6 +104,7 @@ onMounted(() => {
   onMotion()
   media.addEventListener('change', onMotion)
   document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('resize', measure)
   observer = new IntersectionObserver(([e]) => (visible.value = e.isIntersecting), { threshold: 0.2 })
   if (root.value) observer.observe(root.value)
   measure()
@@ -113,6 +117,7 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   media?.removeEventListener('change', onMotion)
   document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('resize', measure)
 })
 
 const typed = computed(() => reply.slice(0, typedChars.value))
@@ -125,7 +130,19 @@ const typed = computed(() => reply.slice(0, typedChars.value))
       role="img"
       aria-label="The fazai capsule at the top of a desktop: it listens, reads the screen, clicks Reply, types the answer, asks before sending, then confirms it was sent."
     >
-      <!-- The mock desktop: one chat window. -->
+      <!-- The mock desktop: niri columns, the focused chat between two that run off screen. -->
+      <div class="fz-side fz-side--left" aria-hidden="true">
+        <p><b>~/notes</b> git status</p>
+        <p>On branch main</p>
+        <p>nothing to commit, working tree clean</p>
+        <p><b>~/notes</b> <i /></p>
+      </div>
+      <div class="fz-side fz-side--right" aria-hidden="true">
+        <strong>Today</strong>
+        <p><b>14:00</b> Design review</p>
+        <p><b>18:00</b> Gym</p>
+        <p class="fz-event"><b>20:00</b> Dinner</p>
+      </div>
       <div class="fz-app" aria-hidden="true">
         <div class="fz-app-side">
           <div class="fz-chat fz-chat--on"><i class="fz-avatar" />Ana</div>
@@ -165,7 +182,15 @@ const typed = computed(() => reply.slice(0, typedChars.value))
         </div>
       </div>
     </div>
-    <button type="button" class="fz-demo-pause" :aria-pressed="paused" @click="paused = !paused">
+    <ol class="fz-steps">
+      <li v-for="s in steps" :key="s.title">
+        <button type="button" :aria-current="s.scenes.includes(index) ? 'step' : undefined" @click="index = s.scenes[0]">
+          <span class="fz-step-title"><i :class="`fz-state-${s.state}`" />{{ s.title }}</span>
+          <span class="fz-step-text">{{ s.details }}</span>
+        </button>
+      </li>
+    </ol>
+    <button type="button" class="fz-demo-pause" @click="paused = !paused">
       {{ paused ? 'Play the demo' : 'Pause the demo' }}
     </button>
   </div>
@@ -177,33 +202,30 @@ const typed = computed(() => reply.slice(0, typedChars.value))
   --morph: 300ms;
   position: relative;
   width: 100%;
-  max-width: 560px;
 }
 .fz-demo--reduced { --morph: 0ms; }
 
 .fz-screen {
   position: relative;
-  aspect-ratio: 16 / 10.5;
+  height: clamp(400px, 38vw, 500px);
   border-radius: 12px;
   overflow: hidden;
   background:
-    radial-gradient(120% 80% at 80% 0%, rgba(59, 108, 255, 0.16), transparent 60%),
-    radial-gradient(90% 70% at 0% 100%, rgba(139, 92, 246, 0.12), transparent 60%),
-    #0b0b0d;
+    radial-gradient(90% 110% at 50% 115%, #3b6cff, transparent 70%),
+    linear-gradient(#0a1230, #12246b);
   border: 1px solid var(--fz-hairline);
-  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.6);
 }
 
 /* Mock app */
 .fz-app {
   position: absolute;
-  inset: 18% 7% 8% 7%;
+  inset: 84px 22% 28px;
   display: flex;
   border-radius: 8px;
   overflow: hidden;
   background: #161616;
-  border: 1px solid #282828;
-  font-size: 12px;
+  outline: 2px solid #7f9dff;
+  font-size: 15px;
   color: #d9d9de;
 }
 .fz-app-side {
@@ -220,7 +242,7 @@ const typed = computed(() => reply.slice(0, typedChars.value))
 .fz-avatar { width: 16px; height: 16px; border-radius: 50%; background: #e07a5f; flex: none; }
 .fz-avatar--b { background: #3d8b7d; }
 .fz-avatar--c { background: #8f7ad6; }
-.fz-app-main { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; padding: 12px; }
+.fz-app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; padding: 12px; }
 .fz-msg { align-self: flex-start; max-width: 75%; padding: 6px 10px; border-radius: 10px; background: #242424; }
 .fz-msg--me {
   align-self: flex-end;
@@ -260,7 +282,38 @@ const typed = computed(() => reply.slice(0, typedChars.value))
 }
 .fz-demo--reduced .fz-pulse { animation: fz-pulse-reduced 600ms linear 1 both; }
 
-/* Capsule (design.md: capsule radius 14, island 40 high, status dot 8, label 13/530) */
+/* Neighbouring columns */
+.fz-side {
+  position: absolute;
+  top: 84px;
+  bottom: 28px;
+  width: 26%;
+  padding: 18px 20px;
+  border-radius: 8px;
+  background: #111114;
+  color: #aeaeae;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.fz-side p { margin: 0 0 8px; }
+.fz-side--left { right: calc(78% + 16px); font-family: var(--fz-mono); font-size: 13px; padding-left: calc(4% + 64px); }
+.fz-side--left b { color: #6b8fff; font-weight: 500; }
+.fz-side--left i { display: inline-block; width: 8px; height: 15px; background: #aeaeae; vertical-align: -3px; }
+.fz-side--right { left: calc(78% + 16px); }
+.fz-side--right strong { display: block; margin-bottom: 14px; color: #fafafa; font-size: 16px; }
+.fz-side--right b { margin-right: 6px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.fz-side--right .fz-event { color: #fafafa; }
+
+/* Steps of the turn */
+.fz-steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.fz-steps button { display: block; width: 100%; height: 100%; padding: 14px 16px 16px; border-radius: 8px; text-align: left; vertical-align: top; }
+.fz-steps button:hover { background: var(--fz-panel); }
+.fz-steps button[aria-current] { background: var(--fz-raised); }
+.fz-step-title { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; color: var(--vp-c-text-1); }
+.fz-step-title i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.fz-step-text { display: block; margin-top: 6px; font-size: 14px; line-height: 1.5; color: var(--vp-c-text-2); }
+
+/* Capsule, drawn at 1.2x on wide screens (design.md: capsule radius 14, island 40 high, status dot 8, label 13/530) */
 .fz-capsule-wrap { position: absolute; top: 12px; left: 0; right: 0; display: flex; justify-content: center; }
 .fz-capsule {
   overflow: hidden;
@@ -315,9 +368,29 @@ const typed = computed(() => reply.slice(0, typedChars.value))
 }
 .fz-demo-pause:hover { color: var(--vp-c-text-1); }
 
+@media (min-width: 961px) {
+  .fz-app-side { padding: 14px 12px; }
+  .fz-app-main { padding: 18px; gap: 12px; }
+  .fz-msg { padding: 9px 14px; }
+  .fz-field { height: 38px; line-height: 36px; }
+  .fz-reply { padding: 8px 16px; }
+  .fz-capsule-wrap { top: 14px; }
+  .fz-capsule { border-radius: 17px; }
+  .fz-capsule-content { padding: 0 18px; }
+  .fz-row { height: 48px; gap: 12px; }
+  .fz-label { font-size: 16px; }
+  .fz-approval-detail, .fz-btn { font-size: 14px; }
+}
+@media (max-width: 960px) {
+  .fz-side { display: none; }
+  .fz-app { inset: 72px 6% 24px; font-size: 13px; }
+  .fz-steps { grid-template-columns: 1fr; gap: 2px; }
+  .fz-steps button { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 12px; padding: 10px 12px; }
+  .fz-step-text { margin-top: 0; }
+}
 @media (max-width: 640px) {
-  .fz-screen { aspect-ratio: 4 / 3.9; }
-  .fz-app { inset: 24% 5% 6% 5%; }
+  .fz-screen { height: 340px; }
+  .fz-app { inset: 72px 4% 16px; }
 }
 @keyframes fz-wave { 0%, 100% { transform: scaleY(0.35); } 50% { transform: scaleY(1); } }
 @keyframes fz-pulse { from { transform: scale(0); opacity: 1; } to { transform: scale(1); opacity: 0; } }

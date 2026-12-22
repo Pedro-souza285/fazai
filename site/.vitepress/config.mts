@@ -49,7 +49,7 @@ export default defineConfig({
     resolve: {
       alias: [
         { find: /^.*\/VPHomeHero\.vue$/, replacement: fileURLToPath(new URL('./theme/HomeHero.vue', import.meta.url)) },
-        { find: /^.*\/VPHomeFeatures\.vue$/, replacement: fileURLToPath(new URL('./theme/HomeFeatures.vue', import.meta.url)) },
+        { find: /^.*\/VPHomeFeatures\.vue$/, replacement: fileURLToPath(new URL('./theme/HomeSections.vue', import.meta.url)) },
       ],
     },
   },
