@@ -107,6 +107,20 @@ func TestMacQuitRequest(t *testing.T) {
 	}
 }
 
+// Shutting down does not wait for the user to close the menu.
+func TestMacEndClosesTheMenu(t *testing.T) {
+	r := newMacRig(t)
+	if !r.openMenu() {
+		t.Fatal("the menu did not open")
+	}
+	if err := r.stop(); err != nil {
+		t.Error(err)
+	}
+	if r.m.status.open {
+		t.Error("the menu stayed open")
+	}
+}
+
 func TestMacEndedStreamStopsTheHUD(t *testing.T) {
 	r := newMacRig(t)
 	close(r.ctl.events)

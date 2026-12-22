@@ -146,6 +146,11 @@ func (h *HUD) pass(do func()) {
 	h.busy = true
 	defer func() { h.busy = false }()
 	if h.quitting.Load() {
+		// An open menu runs a loop of its own inside Run, which would not return before the user
+		// closed it.
+		if h.menu != nil {
+			h.menu.cancel()
+		}
 		h.host.stop()
 		return
 	}

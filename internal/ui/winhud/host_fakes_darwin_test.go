@@ -68,8 +68,9 @@ func (m *fakeMac) start(h cocoa.Handler) error {
 	return nil
 }
 
+// run is AppKit's loop: an open menu tracks inside it, so a stop waits for the menu to close.
 func (m *fakeMac) run() error {
-	for !m.stopped {
+	for !m.stopped || (m.status != nil && m.status.open) {
 		select {
 		case <-m.sig:
 			m.h.Wake()
