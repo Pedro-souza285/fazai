@@ -151,6 +151,44 @@ func TestPrivateDirRemoveKeepsAReplacement(t *testing.T) {
 	}
 }
 
+// A removal that can't finish keeps the marker, so the next start still knows the tree is fazai's.
+func TestPrivateDirFailedRemoveCanBeCleaned(t *testing.T) {
+	_, env := homeEnv(t)
+	d, err := newPrivateDir(env, codexMemoryPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := d.mkdir("stuck")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stuck, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stuck, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) })
+	if err := d.remove(); err == nil {
+		t.Fatal("removed a tree it can't empty")
+	}
+	if _, err := os.Lstat(filepath.Join(d.root, privateLockName)); err != nil {
+		t.Fatalf("the marker is gone: %v", err)
+	}
+	if err := d.base.lock.Close(); err != nil { // the process ends
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanupStaleOpenCodeDirs(env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(d.root); !os.IsNotExist(err) {
+		t.Errorf("the leftover remains: %v", err)
+	}
+}
+
 func TestStaleCleanup(t *testing.T) {
 	home, env := homeEnv(t)
 	login := filepath.Join(home, "auth.json")

@@ -188,9 +188,10 @@ func (d *privateDir) mkdirPlatform(name string) (string, error) {
 	return path, nil
 }
 
-// verifyBeforeRemove refuses to delete anything but the directory this process made. It also lets
-// go of the lock: if the removal fails, what is left is a leftover the next start can clean.
-// os.RemoveAll deletes links without following them, so the user's Codex login stays.
+// verifyBeforeRemove refuses to delete anything but the directory this process made. It then
+// empties it, all but the marker, and only after that lets go of the lock: a removal that fails or
+// is cut short leaves a marked tree, which the next start can still recognize and clean. os.RemoveAll
+// deletes links without following them, so the user's Codex login stays.
 func (d *privateDir) verifyBeforeRemove() error {
 	if err := verifyPrivateRoot(d.root); err != nil {
 		return err
@@ -201,6 +202,19 @@ func (d *privateDir) verifyBeforeRemove() error {
 	}
 	if id != d.base.id {
 		return errors.New("another directory took its place")
+	}
+	entries, err := os.ReadDir(d.root)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, e := range entries {
+		if e.Name() != privateLockName {
+			errs = append(errs, os.RemoveAll(filepath.Join(d.root, e.Name())))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 	if d.base.lock != nil {
 		_ = d.base.lock.Close()
