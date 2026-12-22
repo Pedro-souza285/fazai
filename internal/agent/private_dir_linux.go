@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux
 
 package agent
 
@@ -48,6 +48,17 @@ func newPrivateDir(env []string, prefix string) (*privateDir, error) {
 	}
 	candidates = append(candidates, "/dev/shm")
 	return newPrivateDirIn(candidates, prefix)
+}
+
+// openCodeSessionPrivateDir creates the session root on the user's verified runtime tmpfs. There
+// is deliberately no /dev/shm fallback: the copied login database must live under
+// XDG_RUNTIME_DIR, which only this user can reach.
+func openCodeSessionPrivateDir(baseEnv []string) (*privateDir, error) {
+	runtimeRoot := envValue(baseEnv, "XDG_RUNTIME_DIR")
+	if runtimeRoot == "" {
+		return nil, fmt.Errorf("agent: OpenCode sessions require XDG_RUNTIME_DIR on a verified tmpfs")
+	}
+	return newPrivateDirIn([]string{runtimeRoot}, openCodeSessionMemoryPrefix)
 }
 
 // newPrivateDirIn is newPrivateDir with an explicit candidate list, kept separate so the

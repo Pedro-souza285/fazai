@@ -422,7 +422,12 @@ func writeInstallTestExecutable(t *testing.T, path string) string {
 	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatalf("write executable %s: %v", path, err)
 	}
-	return path
+	// Install writes the resolved path, and macOS keeps its temporary folder behind a symlink.
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("resolve executable %s: %v", path, err)
+	}
+	return resolved
 }
 
 type installTestManifest struct {

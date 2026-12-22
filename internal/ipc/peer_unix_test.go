@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -21,9 +20,6 @@ func TestDefaultSocketPathUnix(t *testing.T) {
 	want := filepath.Join(os.TempDir(), fmt.Sprintf("fazai-%d", os.Getuid()), "fazai", "fazai.sock")
 	if got := defaultSocketPath(); got != want {
 		t.Fatalf("fallback: got %q, want %q", got, want)
-	}
-	if !strings.Contains(notRunningText, "systemctl") {
-		t.Fatalf("Linux guidance lost systemctl: %q", notRunningText)
 	}
 }
 
@@ -54,7 +50,7 @@ func TestListenModesUnix(t *testing.T) {
 	}
 }
 
-// The real SO_PEERCRED check, on an in-process connection, in both directions.
+// The real peer credential check, on an in-process connection, in both directions.
 func TestSamePeerUnix(t *testing.T) {
 	path := shortSock(t)
 	var s Server

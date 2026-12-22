@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1095,6 +1096,9 @@ func TestCoreCloseReportsA11yCloseFailure(t *testing.T) {
 }
 
 func TestNewCoreOwnsALazyAtspiBackend(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS has no accessibility backend yet")
+	}
 	isolateProfile(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

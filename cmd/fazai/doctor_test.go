@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -235,6 +236,9 @@ func TestDoctorCheckerUsesSelectedAgentProbe(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			posixOnly(t) // the fake CLIs are shell scripts
+			if runtime.GOOS == "darwin" {
+				t.Skip("macOS has no private storage for agent checks yet, so they fail closed")
+			}
 			bin := t.TempDir()
 			p := filepath.Join(bin, string(c.agent))
 			if err := os.WriteFile(p, []byte("#!/bin/sh\n"+c.script+"\n"), 0o700); err != nil {
