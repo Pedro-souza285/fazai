@@ -90,6 +90,7 @@ char *fz_ui_panel_new(int interactive, uint64_t id, void **panel) {
 		p.backgroundColor = NSColor.clearColor;
 		p.hasShadow = NO;
 		p.hidesOnDeactivate = NO;
+		p.canHide = NO; // "Hide Others" in another app must not take a question or the Yolo marker away
 		p.animationBehavior = NSWindowAnimationBehaviorNone;
 		p.title = @"fazai";
 		p.excludedFromWindowsMenu = YES;
@@ -189,6 +190,7 @@ void fz_ui_panel_read(void *panel, fz_ui_panel_state *out) {
 			.everywhere = (b & NSWindowCollectionBehaviorCanJoinAllSpaces) != 0,
 			.fullscreen = (b & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0,
 			.opaque = p.opaque,
+			.hides = p.canHide || p.hidesOnDeactivate,
 			.level = p.level,
 			.x = p.frame.origin.x, .y = p.frame.origin.y, .w = p.frame.size.width, .h = p.frame.size.height,
 		};

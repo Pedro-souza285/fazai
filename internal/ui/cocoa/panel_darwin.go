@@ -96,9 +96,9 @@ func (p *Panel) Close() {
 
 // panelState is what AppKit holds of a panel.
 type panelState struct {
-	visible, key, main, ignores, everywhere, fullscreen, opaque bool
-	level                                                       int
-	frame                                                       Rect // AppKit's, y up
+	visible, key, main, ignores, everywhere, fullscreen, opaque, hides bool
+	level                                                              int
+	frame                                                              Rect // AppKit's, y up
 }
 
 func (p *Panel) state() panelState {
@@ -106,7 +106,7 @@ func (p *Panel) state() panelState {
 	C.fz_ui_panel_read(p.ref, &s)
 	return panelState{
 		visible: s.visible != 0, key: s.key != 0, main: s.main != 0, ignores: s.ignores != 0,
-		everywhere: s.everywhere != 0, fullscreen: s.fullscreen != 0, opaque: s.opaque != 0,
+		everywhere: s.everywhere != 0, fullscreen: s.fullscreen != 0, opaque: s.opaque != 0, hides: s.hides != 0,
 		level: int(s.level), frame: Rect{float64(s.x), float64(s.y), float64(s.w), float64(s.h)},
 	}
 }

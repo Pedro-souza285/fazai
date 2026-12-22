@@ -20,7 +20,7 @@ char *fz_ui_panel_hit(void *panel, int *hit);
 void fz_ui_panel_free(void *panel);
 
 typedef struct {
-	int visible, key, main, ignores, everywhere, fullscreen, opaque;
+	int visible, key, main, ignores, everywhere, fullscreen, opaque, hides;
 	long level;
 	double x, y, w, h; // AppKit points
 } fz_ui_panel_state;

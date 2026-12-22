@@ -48,7 +48,7 @@ func TestHiddenPanels(t *testing.T) {
 		t.Fatal(errs)
 	}
 	for name, s := range map[string]panelState{"passive": passive, "button": button} {
-		if s.visible || s.key || s.main || s.opaque || !s.everywhere || !s.fullscreen {
+		if s.visible || s.key || s.main || s.opaque || s.hides || !s.everywhere || !s.fullscreen {
 			t.Errorf("%s panel: %+v", name, s)
 		}
 	}
