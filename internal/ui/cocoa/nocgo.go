@@ -2,7 +2,23 @@
 
 package cocoa
 
+import "time"
+
 // Without cgo every call fails, so the package still compiles for `make cross`.
+
+func Available() error { return ErrUnavailable }
+func OnMain() bool     { return false }
+func Uptime() uint64   { return 0 }
+
+func Start(Handler) error          { return ErrUnavailable }
+func Run() error                   { return ErrUnavailable }
+func Stop()                        {}
+func Finish()                      {}
+func Signal()                      {}
+func SetTimer(time.Duration) error { return ErrUnavailable }
+func StopTimer() error             { return ErrUnavailable }
+func Screens() ([]Screen, error)   { return nil, ErrUnavailable }
+func Windows() ([]Window, error)   { return nil, ErrUnavailable }
 
 // Font is never made in this build.
 type Font struct{}
@@ -18,3 +34,13 @@ type Image struct{}
 func NewImage([]byte, int, int) (*Image, error) { return nil, ErrUnavailable }
 func (*Image) Close()                           {}
 func (*Image) Pixels() ([]byte, error)          { return nil, ErrUnavailable }
+
+// Panel is never made in this build.
+type Panel struct{}
+
+func NewPanel(func(Pointer)) (*Panel, error)        { return nil, ErrUnavailable }
+func (*Panel) Present([]byte, int, int, Rect) error { return ErrUnavailable }
+func (*Panel) Show(bool) (bool, int, error)         { return false, 0, ErrUnavailable }
+func (*Panel) IgnoreMouse(bool) (bool, error)       { return false, ErrUnavailable }
+func (*Panel) Hit() (bool, error)                   { return false, ErrUnavailable }
+func (*Panel) Close()                               {}

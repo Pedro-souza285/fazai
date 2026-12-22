@@ -4,7 +4,7 @@ package cocoa
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra -Wno-unused-parameter -Werror=unguarded-availability-new
-#cgo LDFLAGS: -mmacosx-version-min=14.0 -framework AppKit -framework CoreText -framework CoreGraphics -framework QuartzCore
+#cgo LDFLAGS: -mmacosx-version-min=14.0 -framework AppKit -framework CoreText -framework CoreGraphics -framework QuartzCore -framework Carbon
 #include <stdlib.h>
 #include "text.h"
 */

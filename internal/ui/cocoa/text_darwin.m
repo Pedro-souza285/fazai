@@ -1,18 +1,8 @@
 //go:build darwin && cgo
 
-#import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #include "native.h"
 #include "text.h"
-
-char *fz_ui_error(NSString *what) {
-	const char *s = what.UTF8String;
-	return strdup(s ? s : "unknown failure");
-}
-
-char *fz_ui_exception(NSException *e) {
-	return fz_ui_error([NSString stringWithFormat:@"%@: %@", e.name, e.reason]);
-}
 
 char *fz_ui_text_font_new(double size, double weight, int mono, int italic, int digits, void **font, double *ascent,
 		       double *descent) {

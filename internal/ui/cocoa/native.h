@@ -1,13 +1,33 @@
 #ifndef FZ_UI_NATIVE_H
 #define FZ_UI_NATIVE_H
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#include <stdint.h>
 
 // Messages for Go, malloc'd.
 char *fz_ui_error(NSString *what);
 char *fz_ui_exception(NSException *e);
 
 // The body of every entry point: no exception and no autoreleased object leaves it.
-#define FZ_UI_TRY  @autoreleasepool { @try {
+#define FZ_UI_TRY @autoreleasepool { @try {
 #define FZ_UI_CATCH } @catch (NSException *e) { return fz_ui_exception(e); } } return NULL;
+// The body of an entry point or callback with nobody to tell.
+#define FZ_UI_QUIET } @catch (NSException *e) { NSLog(@"fazai: %@: %@", e.name, e.reason); } }
+
+// AppKit objects are only touched on the main thread.
+#define FZ_UI_MAIN if (!NSThread.isMainThread) return fz_ui_error(@"not on the main thread");
+
+// Milliseconds since startup, on the clock events are stamped with.
+uint64_t fz_ui_millis(NSTimeInterval stamp);
+// Whether this process made the event: fazai's own injected input.
+int fz_ui_own_event(CGEventRef event);
+// Desktop points (origin at the main display's top left, y down) to AppKit's and back.
+NSRect fz_ui_flip(double x, double y, double w, double h);
+
+// Go, called on the main thread.
+extern void fz_ui_go_wake(void);
+extern void fz_ui_go_timer(void);
+extern void fz_ui_go_screens(void);
+extern void fz_ui_go_quit(void);
+extern void fz_ui_go_pointer(uint64_t panel, int kind, double x, double y, double wheel, uint64_t at, int own);
 
 #endif

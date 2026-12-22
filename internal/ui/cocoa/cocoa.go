@@ -5,15 +5,66 @@
 // What is shown, when, and what a click means lives in internal/ui/winhud, where it is tested
 // without AppKit.
 //
-// Everything but text, images, Signal, Stop, Uptime and Windows belongs to the process's main
-// thread: call it there, before Run or from inside a Handler method. Those exceptions work from
-// any goroutine. Failures come back as errors, never as Objective-C exceptions.
+// Everything but text, images, Signal, Uptime and Windows belongs to the process's main thread:
+// call it there, before Run or from inside a callback. Importing this package keeps main.main on
+// that thread. Failures come back as errors, never as Objective-C exceptions.
 package cocoa
 
 import "errors"
 
 // ErrUnavailable is returned by every call in a build without cgo.
 var ErrUnavailable = errors.New("cocoa: this build has no native macOS support (cgo is off)")
+
+// Handler is what the application calls, on the main thread. A menu or a window being dragged
+// runs a loop of its own inside Run, and these come during it too.
+type Handler struct {
+	Wake    func() // after Signal
+	Timer   func() // the deadline of SetTimer came
+	Screens func() // displays, their scale or their usable area changed
+	Quit    func() // the system or another app asks fazai to quit
+}
+
+// Rect is a rectangle in points.
+type Rect struct{ X, Y, W, H float64 }
+
+// Insets are lengths in from each edge, in points.
+type Insets struct{ Top, Left, Bottom, Right float64 }
+
+// Screen is one display. Its rectangles are AppKit's: y up from the main display's bottom edge.
+type Screen struct {
+	Name    string
+	Frame   Rect
+	Visible Rect    // without the menu bar and the Dock
+	Safe    Insets  // what the camera housing covers
+	Scale   float64 // pixels a point
+	FPS     int     // the highest refresh rate, 0 when unknown
+}
+
+// StatusLevel is the level of menu bar items (NSStatusWindowLevel); the HUD's panels are above it.
+const StatusLevel = 25
+
+// Window is one of this process's windows on screen.
+type Window struct{ Number, Level int }
+
+// PointerKind is what the mouse did on a panel.
+type PointerKind uint8
+
+const (
+	PointerMove PointerKind = iota
+	PointerDown
+	PointerUp
+	PointerLeave
+	PointerWheel
+)
+
+// Pointer is one mouse event on a panel.
+type Pointer struct {
+	Kind  PointerKind
+	X, Y  float64 // points from the panel's top left
+	Wheel float64 // steps of a notched wheel, positive towards earlier content
+	At    uint64  // Uptime when it happened
+	Own   bool    // fazai injected it
+}
 
 // FontSpec asks for the system font. Size is in points and Weight on the CSS scale.
 type FontSpec struct {
