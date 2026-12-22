@@ -1,7 +1,6 @@
 package winhud
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -21,15 +20,11 @@ const (
 	promptDown   = 0.2
 )
 
-var (
-	errPromptTakesInput = errors.New("winhud: the prompt cannot let input through")
-	errPromptKeepsKeys  = errors.New("winhud: the prompt still has the keyboard")
-)
-
 // promptOps is a cocoa.Prompt.
 type promptOps interface {
-	Show(at cocoa.Rect) (visible bool, number int, err error)
+	Show(at cocoa.Rect, key bool) (visible bool, number int, err error)
 	Hide() (visible, key bool, err error)
+	Key() bool
 	Clear() error
 	Close()
 }
@@ -45,14 +40,15 @@ type macPrompt struct {
 	ctl core.Controller
 	p   promptOps
 	ref *surfaceRef
+	win *macWindow
 	at  cocoa.Rect
-	num int
 	up  bool // the user wants it on screen; a guard may hide it meanwhile
 }
 
 func newMacPrompt(h *HUD, ctl core.Controller) *macPrompt { return &macPrompt{h: h, ctl: ctl} }
 
-func (m *macPrompt) isOpen() bool { return m.up }
+// isOpen reports the prompt up with the keyboard: one without it is there to be brought back.
+func (m *macPrompt) isOpen() bool { return m.up && m.p.Key() }
 
 // open shows the prompt unless a turn runs: a request sent then would be lost. Opening it again
 // brings the keyboard back to it.
@@ -76,14 +72,8 @@ func (m *macPrompt) show() error {
 			return err
 		}
 	}
-	if m.up {
-		// Hidden first, so that showing it is a change and takes the keyboard anew.
-		if err := m.ref.setIntended(false); err != nil {
-			return err
-		}
-	}
 	m.at, m.up = at, true
-	return m.ref.setIntended(true)
+	return m.win.bringUp(m.ref)
 }
 
 // place is where the prompt goes on the display the capsule hangs on.
@@ -118,9 +108,13 @@ func (m *macPrompt) make() error {
 		return fmt.Errorf("winhud: %w", err)
 	}
 	m.p = p
-	if m.ref, err = m.h.ov.register(roleWindow, m); err != nil {
+	m.win = &macWindow{
+		name: "prompt", everywhere: true, shown: m.h.plat.shown, hide: p.Hide, isKey: p.Key,
+		show: func(key bool) (bool, int, error) { return p.Show(m.at, key) },
+	}
+	if m.ref, err = m.h.ov.register(roleWindow, m.win); err != nil {
 		p.Close()
-		m.p, m.ref = nil, nil
+		m.p, m.ref, m.win = nil, nil, nil
 		return err
 	}
 	return nil
@@ -176,63 +170,8 @@ func (m *macPrompt) free() {
 	if err := m.ref.unregister(); err != nil {
 		slog.Debug("winhud: unregister the prompt", "err", err)
 	}
-	if err := m.destroy(); err != nil {
-		slog.Debug("winhud: free the prompt", "err", err)
-	}
-	m.p = nil
-}
-
-var _ surfaceOps = (*macPrompt)(nil)
-
-func (m *macPrompt) handle() uintptr { return uintptr(max(m.num, 0)) }
-
-// setVisible shows the prompt with the keyboard, or hides it and checks it gave the keyboard up.
-func (m *macPrompt) setVisible(on bool) error {
-	shown := m.h.plat.shown
-	if !on {
-		shown.meant(m.num, false, true)
-		visible, key, err := m.p.Hide()
-		switch {
-		case err != nil:
-			return err
-		case visible:
-			return errors.New("winhud: the prompt did not hide")
-		case key:
-			return errPromptKeepsKeys
-		}
-		return nil
-	}
-	visible, number, err := m.p.Show(m.at)
-	if number > 0 {
-		m.num = number
-	}
-	switch {
-	case err != nil:
-		return err
-	case !visible || number <= 0:
-		return errors.New("winhud: the prompt did not show")
-	}
-	shown.meant(number, true, true)
-	return nil
-}
-
-// setPassThrough always refuses: without the mouse it would still have the keyboard, so a guard
-// has to hide it.
-func (m *macPrompt) setPassThrough(on bool) error {
-	if on {
-		return errPromptTakesInput
-	}
-	return nil
-}
-
-func (m *macPrompt) present(*canvas, int, int) error {
-	return errors.New("winhud: the prompt draws itself")
-}
-
-func (m *macPrompt) destroy() error {
-	m.h.plat.shown.meant(m.num, false, true)
 	m.p.Close()
-	return nil
+	m.p = nil
 }
 
 func promptLook() cocoa.PromptLook {

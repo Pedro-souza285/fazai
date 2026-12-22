@@ -31,6 +31,7 @@ type fakeMac struct {
 	panels   []*fakePanel
 	status   *fakeStatus
 	prompts  []*fakePrompt
+	forms    []*fakeForm
 	keys     map[cocoa.Key]*fakeHotKey
 
 	mu      sync.Mutex
@@ -338,9 +339,11 @@ func (m *fakeMac) newPrompt(l cocoa.PromptLook, ev cocoa.PromptEvents) (promptOp
 	return p, nil
 }
 
-func (p *fakePrompt) Show(at cocoa.Rect) (bool, int, error) {
+func (p *fakePrompt) Key() bool { return p.key }
+
+func (p *fakePrompt) Show(at cocoa.Rect, key bool) (bool, int, error) {
 	p.m.order(p.number, cocoa.StatusLevel+2, true)
-	p.visible, p.key, p.at = true, true, at
+	p.visible, p.key, p.at = true, p.key || key, at
 	p.shows++
 	return true, p.number, nil
 }
@@ -372,6 +375,108 @@ func (p *fakePrompt) types(s string, in cocoa.Input) bool {
 		p.text += s
 	}
 	return true
+}
+
+// fakeForm is the settings window as AppKit keeps it.
+type fakeForm struct {
+	m                    *fakeMac
+	ev                   cocoa.FormEvents
+	number               int
+	visible, key, closed bool
+	keeps                bool
+	ctls                 map[int]cocoa.Control
+	states               map[int]cocoa.ControlState
+	at                   map[int]cocoa.Rect
+	rows                 []string
+	selected             int
+	focus                int
+	shows, keyed         int
+	w, h                 float64
+}
+
+func (m *fakeMac) newForm(title string, w, h, minW, minH float64, ev cocoa.FormEvents) (formOps, error) {
+	f := &fakeForm{
+		m: m, ev: ev, number: m.number(), w: w, h: h, selected: -1,
+		ctls: map[int]cocoa.Control{}, states: map[int]cocoa.ControlState{}, at: map[int]cocoa.Rect{},
+	}
+	m.forms = append(m.forms, f)
+	return f, nil
+}
+
+func (f *fakeForm) Add(c cocoa.Control) error {
+	if _, dup := f.ctls[c.ID]; dup || c.ID == 0 {
+		return errors.New("a control twice")
+	}
+	f.ctls[c.ID] = c
+	f.states[c.ID] = cocoa.ControlState{Text: c.Text}
+	return nil
+}
+
+func (f *fakeForm) Set(id int, s cocoa.ControlState) error {
+	if _, ok := f.ctls[id]; !ok {
+		return errors.New("no such control")
+	}
+	if !s.SetText {
+		s.Text = f.states[id].Text
+	}
+	f.states[id] = s
+	return nil
+}
+
+func (f *fakeForm) SetRows(_ int, rows []string, selected int) error {
+	if rows != nil {
+		f.rows = rows
+	}
+	f.selected = selected
+	return nil
+}
+
+func (f *fakeForm) Place(id int, r cocoa.Rect) error     { f.at[id] = r; return nil }
+func (f *fakeForm) SetBody(top, content float64) error   { return nil }
+func (f *fakeForm) Size() (float64, float64)             { return f.w, f.h }
+func (f *fakeForm) TextWidth(id int) float64             { return 7 * float64(len(f.states[id].Text)) }
+func (f *fakeForm) TextHeight(id int, w float64) float64 { return 16 }
+func (f *fakeForm) Metrics() (float64, float64)          { return 16, 22 }
+func (f *fakeForm) Focus(id int)                         { f.focus = id }
+func (f *fakeForm) Key() bool                            { return f.key }
+func (f *fakeForm) Close()                               { f.Hide(); f.closed = true }
+
+func (f *fakeForm) Show(key, center bool) (bool, int, error) {
+	f.m.order(f.number, 0, true)
+	f.visible, f.key = true, f.key || key
+	f.shows++
+	if key {
+		f.keyed++
+		f.ev.Keyed()
+	}
+	return true, f.number, nil
+}
+
+func (f *fakeForm) Hide() (bool, bool, error) {
+	if f.visible {
+		f.m.order(f.number, 0, false)
+	}
+	f.visible, f.key = false, f.keeps
+	return false, f.keeps, nil
+}
+
+// use clicks an enabled control the way AppKit does: the control changes, then it reports.
+func (f *fakeForm) use(id ctlID, by cocoa.Action) bool {
+	s, c := f.states[int(id)], f.ctls[int(id)]
+	if s.Hidden || s.Disabled || c.ID == 0 {
+		return false
+	}
+	s.On = c.Kind == cocoa.ControlRadio || (c.Kind == cocoa.ControlCheck && !s.On)
+	f.states[int(id)] = s
+	f.ev.Click(int(id), s.On, by)
+	return true
+}
+
+func (f *fakeForm) types(id ctlID, text string, by cocoa.Action) {
+	s := f.states[int(id)]
+	s.Text = text
+	f.states[int(id)] = s
+	f.ev.Edit(int(id), text, by)
 }
 
 // macRig runs a HUD on a fakeMac.

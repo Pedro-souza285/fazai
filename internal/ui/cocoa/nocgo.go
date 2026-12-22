@@ -64,7 +64,29 @@ func SystemHas(Key) bool                                 { return false }
 type Prompt struct{}
 
 func NewPrompt(PromptLook, PromptEvents) (*Prompt, error) { return nil, ErrUnavailable }
-func (*Prompt) Show(Rect) (bool, int, error)              { return false, 0, ErrUnavailable }
+func (*Prompt) Show(Rect, bool) (bool, int, error)        { return false, 0, ErrUnavailable }
 func (*Prompt) Hide() (bool, bool, error)                 { return false, false, ErrUnavailable }
 func (*Prompt) Clear() error                              { return ErrUnavailable }
 func (*Prompt) Close()                                    {}
+
+// Form is never made in this build.
+type Form struct{}
+
+func NewForm(string, float64, float64, float64, float64, FormEvents) (*Form, error) {
+	return nil, ErrUnavailable
+}
+func (*Form) Add(Control) error                  { return ErrUnavailable }
+func (*Form) Set(int, ControlState) error        { return ErrUnavailable }
+func (*Form) SetRows(int, []string, int) error   { return ErrUnavailable }
+func (*Form) Place(int, Rect) error              { return ErrUnavailable }
+func (*Form) SetBody(float64, float64) error     { return ErrUnavailable }
+func (*Form) Size() (float64, float64)           { return 0, 0 }
+func (*Form) TextWidth(int) float64              { return 0 }
+func (*Form) TextHeight(int, float64) float64    { return 0 }
+func (*Form) Metrics() (float64, float64)        { return 0, 0 }
+func (*Form) Focus(int)                          {}
+func (*Form) Show(bool, bool) (bool, int, error) { return false, 0, ErrUnavailable }
+func (*Form) Hide() (bool, bool, error)          { return false, false, ErrUnavailable }
+func (*Form) Close()                             {}
+func (*Prompt) Key() bool                        { return false }
+func (*Form) Key() bool                          { return false }

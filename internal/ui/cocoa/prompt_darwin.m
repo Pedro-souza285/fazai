@@ -113,15 +113,15 @@ char *fz_ui_prompt_new(uint64_t id, const char *placeholder, const char *name, f
 	FZ_UI_CATCH
 }
 
-char *fz_ui_prompt_show(void *prompt, double x, double y, double w, double h, int *visible, int *number) {
+char *fz_ui_prompt_show(void *prompt, double x, double y, double w, double h, int key, int *visible, int *number) {
 	FZ_UI_TRY
 		FZ_UI_MAIN
 		FZUIPrompt *p = (__bridge FZUIPrompt *)prompt;
 		[p setFrame:fz_ui_flip(x, y, w, h) display:NO];
 		[p place:NSMakeSize(w, h)];
-		[p makeKeyAndOrderFront:nil];
+		if (key) [p makeKeyAndOrderFront:nil];
 		[p orderFrontRegardless]; // fazai is not the active app
-		[p makeFirstResponder:p.field];
+		if (key) [p makeFirstResponder:p.field];
 		[CATransaction flush];
 		*visible = p.visible;
 		*number = (int)p.windowNumber;
@@ -141,6 +141,8 @@ char *fz_ui_prompt_hide(void *prompt, int *visible, int *key) {
 		*key = p.keyWindow;
 	FZ_UI_CATCH
 }
+
+int fz_ui_prompt_is_key(void *prompt) { return ((__bridge FZUIPrompt *)prompt).keyWindow; }
 
 char *fz_ui_prompt_clear(void *prompt) {
 	FZ_UI_TRY

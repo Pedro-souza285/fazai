@@ -126,6 +126,57 @@ type PromptLook struct {
 	Name                       string // for assistive technology
 }
 
+// ControlKind is a native control of a form.
+type ControlKind int
+
+const (
+	ControlText ControlKind = iota
+	ControlHeading
+	ControlButton
+	ControlRadio
+	ControlCheck
+	ControlEdit
+	ControlList
+	ControlMessage // read-only text that scrolls when it is long
+)
+
+// Control is one control of a form.
+type Control struct {
+	ID    int // not 0
+	Kind  ControlKind
+	Text  string
+	Name  string // for assistive technology, where Text doesn't say it
+	Body  bool   // in the part that scrolls
+	Muted bool
+	Group int // tells radio groups apart, 0 to 7
+}
+
+// ControlState is what a control shows. Text applies only with SetText.
+type ControlState struct {
+	Text                          string
+	SetText, Hidden, Disabled, On bool
+}
+
+// Action is the input behind something done in a form. Real is a click or a key of the last
+// second in that window; without it, assistive technology did it, or a program through it.
+type Action struct {
+	Real bool
+	Input
+}
+
+// FormEvents is what a form asks and tells, on the main thread. Tracking a click bypasses Allow,
+// so every action carries the input behind it.
+type FormEvents struct {
+	Allow   func(Input) bool // whether to handle an event; one refused is dropped unseen
+	Click   func(id int, on bool, by Action)
+	Edit    func(id int, text string, by Action)
+	Pick    func(id, row int, by Action)         // row is -1 for none
+	Key     func(id int, escape bool, by Action) // Return in a field, or Esc; id 0 is none
+	Resized func()
+	Close   func() // the close button: the form stays until it is hidden
+	Keyed   func() // it got the keyboard
+}
+
 // FontSpec asks for the system font. Size is in points and Weight on the CSS scale.
 type FontSpec struct {
 	Size   float64

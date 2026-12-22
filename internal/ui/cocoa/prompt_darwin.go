@@ -49,14 +49,14 @@ func NewPrompt(l PromptLook, ev PromptEvents) (*Prompt, error) {
 	return p, nil
 }
 
-// Show puts the prompt at a rectangle in desktop points and gives it the keyboard. It reports
-// what AppKit then has.
-func (p *Prompt) Show(at Rect) (visible bool, number int, err error) {
+// Show puts the prompt at a rectangle in desktop points, with the keyboard when key is set, and
+// reports what AppKit then has.
+func (p *Prompt) Show(at Rect, key bool) (visible bool, number int, err error) {
 	if p.ref == nil {
 		return false, 0, errPromptClosed
 	}
 	var v, n C.int
-	err = failure("show the prompt", C.fz_ui_prompt_show(p.ref, C.double(at.X), C.double(at.Y), C.double(at.W), C.double(at.H), &v, &n))
+	err = failure("show the prompt", C.fz_ui_prompt_show(p.ref, C.double(at.X), C.double(at.Y), C.double(at.W), C.double(at.H), flag(key), &v, &n))
 	return v != 0, int(n), err
 }
 
@@ -70,6 +70,9 @@ func (p *Prompt) Hide() (visible, key bool, err error) {
 	err = failure("hide the prompt", C.fz_ui_prompt_hide(p.ref, &v, &k))
 	return v != 0, k != 0, err
 }
+
+// Key reports whether it has the keyboard.
+func (p *Prompt) Key() bool { return p.ref != nil && C.fz_ui_prompt_is_key(p.ref) != 0 }
 
 // Clear drops the text.
 func (p *Prompt) Clear() error {

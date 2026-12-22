@@ -35,6 +35,7 @@ type HUD struct {
 	loop   *hudLoop
 	menu   *macTray // nil without a menu bar item
 	prompt *macPrompt
+	prefs  *macSettings
 	hotKey hotKeyOps // the shortcut that opens the prompt, nil when it is off or taken
 	busy   bool      // a pass runs: one that comes inside it waits for the next
 }
@@ -44,6 +45,9 @@ type Options struct {
 	// Shortcut opens the prompt from anywhere: a chord such as "ctrl+alt+space". "" is
 	// DefaultShortcut and NoShortcut takes none.
 	Shortcut string
+	// Permissions are shown in the settings window, which asks for one only when the user clicks
+	// its button.
+	Permissions []Permission
 }
 
 // New makes the HUD. It touches no AppKit: the overlay exists at once, so the core can hold it
@@ -83,13 +87,20 @@ func (h *HUD) Overlay() core.Overlay {
 	return h.ov
 }
 
-// Show opens the prompt for "hud", from any goroutine. Before Run it waits for the HUD.
+// Show opens the prompt for "hud" and the settings for "window" or "settings", from any
+// goroutine. Before Run it waits for the HUD.
 func (h *HUD) Show(what string) {
 	switch what {
 	case "hud":
 		h.later("open the prompt", func() {
 			if h.prompt != nil {
 				h.prompt.open()
+			}
+		})
+	case "window", "settings":
+		h.later("open the settings", func() {
+			if h.prefs != nil {
+				h.prefs.open()
 			}
 		})
 	default:
@@ -184,6 +195,9 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 			}
 		}
 		h.prompt.free()
+		if h.prefs != nil {
+			h.prefs.free()
+		}
 		if h.menu != nil {
 			h.menu.close()
 			// Last, once nothing else needs the main thread: joins a settings save in flight.
@@ -233,6 +247,7 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	if err := l.start(st); err != nil {
 		return err
 	}
+	h.prefs = newMacSettings(h, ctl, st)
 	h.startMenu(ctl, st)
 	h.startShortcut()
 	pump := &eventPump{post: h.q.post, apply: h.apply, fail: fail, ended: func() {
@@ -275,6 +290,7 @@ func (h *HUD) startMenu(ctl core.Controller, st core.Status) {
 func (h *HUD) apply(ev core.Event) {
 	h.loop.apply(ev)
 	h.prompt.follow(ev)
+	h.prefs.follow(ev)
 }
 
 // overlayLink adapts the overlay's registration to the loop's view of it.

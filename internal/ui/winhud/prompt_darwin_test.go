@@ -107,9 +107,11 @@ func TestMacPromptIsTheUsers(t *testing.T) {
 			t.Error("a secondary click may open a menu")
 		}
 	})
-	for name, guard := range map[string]func(context.Context, func() error) error{
-		"capture": r.h.Overlay().HideForCapture, "pointer": r.h.Overlay().PassThrough,
-	} {
+	for _, name := range []string{"capture", "pointer"} {
+		guard := r.h.Overlay().HideForCapture
+		if name == "pointer" {
+			guard = r.h.Overlay().PassThrough
+		}
 		err := guard(context.Background(), func() error {
 			r.main(func() {
 				if p.visible || p.key {
@@ -125,13 +127,16 @@ func TestMacPromptIsTheUsers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		r.until("the prompt back", func() bool { return p.visible })
+		r.until("the prompt back", func() bool { return p.visible && p.key == (name == "capture") })
 	}
 	r.main(func() {
 		if p.ev.Allow(cocoa.Input{At: before}) {
 			t.Error("a key from before the guards got in")
 		}
 	})
+	// A pointer guard left the keyboard with the app in front; the shortcut brings it back.
+	r.press(testShortcut, false)
+	r.until("the keyboard back", func() bool { return p.visible && p.key })
 	if !r.typed("oi", false) || p.text != "oi" {
 		t.Error("the user can't type after the guards")
 	}

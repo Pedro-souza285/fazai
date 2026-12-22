@@ -39,6 +39,17 @@ extern int fz_ui_go_input(uint64_t window, int secondary, uint64_t at, int own);
 // The prompt was sent with text, or left when NULL.
 extern void fz_ui_go_prompt(uint64_t prompt, char *text);
 
+// The input behind an action in a form: real is a recent click or key in its own window.
+typedef struct {
+	int real, own;
+	uint64_t at;
+} fz_ui_cause;
+extern void fz_ui_go_form_click(uint64_t form, int ctl, int on, fz_ui_cause from);
+extern void fz_ui_go_form_edit(uint64_t form, int ctl, char *text, fz_ui_cause from);
+extern void fz_ui_go_form_pick(uint64_t form, int ctl, int row, fz_ui_cause from);
+extern void fz_ui_go_form_key(uint64_t form, int ctl, int escape, fz_ui_cause from);
+extern void fz_ui_go_form_tell(uint64_t form, int what);
+
 // For a window that takes the keyboard: whether to drop an event before AppKit sees it, and
 // whether a key was one of the usual editing shortcuts, now done.
 BOOL fz_ui_drops(uint64_t window, NSEvent *e);
