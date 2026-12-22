@@ -8,7 +8,6 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
 
-	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/copybook"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
@@ -194,22 +193,6 @@ func (r *modelPickerRow) set(title, meta, hint string) {
 		r.meta.SetText(meta)
 	}
 	describe(r.btn, copybook.SettingsModelLabel(title, r.id), hint)
-}
-
-// modelRowDisplay is one returned model's visible title, meta line and accessible
-// description. The meta line always carries the exact ID; the default model is marked
-// without hiding what ID will be saved.
-func modelRowDisplay(m core.ModelInfo) (title, meta, hint string) {
-	title = m.Name
-	if title == "" {
-		title = m.ID
-	}
-	meta = m.ID
-	if m.Default {
-		meta = copybook.SettingsModelDefaultMeta(m.ID)
-		hint = copybook.Text(copybook.SettingsModelAgentDefault)
-	}
-	return title, meta, hint
 }
 
 // onSearch reindexes the cached catalog once and starts paging over the new matches. It is

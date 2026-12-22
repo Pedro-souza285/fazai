@@ -46,6 +46,7 @@ fazai has no global shortcut for talking or typing. Use a tool of your choice to
 | `fazai ctl talk start`, `stop`, `cancel` | Separate actions for hold-to-talk bindings. |
 | `fazai ctl ask <text>` | Sends a typed request. |
 | `fazai ctl cancel`, `resume`, `new` | Ends the turn, continues after a pause, or starts a new conversation. |
+| `fazai ctl show` | Opens the [settings window](#the-settings-window). |
 | `fazai ctl status` | Prints the state, any pending approval and the setup checks as JSON. |
 | `fazai ctl approve`, `deny` | Answers the pending approval. Read `pending` in `fazai ctl status` first, since these commands don't show the question. |
 | `fazai doctor` | Checks the setup. |
@@ -87,6 +88,7 @@ The notification area icon opens a menu with these entries.
 |---|---|
 | **Talk** or **Stop listening** | Starts dictation, or stops and sends. |
 | **New conversation** | Starts fresh. |
+| **Open fazai** | Opens the [settings window](#the-settings-window). |
 | **Yolo mode** | Turns approvals off or back on. A check mark shows that it is on. |
 | **Pause** or **Resume** | Pauses a running turn or continues it. |
 | **Quit** | Stops fazai. |
@@ -110,20 +112,29 @@ You can turn it off at any time.
 
 The tray entry and `fazai ctl yolo on|off|toggle` change the same setting. Turning it off always returns to **Important steps**, including when you had chosen **Every change** before. While takeover detection works, taking over still pauses and Esc still cancels.
 
+## The settings window
+
+**Open fazai** in the tray menu, `fazai ctl show` and `fazai ctl show settings` open it. Opening it again brings the same window forward. It has the fields of the Linux Settings page: agent, model, effort, approvals, takeover detection, follow-up window, language hint, markers and HUD position. Nothing is written until you press **Save**, or Enter in the language or follow-up field. **Discard changes** drops your draft. Closing the window, or pressing Esc, keeps the draft until fazai quits. Esc in a search you have typed clears the search first.
+
+Use Tab, the arrow keys and the Alt shortcuts to move around. The list of models scrolls, and **Search models** filters it by name or ID. The window uses the light system colours; it has no dark theme.
+
+The agent can't use this window. It is left out of screenshots and of the window list, so the window and element tools can't reach it. While fazai clicks or types, the window is hidden, and it ignores input until that ends. When it comes back it doesn't take the keyboard focus, so it may be behind the window the agent was working in. It has no right-click menus.
+
 ## Differences from Linux
 
-The GTK window is part of the Linux build only. On Windows you do these things another way.
+The GTK window is part of the Linux build only. Windows has a native [settings window](#the-settings-window) instead of its Settings page, and you do the other things another way.
 
 | on Linux | on Windows |
 |---|---|
 | Text field in the capsule | `fazai ctl ask <text>` |
-| Settings page | Edit `settings.json` |
+| Settings page in the main window | The settings window, without the link to Setup. The model list scrolls instead of using pages |
 | Conversations page | History files on disk |
 | Setup page | `fazai doctor` |
-| **Type a request** and **Open fazai** in the tray | Left out of the menu |
+| **Type a request** in the tray | Left out of the menu |
+| **Open fazai** in the tray | Opens the settings window |
 | Enter and Esc in the capsule | The capsule's buttons, and Esc through takeover detection |
 
-`fazai ctl show` has nothing to open on Windows.
+`fazai ctl show` and `fazai ctl show window` (or `settings`) open the settings window. `fazai ctl show hud` does nothing, since the capsule has no text field.
 
 ### What replaces what
 
@@ -148,7 +159,7 @@ The GTK window is part of the Linux build only. On Windows you do these things a
 | Hex's connection file, which fazai only reads | `%APPDATA%\hex\local-api.json` |
 | Temporary agent folders | `%LOCALAPPDATA%\fazai\private\` |
 
-Quit fazai before you edit `settings.json`. Create the file if it isn't there yet, and save it as UTF-8 without a byte order mark. Fields you leave out keep their defaults. [Settings](./settings.md#where-things-are-kept) describes the fields, which are `agent`, `model`, `effort`, `approvals`, `need_takeover`, `continue_within`, `language`, `show_overlay` and `hud_edge`.
+Change settings in the [settings window](#the-settings-window). To edit the file by hand, quit fazai before you edit `settings.json`. Create the file if it isn't there yet, and save it as UTF-8 without a byte order mark. Fields you leave out keep their defaults. [Settings](./settings.md#where-things-are-kept) describes the fields, which are `agent`, `model`, `effort`, `approvals`, `need_takeover`, `continue_within`, `language`, `show_overlay` and `hud_edge`.
 
 ```json
 {

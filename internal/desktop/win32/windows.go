@@ -17,6 +17,10 @@ const (
 	focusPollDelay = 15 * time.Millisecond
 )
 
+// SettingsWindowClass is the window class of fazai's settings window. No agent tool may list,
+// focus or read it: the agent must not change its own permissions.
+const SettingsWindowClass = "fazai.settings"
+
 // windowInfo is what Windows reports about one top-level window. The cheap fields decide whether
 // the window is listed; the rest are filled only for listed windows.
 type windowInfo struct {
@@ -26,6 +30,7 @@ type windowInfo struct {
 	toolWindow, noActivate, appWindow bool
 	title                             string
 	minimized                         bool
+	own                               bool // fazai's settings window, of this or another fazai
 	pid                               uint32
 	appID, output                     string
 	bounds                            desktop.Rect // empty when minimized or unknown
@@ -46,11 +51,11 @@ type windowSystem interface {
 	focusedOutput() (string, error)
 }
 
-// switchable is the Alt+Tab rule: visible, not cloaked (other virtual desktops, suspended Store
+// switchable is the Alt+Tab rule, less fazai's own settings window: visible, not cloaked (other virtual desktops, suspended Store
 // apps), titled, not the desktop itself, and either forced onto the taskbar (WS_EX_APPWINDOW) or
 // an unowned window that is neither a tool window nor one that refuses activation.
 func switchable(w windowInfo) bool {
-	if !w.visible || w.cloaked || w.shell || w.title == "" {
+	if !w.visible || w.cloaked || w.shell || w.own || w.title == "" {
 		return false
 	}
 	return w.appWindow || (!w.owned && !w.toolWindow && !w.noActivate)

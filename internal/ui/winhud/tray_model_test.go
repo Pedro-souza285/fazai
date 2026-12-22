@@ -173,6 +173,7 @@ func newTrayRig(t testing.TB, state core.State, approvals core.ApprovalMode) *tr
 	m, err := newTrayModel(trayModelDeps{
 		Ctl: r.ctl, Quit: func() { r.ctl.record("quit") }, Gate: r.gate.read,
 		Refused: func(err error) { r.refused <- err },
+		Open:    func() { r.ctl.record("open-window") },
 	}, core.Status{State: state, Settings: s})
 	if err != nil {
 		t.Fatalf("newTrayModel: %v", err)
@@ -230,12 +231,14 @@ var trayStates = []core.State{
 }
 
 func TestTrayModelNeedsItsDependencies(t *testing.T) {
-	full := trayModelDeps{Ctl: fake.New(), Quit: func() {}, Gate: (&trayGate{}).read, Refused: func(error) {}}
+	full := trayModelDeps{Ctl: fake.New(), Quit: func() {}, Gate: (&trayGate{}).read, Refused: func(error) {},
+		Open: func() {}}
 	for name, drop := range map[string]func(*trayModelDeps){
 		"controller": func(d *trayModelDeps) { d.Ctl = nil },
 		"quit":       func(d *trayModelDeps) { d.Quit = nil },
 		"gate":       func(d *trayModelDeps) { d.Gate = nil },
 		"refused":    func(d *trayModelDeps) { d.Refused = nil },
+		"open":       func(d *trayModelDeps) { d.Open = nil },
 	} {
 		d := full
 		drop(&d)
@@ -245,8 +248,8 @@ func TestTrayModelNeedsItsDependencies(t *testing.T) {
 	}
 }
 
-func TestTrayMenuIsTheLinuxMenuWithoutGTKEntries(t *testing.T) {
-	order := []tray.Action{tray.Talk, tray.NewConversation, tray.ToggleYolo, tray.PauseResume, tray.Quit}
+func TestTrayMenuIsTheLinuxMenuWithoutTheTextEntry(t *testing.T) {
+	order := []tray.Action{tray.Talk, tray.NewConversation, tray.Open, tray.ToggleYolo, tray.PauseResume, tray.Quit}
 	for _, state := range trayStates {
 		for _, mode := range []core.ApprovalMode{core.ApproveConsequential, core.ApproveEverything, core.ApproveNothing, core.ApproveYolo} {
 			r := newTrayRig(t, state, mode)
@@ -283,7 +286,7 @@ func TestTrayEveryActionInEveryState(t *testing.T) {
 			uint32(tray.PauseResume):     pause[state],
 			uint32(tray.Quit):            "quit",
 			uint32(tray.TypeRequest):     "",
-			uint32(tray.Open):            "",
+			uint32(tray.Open):            "open-window",
 			0:                            "",
 			99:                           "",
 			1<<32 - 1:                    "",

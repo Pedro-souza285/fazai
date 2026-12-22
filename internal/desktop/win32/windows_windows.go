@@ -197,6 +197,14 @@ func cheapInfo(h uintptr) (windowInfo, error) {
 	iconic, _ := call(procIsIconic, h)
 	in.minimized = iconic != 0
 	in.title = windowText(h)
+	// A class that cannot be read fails the window, which keeps it unlisted rather than
+	// taking it for someone else's.
+	class := make([]uint16, 257) // a class name is at most 256 characters
+	n, err := windows.GetClassName(hw, &class[0], int32(len(class)))
+	if err != nil {
+		return windowInfo{}, fmt.Errorf("win32: read the class of window %#x: %w", h, err)
+	}
+	in.own = windows.UTF16ToString(class[:n]) == SettingsWindowClass
 	if !windows.IsWindow(hw) {
 		return windowInfo{}, errors.New("not a window")
 	}

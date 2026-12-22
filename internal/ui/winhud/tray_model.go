@@ -23,6 +23,8 @@ type trayModelDeps struct {
 	// runs on the save worker, which checks that the tray hasn't stopped just before calling it;
 	// a stop may still land during the call, and close joins it. It must not wait for close.
 	Refused func(error)
+	// Open shows the settings window. It only asks: it must not wait for it.
+	Open func()
 }
 
 // trayMenu is one opening of the menu: the items as the user sees them and the guard
@@ -55,8 +57,8 @@ type trayModel struct {
 
 // newTrayModel seeds the tray from st, which the caller read after subscribing to events.
 func newTrayModel(d trayModelDeps, st core.Status) (*trayModel, error) {
-	if d.Ctl == nil || d.Quit == nil || d.Gate == nil || d.Refused == nil {
-		return nil, errors.New("winhud: the tray needs a controller, a quit signal, a guard gate and a refusal callback")
+	if d.Ctl == nil || d.Quit == nil || d.Gate == nil || d.Refused == nil || d.Open == nil {
+		return nil, errors.New("winhud: the tray needs a controller, a quit signal, a guard gate, a refusal callback and a window to open")
 	}
 	return &trayModel{d: d, shown: traySnapshot(st.State, st.Settings)}, nil
 }
@@ -65,10 +67,10 @@ func traySnapshot(state core.State, s core.Settings) tray.Snapshot {
 	return tray.Snapshot{State: state, Yolo: s.Approvals == core.ApproveYolo}
 }
 
-// trayItems is the Linux menu without the entries that need the GTK text entry and window.
+// trayItems is the Linux menu without the entry that needs the GTK text entry.
 func trayItems(s tray.Snapshot) []tray.Item {
 	return slices.DeleteFunc(s.Items(), func(it tray.Item) bool {
-		return it.Action == tray.TypeRequest || it.Action == tray.Open
+		return it.Action == tray.TypeRequest
 	})
 }
 
@@ -177,6 +179,8 @@ func (m *trayModel) choose(menu trayMenu, id uint32) bool {
 		} else {
 			m.d.Ctl.Pause()
 		}
+	case tray.Open:
+		m.d.Open()
 	case tray.Quit:
 		m.d.Quit()
 	default:
