@@ -38,6 +38,8 @@ Without that step, run `.\bin\fazai.exe` from the checkout instead. To use `faza
 
 Being logged in to an agent is separate from being signed in to Windows, and fazai needs both. Sign in to Windows, start `fazai` from that desktop session and leave it running. It refuses to start as a Windows service, because a service has no desktop to see or click.
 
+Started from Explorer, a browser or a shortcut, fazai closes the console window Windows opens for it and writes its messages to a [log file](#settings-and-data). The window may flash while fazai starts. If the log can't be created, the window stays open, and closing it ends fazai. Started from a terminal, or with `--headless`, fazai keeps using that terminal. To stop fazai, choose **Quit** in the tray menu.
+
 fazai has no global shortcut for talking or typing. Use a tool of your choice to bind a key to one of these commands.
 
 | command | what it does |
@@ -156,6 +158,7 @@ The GTK window is part of the Linux build only. Windows has a native [settings w
 | Settings | `%APPDATA%\fazai\settings.json` |
 | Conversation history | `%LOCALAPPDATA%\fazai\history\` |
 | Daemon socket | `%LOCALAPPDATA%\fazai\run\fazai.sock` |
+| Messages, when fazai has no terminal | `%LOCALAPPDATA%\fazai\logs\fazai.log`, and `fazai.old.log` from the run before |
 | Hex's connection file, which fazai only reads | `%APPDATA%\hex\local-api.json` |
 | Temporary agent folders | `%LOCALAPPDATA%\fazai\private\` |
 

@@ -490,6 +490,7 @@ func defaultStartHex(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, hexPath, "start")
 	// Leave stdio nil (/dev/null) so a detached Hex daemon never holds open pipes.
 	cmd.WaitDelay = time.Second
+	hideStartWindow(cmd)
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
