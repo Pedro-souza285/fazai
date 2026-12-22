@@ -493,3 +493,25 @@ func (h *harness) status() map[string]any {
 	h.mustCall("ctl.status", nil, &st)
 	return st
 }
+
+// rearmingWatcher is a watcher that can renew its watch, as the Windows one does.
+type rearmingWatcher struct {
+	*fakeWatcher
+	rearms atomic.Int32
+}
+
+func (w *rearmingWatcher) Rearm() { w.rearms.Add(1) }
+
+func TestTurnStartRearmsTheWatcher(t *testing.T) {
+	var w *rearmingWatcher
+	h := newHarness(t, harnessOpts{script: replyScript("ok"), startUnhealthy: true, mod: func(d *coreDeps, _ string) {
+		w = &rearmingWatcher{fakeWatcher: d.Watcher.(*fakeWatcher)}
+		d.Watcher = w
+	}})
+	h.waitFor("takeover healthy", func() bool { return h.ctl.Status().Health.Takeover == "" })
+	if n := w.rearms.Load(); n != 0 {
+		t.Fatalf("%d rearms before any turn", n)
+	}
+	h.ctl.Submit("hello")
+	h.waitFor("a rearm as the turn starts", func() bool { return w.rearms.Load() == 1 })
+}

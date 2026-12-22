@@ -601,6 +601,9 @@ type fakeAPI struct {
 	failAt string // "keyboard", "mouse" or "pulse"
 	failUn string // uninstall/stop that fails
 	log    []string
+	held   map[uint32]bool // keys the system sees as down
+	gone   []uintptr       // handles passed to uninstall, in order
+	next   uintptr
 }
 
 func (f *fakeAPI) step(name string) (uintptr, error) {
@@ -608,7 +611,8 @@ func (f *fakeAPI) step(name string) (uintptr, error) {
 	if f.failAt == name {
 		return 0, errors.New(name + " refused")
 	}
-	return uintptr(len(f.log)), nil
+	f.next++ // distinct for the fake's whole life, as two live handles are
+	return f.next, nil
 }
 
 func (f *fakeAPI) installKeyboard() (uintptr, error) { return f.step("keyboard") }
@@ -623,8 +627,12 @@ func (f *fakeAPI) undo(name string) error {
 	return nil
 }
 
-func (f *fakeAPI) uninstall(name string, _ uintptr) error { return f.undo(name) }
-func (f *fakeAPI) stopPulse(uintptr) error                { return f.undo("pulse") }
+func (f *fakeAPI) uninstall(name string, h uintptr) error {
+	f.gone = append(f.gone, h)
+	return f.undo(name)
+}
+func (f *fakeAPI) stopPulse(uintptr) error { return f.undo("pulse") }
+func (f *fakeAPI) keyHeld(vk uint32) bool  { return f.held[vk] }
 
 func TestInstallHooksReleasesPartialSetup(t *testing.T) {
 	cases := []struct {
@@ -638,9 +646,9 @@ func TestInstallHooksReleasesPartialSetup(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.failAt, func(t *testing.T) {
 			api := &fakeAPI{failAt: c.failAt}
-			release, err := installHooks(api)
-			if err == nil || release != nil || !strings.Contains(err.Error(), c.failAt+" refused") {
-				t.Fatalf("release %v err %v", release != nil, err)
+			set, err := installHooks(api)
+			if err == nil || set != nil || !strings.Contains(err.Error(), c.failAt+" refused") {
+				t.Fatalf("set %v err %v", set != nil, err)
 			}
 			if got := strings.Join(api.log, " "); got != c.want {
 				t.Fatalf("calls %q, want %q", got, c.want)
@@ -651,11 +659,11 @@ func TestInstallHooksReleasesPartialSetup(t *testing.T) {
 
 func TestInstallHooksReleaseUndoesEverythingAndReportsFailures(t *testing.T) {
 	api := &fakeAPI{failUn: "mouse"}
-	release, err := installHooks(api)
+	set, err := installHooks(api)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = release()
+	err = set.release()
 	if err == nil || !strings.Contains(err.Error(), "mouse removal failed") {
 		t.Fatalf("release returned %v", err)
 	}
@@ -663,7 +671,7 @@ func TestInstallHooksReleaseUndoesEverythingAndReportsFailures(t *testing.T) {
 	if got := strings.Join(api.log, " "); got != want {
 		t.Fatalf("calls %q, want %q (a failed removal must not skip the rest)", got, want)
 	}
-	if err := release(); err != nil {
+	if err := set.release(); err != nil {
 		t.Fatalf("second release %v, want nothing left to undo", err)
 	}
 }
@@ -734,5 +742,358 @@ func TestRunHookThreadDeathReportsTheCauseOnce(t *testing.T) {
 	if !errors.Is(err, cause) || strings.Count(err.Error(), "invalid handle") != 1 {
 		t.Fatalf("run returned %q, want the cause exactly once", err)
 	}
+	requireReleased(t)
+}
+
+// armedSet installs the hooks on a fake and lets the loop see them once, then forgets the calls.
+func armedSet(t *testing.T, api *fakeAPI) (*hookSet, *hookSink, *fakeClock) {
+	t.Helper()
+	clk := newFakeClock()
+	sink := newHookSink(clk.now)
+	set, err := installHooks(api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set.tick(sink)
+	api.log = nil
+	return set, sink, clk
+}
+
+// idle lets d pass with the loop turning every hookPulse, as the pulse timer makes it.
+func idle(set *hookSet, sink *hookSink, clk *fakeClock, d time.Duration) {
+	for d > 0 {
+		step := min(d, hookPulse)
+		clk.advance(step)
+		set.tick(sink)
+		d -= step
+	}
+}
+
+func requireCalls(t *testing.T, api *fakeAPI, want string) {
+	t.Helper()
+	if got := strings.Join(api.log, " "); got != want {
+		t.Fatalf("calls %q, want %q", got, want)
+	}
+	api.log = nil
+}
+
+func TestHookSetRearmsWhenDueWithoutAGap(t *testing.T) {
+	api := &fakeAPI{}
+	set, sink, clk := armedSet(t, api)
+	kbd, mouse := set.keyboard, set.mouse
+
+	idle(set, sink, clk, hookRearm-time.Millisecond)
+	requireCalls(t, api, "")
+
+	clk.advance(time.Millisecond)
+	set.tick(sink)
+	// Each new hook is in before the one it replaces comes out.
+	requireCalls(t, api, "+keyboard -keyboard +mouse -mouse")
+	if len(api.gone) != 2 || api.gone[0] != kbd || api.gone[1] != mouse {
+		t.Fatalf("removed %v, want the old handles %d and %d", api.gone, kbd, mouse)
+	}
+	if set.keyboard == kbd || set.mouse == mouse {
+		t.Fatalf("handles %d %d were not replaced", set.keyboard, set.mouse)
+	}
+	set.tick(sink) // the interval starts again
+	requireCalls(t, api, "")
+
+	api.gone, kbd, mouse = nil, set.keyboard, set.mouse
+	if err := set.release(); err != nil {
+		t.Fatal(err)
+	}
+	requireCalls(t, api, "-pulse -mouse -keyboard")
+	if len(api.gone) != 2 || api.gone[0] != mouse || api.gone[1] != kbd {
+		t.Fatalf("shutdown removed %v, want the current handles %d and %d", api.gone, mouse, kbd)
+	}
+}
+
+// A loop that comes back late may have let a callback time out, so the hooks are replaced at once.
+func TestHookSetRearmsAfterALateLoop(t *testing.T) {
+	api := &fakeAPI{}
+	set, sink, clk := armedSet(t, api)
+	idle(set, sink, clk, time.Second)
+	requireCalls(t, api, "")
+	clk.advance(hookLate)
+	set.tick(sink)
+	requireCalls(t, api, "")
+	clk.advance(hookLate + time.Millisecond)
+	set.tick(sink)
+	requireCalls(t, api, "+keyboard -keyboard +mouse -mouse")
+	idle(set, sink, clk, hookRearm-time.Millisecond) // the period starts again
+	requireCalls(t, api, "")
+}
+
+// reusingAPI hands out a freed handle again, as Windows may for a hook it removed itself.
+type reusingAPI struct{ *fakeAPI }
+
+func (r reusingAPI) installKeyboard() (uintptr, error) {
+	r.log = append(r.log, "+keyboard")
+	return 1, nil
+}
+
+func TestHookSetKeepsANewHookThatReusedTheOldHandle(t *testing.T) {
+	api := reusingAPI{&fakeAPI{}}
+	set, err := installHooks(api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := newHookSink(newFakeClock().now)
+	api.log = nil
+	sink.rearm.Store(true)
+	set.tick(sink)
+	requireCalls(t, api.fakeAPI, "+keyboard +mouse -mouse")
+	if set.keyboard != 1 {
+		t.Fatalf("keyboard handle %d, want 1", set.keyboard)
+	}
+	if h := sink.health(); !h.OK() {
+		t.Fatalf("health %+v", h)
+	}
+}
+
+func TestHookSetRearmsOnRequest(t *testing.T) {
+	api := &fakeAPI{}
+	set, sink, _ := armedSet(t, api)
+	sink.rearm.Store(true)
+	set.tick(sink)
+	requireCalls(t, api, "+keyboard -keyboard +mouse -mouse")
+	set.tick(sink) // one request, one replacement
+	requireCalls(t, api, "")
+}
+
+// The message loop itself must renew the hooks, both on request and when due, and not once told to
+// quit.
+func TestHookPumpRearms(t *testing.T) {
+	const swap = "+keyboard -keyboard +mouse -mouse"
+	api := &fakeAPI{}
+	set, sink, clk := armedSet(t, api)
+	quit, n := false, 0
+	next := func() (bool, error) {
+		n++
+		switch n {
+		case 1:
+			sink.rearm.Store(true)
+		case 2:
+			requireCalls(t, api, swap)
+			clk.advance(hookRearm)
+		case 3:
+			requireCalls(t, api, swap)
+			sink.rearm.Store(true)
+			quit = true
+		default:
+			t.Fatal("the loop went on after quit")
+		}
+		return true, nil
+	}
+	if err := set.pump(sink, next, func() bool { return quit }); err != nil {
+		t.Fatal(err)
+	}
+	requireCalls(t, api, "")
+	select {
+	case <-sink.pulse:
+	default:
+		t.Fatal("the loop never signalled that it turns")
+	}
+
+	broken := errors.New("broken queue")
+	if err := set.pump(sink, func() (bool, error) { return false, broken }, func() bool { return false }); !errors.Is(err, broken) {
+		t.Fatalf("err = %v, want the queue's", err)
+	}
+}
+
+func TestHookSetKeepsTheOldHookWhenReplacingFails(t *testing.T) {
+	cases := []struct {
+		failAt            string
+		calls             string
+		keyboard, pointer bool
+	}{
+		{"keyboard", "+keyboard +mouse -mouse", false, true},
+		{"mouse", "+keyboard -keyboard +mouse", true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.failAt, func(t *testing.T) {
+			api := &fakeAPI{}
+			set, sink, clk := armedSet(t, api)
+			kept := map[string]*uintptr{"keyboard": &set.keyboard, "mouse": &set.mouse}[c.failAt]
+			old := *kept
+
+			api.failAt = c.failAt
+			clk.advance(hookRearm)
+			set.tick(sink)
+			requireCalls(t, api, c.calls)
+			if *kept != old {
+				t.Fatalf("handle %d, want the old %d kept", *kept, old)
+			}
+			h := sink.health()
+			if h.OK() || !h.Alive || h.Keyboard != c.keyboard || h.Pointer != c.pointer ||
+				!strings.Contains(h.Fault, c.failAt+" refused") {
+				t.Fatalf("health %+v", h)
+			}
+
+			// Retried sooner than the usual interval, then healthy again.
+			idle(set, sink, clk, hookRearmRetry-time.Millisecond)
+			requireCalls(t, api, "")
+			api.failAt = ""
+			clk.advance(time.Millisecond)
+			set.tick(sink)
+			requireCalls(t, api, "+keyboard -keyboard +mouse -mouse")
+			if h := sink.health(); !h.OK() {
+				t.Fatalf("health %+v after recovery", h)
+			}
+		})
+	}
+}
+
+// failingInstalls refuses every new hook while refuse is set.
+type failingInstalls struct {
+	*fakeAPI
+	refuse bool
+}
+
+func (f *failingInstalls) installKeyboard() (uintptr, error) {
+	if f.refuse {
+		return 0, errors.New("keyboard refused")
+	}
+	return f.fakeAPI.installKeyboard()
+}
+
+func (f *failingInstalls) installMouse() (uintptr, error) {
+	if f.refuse {
+		return 0, errors.New("mouse refused")
+	}
+	return f.fakeAPI.installMouse()
+}
+
+func TestHookSetKeepsBothOldHooksWhenNeitherCanBeReplaced(t *testing.T) {
+	api := &failingInstalls{fakeAPI: &fakeAPI{}}
+	set, err := installHooks(api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbd, mouse := set.keyboard, set.mouse
+	sink := newHookSink(newFakeClock().now)
+	api.log, api.refuse = nil, true
+	sink.rearm.Store(true)
+	set.tick(sink)
+	requireCalls(t, api.fakeAPI, "")
+	h := sink.health()
+	if h.Keyboard || h.Pointer || !strings.Contains(h.Fault, "keyboard refused") || !strings.Contains(h.Fault, "mouse refused") {
+		t.Fatalf("health %+v", h)
+	}
+	if err := set.release(); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.gone) != 2 || api.gone[0] != mouse || api.gone[1] != kbd {
+		t.Fatalf("shutdown removed %v, want the kept handles %d and %d", api.gone, mouse, kbd)
+	}
+}
+
+// Windows may have removed the old hook already, so failing to remove it is only logged: no
+// fault, no second try on a handle that may since have been reused.
+func TestHookSetForgetsAnOldHookItCannotRemove(t *testing.T) {
+	api := &fakeAPI{}
+	set, sink, clk := armedSet(t, api)
+	old := set.mouse
+	api.failUn = "mouse"
+	clk.advance(hookRearm)
+	set.tick(sink)
+	if h := sink.health(); !h.OK() {
+		t.Fatalf("health %+v, want healthy", h)
+	}
+	if set.mouse == old {
+		t.Fatal("the new mouse hook was not kept")
+	}
+	api.failUn, api.gone = "", nil
+	clk.advance(hookRearm)
+	set.tick(sink)
+	if err := set.release(); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range api.gone {
+		if h == old {
+			t.Fatalf("removed %v, which retries the forgotten handle %d", api.gone, old)
+		}
+	}
+}
+
+func TestHookRearmForgetsOnlyReleasedKeys(t *testing.T) {
+	const vkA = 0x41
+	api := &fakeAPI{held: map[uint32]bool{vkA: true}}
+	set, sink, clk := armedSet(t, api)
+	// Both go down; Escape's release is lost with the hook, while A stays physically held.
+	sink.key(wmKeyDown, vkA, 0)
+	sink.key(wmKeyDown, vkEscape, 0)
+	drain(sink)
+	sink.key(wmKeyDown, vkEscape, 0)
+	if got := drain(sink); len(got) != 0 {
+		t.Fatalf("events %v before the replacement, want the press taken for auto-repeat", got)
+	}
+	clk.advance(hookRearm)
+	set.tick(sink)
+	sink.key(wmKeyDown, vkA, 0) // auto-repeat of the held key
+	sink.key(wmKeyDown, vkEscape, 0)
+	if got := drain(sink); !sameKinds(got, []Kind{Escape}) {
+		t.Fatalf("events %v, want only the new Escape", got)
+	}
+}
+
+// While an old and a new hook are both in, the sink hears each message twice.
+func TestHookOverlapDuplicatesAreHarmless(t *testing.T) {
+	s := newHookSink(newFakeClock().now)
+	twice := func(fn func()) { fn(); fn() }
+	twice(func() { s.key(wmKeyDown, 0x41, 0) })
+	twice(func() { s.key(wmKeyUp, 0x41, llkhfUp) })
+	twice(func() { s.key(wmKeyDown, vkEscape, 0) })
+	twice(func() { s.mouse(wmMouseMove, 0) })
+	twice(func() { s.mouse(wmMouseWheel, 0) })
+	if got := drain(s); !sameKinds(got, []Kind{Key, Escape, Pointer, Wheel}) {
+		t.Fatalf("events %v", got)
+	}
+	// A click is the one that repeats: it asks an already paused turn to pause.
+	twice(func() { s.mouse(wmLButtonDown, 0) })
+	if got := drain(s); !sameKinds(got, []Kind{Click, Click}) {
+		t.Fatalf("events %v", got)
+	}
+}
+
+func TestRequestRearmReachesOnlyARunningWatcher(t *testing.T) {
+	requireReleased(t)
+	requestRearm() // nothing runs: nothing to do
+	sink := newHookSink(time.Now)
+	activeHooks.Store(sink)
+	defer activeHooks.Store(nil)
+	if sink.rearm.Load() {
+		t.Fatal("an earlier request reached a later watcher")
+	}
+	requestRearm()
+	if !sink.rearm.Load() {
+		t.Fatal("the request didn't reach the watcher")
+	}
+}
+
+func TestRunReportsAFailedReplacementAndRecovery(t *testing.T) {
+	sess := newFakeSession()
+	sess.readyc <- nil
+	b := newFakeBackend(sess)
+	var rep reports
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := startRun(testRunner(b, newFakeClock()), ctx, func(Event) {}, &rep)
+	sink := nextSink(t, b)
+	waitFor(t, "a healthy report", rep.anyHealthy)
+
+	last := func() Health { r := rep.snapshot(); return r[len(r)-1] }
+	sink.degraded.Store(&Health{Alive: true, Pointer: true, Fault: "takeover: reinstall keyboard hook: refused"})
+	waitFor(t, "the fault", func() bool { return !last().OK() && last().Fault != "" })
+	sink.degraded.Store(nil)
+	waitFor(t, "recovery", func() bool { return last().OK() })
+
+	select {
+	case r := <-ch:
+		t.Fatalf("run ended on a failed replacement: %v", r.err)
+	default:
+	}
+	cancel()
+	_ = waitRun(t, ch)
 	requireReleased(t)
 }

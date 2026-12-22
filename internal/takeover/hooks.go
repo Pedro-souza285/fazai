@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 )
@@ -50,6 +51,20 @@ const (
 	hookPulse = 100 * time.Millisecond
 	hookStall = time.Second
 	hookQueue = 256
+	// Windows removes a low-level hook whose callback once outlasted LowLevelHooksTimeout and
+	// says nothing, and no call tells whether a hook is still in. So the hooks are replaced
+	// every hookRearm, which bounds how long pause-on-touch and Esc can be dead in the middle of
+	// a turn (a turn also asks for it as it starts, see Runner.Rearm). A replacement is four cheap
+	// calls, so the bound is kept short; much shorter would only keep jumping ahead of other
+	// programs' hooks in the chain for little gain. A failed replacement is retried sooner.
+	hookRearm      = 5 * time.Second
+	hookRearmRetry = time.Second
+	// hookLate is a gap between two turns of the hook loop that a callback may have timed out in:
+	// the pulse timer turns it every hookPulse, so a longer gap means the thread was stuck (in a
+	// slow callback, or starved), which is what makes Windows drop a hook. The hooks are then
+	// replaced at once rather than up to hookRearm later. It stays under the 1 s cap Windows 7 and
+	// later put on LowLevelHooksTimeout; a false alarm costs only a replacement.
+	hookLate = 2 * hookPulse
 )
 
 var (
@@ -70,6 +85,10 @@ type hookSink struct {
 	escape chan Event
 	// pulse is signalled by the hook thread's message loop each time it turns.
 	pulse chan struct{}
+	// rearm asks the hook thread to replace its hooks now instead of when they are next due.
+	rearm atomic.Bool
+	// degraded is the health to report while a hook couldn't be replaced; nil while all is well.
+	degraded atomic.Pointer[Health]
 
 	down        [256]bool // physical keys held, so auto-repeat adds nothing (as on Linux)
 	lastPointer time.Time
@@ -87,6 +106,14 @@ func (s *hookSink) loopAlive() {
 	case s.pulse <- struct{}{}:
 	default:
 	}
+}
+
+// health is what the watcher reports while the hook thread is up.
+func (s *hookSink) health() Health {
+	if h := s.degraded.Load(); h != nil {
+		return *h
+	}
+	return Health{Alive: true, Keyboard: true, Pointer: true}
 }
 
 // key handles one WH_KEYBOARD_LL message.
@@ -183,6 +210,14 @@ type hookSession interface {
 // activeHooks is the sink the process-wide hook callbacks deliver to; nil while no run owns them.
 var activeHooks atomic.Pointer[hookSink]
 
+// requestRearm asks the running watcher, if any, to replace its hooks. It never blocks; the hook
+// thread sees the request at its next message, at most hookPulse later.
+func requestRearm() {
+	if s := activeHooks.Load(); s != nil {
+		s.rearm.Store(true)
+	}
+}
+
 // hookRunner is the Windows watcher's lifecycle, over any backend.
 type hookRunner struct {
 	backend      hookBackend
@@ -236,8 +271,7 @@ func (h hookRunner) run(ctx context.Context, emit func(Event), report func(Healt
 		return errors.Join(errors.New(fault), stopErr)
 	}
 
-	healthy := Health{Alive: true, Keyboard: true, Pointer: true}
-	report(healthy)
+	report(sink.health())
 	lastPulse := h.now()
 	beat := time.NewTicker(h.heartbeat)
 	defer beat.Stop()
@@ -279,7 +313,7 @@ func (h hookRunner) run(ctx context.Context, emit func(Event), report func(Healt
 				report(Health{Fault: fault})
 				return errors.Join(errors.New(fault), h.release(sess, sink))
 			}
-			report(healthy)
+			report(sink.health())
 		}
 	}
 }
@@ -335,38 +369,155 @@ type hookAPI interface {
 	uninstall(name string, h uintptr) error
 	startPulse() (uintptr, error)
 	stopPulse(id uintptr) error
+	// keyHeld reports whether the system sees the virtual key as down now.
+	keyHeld(vk uint32) bool
+}
+
+// hookSet is what one hook thread has installed. Only that thread may use it.
+type hookSet struct {
+	api             hookAPI
+	keyboard, mouse uintptr
+	timer           uintptr
+	released        bool
+
+	armed  time.Time // when the hooks were last replaced, or first seen by tick
+	turned time.Time // when tick last ran
+	failed bool      // the last replacement didn't fully succeed
 }
 
 // installHooks installs the keyboard hook, the mouse hook and the pulse timer, in that order.
-// On failure whatever was installed is released before it returns; on success release undoes
-// everything in reverse order and reports every failure.
-func installHooks(api hookAPI) (release func() error, err error) {
+// On failure whatever was installed is released before it returns.
+func installHooks(api hookAPI) (*hookSet, error) {
 	var undo []func() error
-	releaseAll := func() error {
-		var errs []error
+	fail := func(err error) (*hookSet, error) {
+		errs := []error{err}
 		for i := len(undo) - 1; i >= 0; i-- {
 			errs = append(errs, undo[i]())
 		}
-		undo = nil
-		return errors.Join(errs...)
+		return nil, errors.Join(errs...)
 	}
-	fail := func(err error) (func() error, error) {
-		return nil, errors.Join(err, releaseAll())
-	}
-	kh, err := api.installKeyboard()
-	if err != nil {
+	s := &hookSet{api: api}
+	var err error
+	if s.keyboard, err = api.installKeyboard(); err != nil {
 		return fail(fmt.Errorf("install keyboard hook: %w", err))
 	}
-	undo = append(undo, func() error { return api.uninstall("keyboard", kh) })
-	mh, err := api.installMouse()
-	if err != nil {
+	undo = append(undo, func() error { return api.uninstall("keyboard", s.keyboard) })
+	if s.mouse, err = api.installMouse(); err != nil {
 		return fail(fmt.Errorf("install mouse hook: %w", err))
 	}
-	undo = append(undo, func() error { return api.uninstall("mouse", mh) })
-	timer, err := api.startPulse()
-	if err != nil {
+	undo = append(undo, func() error { return api.uninstall("mouse", s.mouse) })
+	if s.timer, err = api.startPulse(); err != nil {
 		return fail(fmt.Errorf("start the hook pulse timer: %w", err))
 	}
-	undo = append(undo, func() error { return api.stopPulse(timer) })
-	return releaseAll, nil
+	return s, nil
+}
+
+// release undoes everything in reverse order and reports every failure. It is idempotent.
+func (s *hookSet) release() error {
+	if s.released {
+		return nil
+	}
+	s.released = true
+	return errors.Join(
+		s.api.stopPulse(s.timer),
+		s.api.uninstall("mouse", s.mouse),
+		s.api.uninstall("keyboard", s.keyboard),
+	)
+}
+
+// pump is the hook thread's message loop, until next reports the end or quit is set. next waits for
+// a message; hook callbacks run inside it, so nothing here needs dispatching.
+func (s *hookSet) pump(sink *hookSink, next func() (bool, error), quit func() bool) error {
+	for {
+		more, err := next()
+		if err != nil || !more {
+			return err
+		}
+		sink.loopAlive()
+		// stop sets quit before posting WM_QUIT. If the post failed, the pulse timer's next
+		// WM_TIMER still brings the loop here within hookPulse, so the hooks come off anyway.
+		if quit() {
+			return nil
+		}
+		// The pulse timer brings the loop here even with no input at all.
+		s.tick(sink)
+	}
+}
+
+// tick runs on every turn of the hook thread's message loop and replaces the hooks when that is
+// due, was asked for, or the loop has just come back late (see hookLate).
+func (s *hookSet) tick(sink *hookSink) {
+	now := sink.now()
+	if s.armed.IsZero() {
+		s.armed = now
+	}
+	late := !s.turned.IsZero() && now.Sub(s.turned) > hookLate
+	s.turned = now
+	wait := hookRearm
+	if s.failed {
+		wait = hookRearmRetry
+	}
+	if asked := sink.rearm.Swap(false); !asked && !late && now.Sub(s.armed) < wait {
+		return
+	}
+	s.armed = now
+	s.rearm(sink)
+}
+
+// rearm replaces both hooks, each on its own: the new one goes in before the old one comes out, so
+// there is no uncovered gap, and a hook that can't be replaced keeps its old handle, which may
+// well still work. While both of a pair are in, an event can reach the sink twice; that is
+// harmless, since a second key press reads as auto-repeat, moves and scrolls are coalesced, and a
+// second click pauses a turn that is already paused. Callbacks only run while the thread waits for
+// messages, so in practice none runs in between.
+func (s *hookSet) rearm(sink *hookSink) {
+	kbdErr := s.replace("keyboard", &s.keyboard, s.api.installKeyboard)
+	mouseErr := s.replace("mouse", &s.mouse, s.api.installMouse)
+	s.forgetReleasedKeys(sink)
+	s.failed = kbdErr != nil || mouseErr != nil
+	if !s.failed {
+		sink.degraded.Store(nil)
+		return
+	}
+	sink.degraded.Store(&Health{
+		Alive:    true,
+		Keyboard: kbdErr == nil,
+		Pointer:  mouseErr == nil,
+		Fault:    "takeover: " + errors.Join(kbdErr, mouseErr).Error(),
+	})
+}
+
+func (s *hookSet) replace(name string, h *uintptr, install func() (uintptr, error)) error {
+	next, err := install()
+	if err != nil {
+		return fmt.Errorf("reinstall %s hook: %w", name, err)
+	}
+	old := *h
+	*h = next
+	if next == old {
+		// Windows had freed the old hook and handed its handle to the new one: removing "the old"
+		// would take the new hook out.
+		return nil
+	}
+	// A failure most likely means Windows had removed the old hook already. The handle is dropped
+	// rather than retried: its value may be reused, and whatever a thread still has installed goes
+	// when the thread ends.
+	if err := s.api.uninstall(name, old); err != nil {
+		slog.Warn("takeover: couldn't remove the replaced hook", "err", err)
+	}
+	return nil
+}
+
+// forgetReleasedKeys drops the keys recorded as held that no longer are. A key-up that happened
+// while a hook was out is never delivered, and the key's next press, Escape's included, would pass
+// for auto-repeat. Asking the system, rather than clearing everything, keeps the auto-repeat of a
+// key that really is held from counting as a new press. The system also answers "up" when it won't
+// say (an elevated window in front) or when a later hook swallowed the press; such a held key then
+// counts once more per replacement, which at worst pauses or cancels again.
+func (s *hookSet) forgetReleasedKeys(sink *hookSink) {
+	for vk, held := range sink.down {
+		if held && !s.api.keyHeld(uint32(vk)) {
+			sink.down[vk] = false
+		}
+	}
 }
