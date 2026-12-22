@@ -881,6 +881,8 @@ func TestCallValidationAndQueueBound(t *testing.T) {
 
 func TestConcurrentPollsAreBounded(t *testing.T) {
 	b := newTestBridge(t)
+	// Long enough to be seen in flight: Windows timers tick about every 15 ms, the usual test wait.
+	b.pollWait = 250 * time.Millisecond
 	token := attachTest(t, b)
 	if _, err := b.poll("wrong"); err == nil || !strings.Contains(err.Error(), "stale or unknown") {
 		t.Fatalf("wrong token poll error = %v", err)
