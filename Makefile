@@ -15,10 +15,11 @@ fmt:
 vet:
 	$(GO) vet $(PKGS)
 
-# The Windows port shares most packages with Linux, so a change here must still compile there.
-# Pure Go (no cgo): it needs no Windows toolchain, and it keeps the exported GOFLAGS above.
+# Windows and macOS share most packages with Linux, so a change here must still compile there.
+# Pure Go (no cgo): it needs neither toolchain, and it keeps the exported GOFLAGS above.
 cross:
 	GOOS=windows CGO_ENABLED=0 $(GO) vet $(PKGS)
+	GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 $(GO) vet $(PKGS)
 
 test:
 	$(GO) test -count=1 $(PKGS)
