@@ -836,13 +836,21 @@ function awaitTerminalContentReply(chrome, tabID, sendPromise, control, requestI
       }
     }
     const endAt = Math.min(control.deadlineMs, control.timeoutAt);
-    const deadlineTimer = setTimeout(
-      requestCancel,
-      Math.max(0, Math.min(endAt - Date.now(), 2147483647)),
-    );
-    if (deadlineTimer && typeof deadlineTimer === 'object' && typeof deadlineTimer.unref === 'function') {
-      deadlineTimer.unref();
-    }
+    let deadlineTimer;
+    // A timer may fire just before Date.now() reaches endAt. Canceling then would let a reply that
+    // arrives before endAt pass as a normal result, so wait out what is left first.
+    const cancelAtDeadline = () => {
+      const left = endAt - Date.now();
+      if (left <= 0) {
+        requestCancel();
+        return;
+      }
+      deadlineTimer = setTimeout(cancelAtDeadline, Math.min(left, 2147483647));
+      if (deadlineTimer && typeof deadlineTimer === 'object' && typeof deadlineTimer.unref === 'function') {
+        deadlineTimer.unref();
+      }
+    };
+    cancelAtDeadline();
     Promise.resolve(sendPromise).then(
       (response) => {
         cleanup();
