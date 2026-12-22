@@ -183,6 +183,9 @@ type winSession struct {
 	quit bool
 
 	loopErr error // written before donec closes
+	// hooks is what the thread installed, set before ready yields nil. Like hookSet itself it
+	// may only be used on the hook thread (tests reach it from a hook callback).
+	hooks *hookSet
 }
 
 func (s *winSession) ready() <-chan error   { return s.readyc }
@@ -243,6 +246,7 @@ func (s *winSession) loop(sink *hookSink) {
 		s.readyc <- err
 		return
 	}
+	s.hooks = hooks
 	var loopErr error
 	defer func() { s.loopErr = errors.Join(loopErr, hooks.release()) }()
 	s.readyc <- nil
