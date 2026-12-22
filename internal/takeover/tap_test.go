@@ -22,6 +22,8 @@ type fakeTap struct {
 	spawnErr error
 	frozen   bool // the thread stops turning
 
+	onCounters func() // in the middle of a check
+
 	calls chan func(*tapWatch)
 	ended chan struct{}
 }
@@ -49,6 +51,9 @@ func (f *fakeTap) listenAllowed() bool {
 }
 
 func (f *fakeTap) counters() tapCounters {
+	if f.onCounters != nil {
+		f.onCounters()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.hw
@@ -368,6 +373,42 @@ func TestTapDisabledIsReportedEvenWhenItComesBack(t *testing.T) {
 		t.Fatalf("run = %v", err)
 	}
 	r.waitHealth("dead", func(h Health) bool { return !h.Alive && h.Fault != "" })
+}
+
+// Input asks at any moment, so a check that has seen the gap but not yet given its verdict must
+// not read as healthy.
+func TestTapGapIsNeverHealthyDuringTheCheck(t *testing.T) {
+	c := newTapClock(t)
+	c.disabled(true)
+	asked := false
+	c.f.onCounters = func() {
+		asked = true
+		if c.healthy() == nil {
+			t.Error("healthy while the check was still judging the gap")
+		}
+	}
+	c.step()
+	if !asked {
+		t.Fatal("the check read no counters")
+	}
+	if err := c.healthy(); err == nil || err.Error() != tapDisabledText {
+		t.Errorf("after the check: healthy() = %v", err)
+	}
+	// A second gap during a check is left for the next one.
+	c.f.onCounters = func() { c.disabled(true) }
+	c.step()
+	c.f.onCounters = nil
+	if c.healthy() == nil {
+		t.Error("healthy with a gap no check has judged")
+	}
+	c.step()
+	if c.healthy() == nil {
+		t.Error("the second gap was never reported")
+	}
+	c.step()
+	if err := c.healthy(); err != nil {
+		t.Errorf("recovered: healthy() = %v", err)
+	}
 }
 
 func TestTapThreadDyingEndsTheRun(t *testing.T) {

@@ -233,13 +233,15 @@ type tapWatch struct {
 	seen    [tapClasses]uint32
 	turned  time.Time // the tap thread's last turn
 	turns   uint64
-	gap     bool // the tap was off since the last check
+	gaps    uint64 // how often the tap was turned off
+	judged  uint64 // the gaps the last check's verdict covers
 	checked time.Time
 	fault   string // the last check's verdict; "" when healthy
 
 	// Only the checking goroutine uses these.
 	hist      []tapSample
 	allowedAt time.Time // when Input Monitoring was last confirmed
+	sawGaps   uint64
 	sawTurns  uint64
 }
 
@@ -348,7 +350,7 @@ func (w *tapWatch) event(ev tapEvent) {
 // user did meanwhile is lost, so it is reported even when the tap is back.
 func (w *tapWatch) disabled(back bool) {
 	w.mu.Lock()
-	w.gap = true
+	w.gaps++
 	w.mu.Unlock()
 	w.sink.alert(Health{Alive: true, Fault: tapDisabledText})
 	if !back {
@@ -403,7 +405,7 @@ func (w *tapWatch) healthy() error {
 		return fmt.Errorf("takeover: %w", w.endErr)
 	case w.quit.Load():
 		return errTapNotWatching
-	case w.gap:
+	case w.gaps != w.judged:
 		return errors.New(tapDisabledText)
 	case w.fault != "":
 		return errors.New(w.fault)
@@ -419,7 +421,8 @@ func (w *tapWatch) check() {
 	h := w.judge()
 	w.mu.Lock()
 	changed := w.fault != h.Fault
-	w.fault = h.Fault
+	// Only now, together with the verdict: until then the gap itself keeps healthy from passing.
+	w.fault, w.judged = h.Fault, w.sawGaps
 	w.checked = w.sink.now()
 	w.mu.Unlock()
 	if h.Fault == "" {
@@ -445,9 +448,10 @@ func (w *tapWatch) judge() Health {
 
 	w.mu.Lock()
 	s := tapSample{seen: w.seen}
-	gap, turned, turns := w.gap, w.turned, w.turns
-	w.gap = false
+	gaps, turned, turns := w.gaps, w.turned, w.turns
 	w.mu.Unlock()
+	gap := gaps != w.sawGaps
+	w.sawGaps = gaps
 	s.hw = w.api.counters()
 
 	if turns != w.sawTurns {
