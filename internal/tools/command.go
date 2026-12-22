@@ -164,6 +164,7 @@ func (r *Registry) execute(ctx context.Context, c Cmd, timeout time.Duration) (r
 type helper struct {
 	tool    string // the MCP tool, for error text
 	argv    []string
+	env     []string // set on top of the allowlisted environment
 	stdin   []byte
 	timeout time.Duration
 	hint    string // appended to a failure: what usually causes it
@@ -176,6 +177,7 @@ func (r *Registry) runHelper(ctx context.Context, h helper) error {
 	if err != nil {
 		return err
 	}
+	c.Env = append(c.Env, h.env...)
 	c.Detached = true
 	res, timedOut, err := r.execute(ctx, c, h.timeout)
 	switch {
