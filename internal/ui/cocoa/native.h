@@ -29,5 +29,8 @@ extern void fz_ui_go_timer(void);
 extern void fz_ui_go_screens(void);
 extern void fz_ui_go_quit(void);
 extern void fz_ui_go_pointer(uint64_t panel, int kind, double x, double y, double wheel, uint64_t at, int own);
+extern void fz_ui_go_menu_fill(uint64_t menu, uint64_t at, int own);
+extern void fz_ui_go_menu_up(uint64_t menu, int up);
+extern void fz_ui_go_menu_choose(uint64_t menu, int tag, int own);
 
 #endif

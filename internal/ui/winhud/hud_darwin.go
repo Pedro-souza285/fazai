@@ -32,7 +32,8 @@ type HUD struct {
 	// Main-thread state.
 	plat *macPlatform
 	loop *hudLoop
-	busy bool // a pass runs: one that comes inside it waits for the next
+	menu *macTray // nil without a menu bar item
+	busy bool     // a pass runs: one that comes inside it waits for the next
 }
 
 // New makes the HUD. It touches no AppKit: the overlay exists at once, so the core can hold it
@@ -154,6 +155,11 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	l := newHUDLoop(h.plat, overlayLink{h.ov}, ctl, time.Now, fail)
 	h.loop = l
 	defer func() {
+		if h.menu != nil {
+			h.menu.close()
+			// Last, once nothing else needs the main thread: joins a settings save in flight.
+			defer h.menu.model.close()
+		}
 		close(stopAll)
 		if unsub != nil {
 			unsub()
@@ -189,10 +195,12 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	// Subscribe before reading Status so no event falls between the seed and the stream.
 	ch, stop := ctl.Subscribe()
 	unsub = stop
-	if err := l.start(ctl.Status()); err != nil {
+	st := ctl.Status()
+	if err := l.start(st); err != nil {
 		return err
 	}
-	pump := &eventPump{post: h.q.post, apply: l.apply, fail: fail, ended: func() {
+	h.startMenu(ctl, st)
+	pump := &eventPump{post: h.q.post, apply: h.apply, fail: fail, ended: func() {
 		// A stream that closes as the daemon shuts down is expected; otherwise the HUD would
 		// sit on stale state, so it stops.
 		if ctx.Err() == nil {
@@ -205,6 +213,30 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	}
 	return nil
 }
+
+// startMenu puts fazai in the menu bar. The HUD works the same without it, so a failure is only
+// logged.
+func (h *HUD) startMenu(ctl core.Controller, st core.Status) {
+	m, err := newTrayModel(trayModelDeps{
+		Ctl:     ctl,
+		Quit:    h.quit,
+		Gate:    h.ov.menuGate,
+		Refused: refusalNotice(h.q.post, h.apply),
+		Open:    func() { h.Show("window") },
+	}, st)
+	if err == nil {
+		h.menu, err = newMacTray(h.host, m, h.q.post)
+	}
+	if err != nil {
+		slog.Warn("winhud: no menu bar item", "err", err)
+		return
+	}
+	h.ov.attachMenu(h.menu)
+	h.loop.trayChanged = h.menu.changed
+}
+
+// apply takes one controller event. Main thread.
+func (h *HUD) apply(ev core.Event) { h.loop.apply(ev) }
 
 // overlayLink adapts the overlay's registration to the loop's view of it.
 type overlayLink struct{ *overlay }

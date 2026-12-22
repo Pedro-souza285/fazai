@@ -10,6 +10,7 @@ import (
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/cocoa"
+	"github.com/nathabonfim59/fazai/internal/ui/tray"
 )
 
 // fakeMac stands in for AppKit and the window server, so the whole HUD runs in a test with
@@ -28,6 +29,7 @@ type fakeMac struct {
 	finished bool
 	ss       []cocoa.Screen
 	panels   []*fakePanel
+	status   *fakeStatus
 
 	mu      sync.Mutex
 	server  map[int]cocoa.Window // on screen, as the window server has it
@@ -36,6 +38,8 @@ type fakeMac struct {
 	looks   int
 	listErr error
 	last    int // the last window number
+
+	noStatus error // no room in the menu bar; set before Run
 }
 
 func newFakeMac() *fakeMac {
@@ -207,6 +211,79 @@ func (p *fakePanel) Close() {
 		p.m.order(p.number, p.level(), false)
 	}
 	p.closed, p.visible = true, false
+}
+
+// fakeStatus is the menu bar item. Its menu opens like AppKit's: filled first, on screen only
+// with items, and closed before a choice arrives. stubborn ignores that many requests to close.
+type fakeStatus struct {
+	m        *fakeMac
+	ev       cocoa.MenuEvents
+	icons    []cocoa.Icon
+	number   int
+	open     bool
+	items    []cocoa.MenuItem
+	stubborn int
+	closed   bool
+}
+
+const fakeMenuLevel = 101 // NSPopUpMenuWindowLevel
+
+func (m *fakeMac) newStatus(ev cocoa.MenuEvents) (statusOps, error) {
+	if m.noStatus != nil {
+		return nil, m.noStatus
+	}
+	m.status = &fakeStatus{m: m, ev: ev}
+	m.order(m.number(), cocoa.StatusLevel, true)
+	return m.status, nil
+}
+
+func (s *fakeStatus) SetIcon(i cocoa.Icon) error { s.icons = append(s.icons, i); return nil }
+
+func (s *fakeStatus) Cancel() {
+	if s.stubborn > 0 {
+		s.stubborn--
+		return
+	}
+	s.leave()
+}
+
+func (s *fakeStatus) leave() {
+	if s.open {
+		s.open = false
+		s.m.order(s.number, fakeMenuLevel, false)
+		s.ev.Up(false)
+	}
+}
+
+func (s *fakeStatus) Close() { s.leave(); s.closed = true }
+
+// click opens the menu as a click on the item at a time does, and reports whether it opened.
+func (s *fakeStatus) click(at uint64, own bool) bool {
+	s.items = s.ev.Fill(at, own)
+	if len(s.items) == 0 {
+		return false
+	}
+	s.open, s.number = true, s.m.number()
+	s.m.order(s.number, fakeMenuLevel, true)
+	s.ev.Up(true)
+	return s.open
+}
+
+func (s *fakeStatus) item(a tray.Action) (cocoa.MenuItem, bool) {
+	for _, it := range s.items {
+		if it.ID == int(a) {
+			return it, true
+		}
+	}
+	return cocoa.MenuItem{}, false
+}
+
+// choose picks an item of the open menu.
+func (s *fakeStatus) choose(a tray.Action, own bool) {
+	if it, ok := s.item(a); ok && it.Enabled {
+		s.leave()
+		s.ev.Choose(it.ID, own)
+	}
 }
 
 // macRig runs a HUD on a fakeMac.

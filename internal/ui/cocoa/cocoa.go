@@ -66,6 +66,33 @@ type Pointer struct {
 	Own   bool    // fazai injected it
 }
 
+// MenuItem is one entry of the menu bar item's menu. ID comes back when it is chosen.
+type MenuItem struct {
+	ID      int
+	Label   string
+	Enabled bool
+	Checked bool
+}
+
+// MenuEvents is what a menu asks and tells, on the main thread. The menu runs a loop of its own
+// while it is open, in which the Handler's calls keep coming.
+type MenuEvents struct {
+	// Fill gives the items of a menu about to open; none keeps it closed. at is when the input
+	// that opens it happened and own whether fazai injected that input.
+	Fill func(at uint64, own bool) []MenuItem
+	Up   func(up bool) // the menu is on screen, or left it
+	// Choose is an enabled item being chosen, after the menu closed.
+	Choose func(id int, own bool)
+}
+
+// Icon is a square image in two sizes, premultiplied BGRA: Small for 1x displays, Large for 2x.
+type Icon struct {
+	Small, Large         []byte
+	SmallSide, LargeSide int
+	Points               float64
+	Title                string // for assistive technology
+}
+
 // FontSpec asks for the system font. Size is in points and Weight on the CSS scale.
 type FontSpec struct {
 	Size   float64

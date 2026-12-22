@@ -44,3 +44,11 @@ func (*Panel) Show(bool) (bool, int, error)         { return false, 0, ErrUnavai
 func (*Panel) IgnoreMouse(bool) (bool, error)       { return false, ErrUnavailable }
 func (*Panel) Hit() (bool, error)                   { return false, ErrUnavailable }
 func (*Panel) Close()                               {}
+
+// StatusItem is never made in this build.
+type StatusItem struct{}
+
+func NewStatusItem(MenuEvents) (*StatusItem, error) { return nil, ErrUnavailable }
+func (*StatusItem) SetIcon(Icon) error              { return ErrUnavailable }
+func (*StatusItem) Cancel()                         {}
+func (*StatusItem) Close()                          {}

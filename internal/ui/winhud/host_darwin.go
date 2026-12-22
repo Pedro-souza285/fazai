@@ -26,6 +26,8 @@ type macHost interface {
 	// windows lists fazai's windows on screen as the window server has them.
 	windows() ([]cocoa.Window, error)
 	newPanel(in func(cocoa.Pointer)) (panelOps, error)
+	// newStatus puts fazai in the menu bar.
+	newStatus(cocoa.MenuEvents) (statusOps, error)
 }
 
 // panelOps is a cocoa.Panel.
@@ -60,4 +62,12 @@ func (cocoaHost) newPanel(in func(cocoa.Pointer)) (panelOps, error) {
 		return nil, err // not a nil *Panel in the interface
 	}
 	return p, nil
+}
+
+func (cocoaHost) newStatus(ev cocoa.MenuEvents) (statusOps, error) {
+	s, err := cocoa.NewStatusItem(ev)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
