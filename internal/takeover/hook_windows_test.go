@@ -123,3 +123,13 @@ func TestLiveHookLoopObservesQuitWithoutWMQuit(t *testing.T) {
 		t.Fatalf("cleanup: %v", err)
 	}
 }
+
+// TestRunnerCanRearm pins what the daemon looks for to renew the hooks as a turn starts, and that
+// every user32 entry point the hook thread calls resolves. Nothing is installed.
+func TestRunnerCanRearm(t *testing.T) {
+	var r interface{ Rearm() } = New()
+	r.Rearm() // no watcher runs: nothing happens
+	if err := findHookProcs(); err != nil {
+		t.Fatal(err)
+	}
+}

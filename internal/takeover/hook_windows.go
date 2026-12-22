@@ -35,6 +35,7 @@ var (
 	procPostThreadMessageW  = user32.NewProc("PostThreadMessageW")
 	procSetTimer            = user32.NewProc("SetTimer")
 	procKillTimer           = user32.NewProc("KillTimer")
+	procGetAsyncKeyState    = user32.NewProc("GetAsyncKeyState")
 )
 
 // kbdLLHookStruct mirrors KBDLLHOOKSTRUCT: four DWORDs then ULONG_PTR dwExtraInfo (24 bytes on
@@ -92,10 +93,15 @@ func New() *Runner { return &Runner{hooks: newHookRunner(winHooks{})} }
 
 // Run installs the hooks on a dedicated OS thread with its own message loop, forwards human input
 // to emit and reports health on start and every 200 ms, until ctx ends. The hooks are released
-// on every way out.
+// on every way out. While it runs the hooks are replaced periodically, since Windows may remove
+// one without saying so.
 func (r *Runner) Run(ctx context.Context, emit func(Event), report func(Health)) error {
 	return r.hooks.run(ctx, emit, report)
 }
+
+// Rearm has the running watcher replace its hooks now, so a turn starts on fresh ones. It never
+// blocks, and does nothing while no watcher runs.
+func (r *Runner) Rearm() { requestRearm() }
 
 var (
 	callbacksOnce sync.Once
@@ -144,7 +150,7 @@ func mouseProc(code, wParam uintptr, info *msLLHookStruct) uintptr {
 func findHookProcs() error {
 	for _, p := range []*windows.LazyProc{
 		procSetWindowsHookExW, procUnhookWindowsHookEx, procCallNextHookEx, procGetMessageW,
-		procPeekMessageW, procPostThreadMessageW, procSetTimer, procKillTimer,
+		procPeekMessageW, procPostThreadMessageW, procSetTimer, procKillTimer, procGetAsyncKeyState,
 	} {
 		if err := p.Find(); err != nil {
 			return fmt.Errorf("load %s: %w", p.Name, err)
@@ -232,35 +238,28 @@ func (s *winSession) loop(sink *hookSink) {
 		s.readyc <- fmt.Errorf("find the module handle: %w", err)
 		return
 	}
-	release, err := installHooks(nativeHooks{mod: mod})
+	hooks, err := installHooks(nativeHooks{mod: mod})
 	if err != nil {
 		s.readyc <- err
 		return
 	}
 	var loopErr error
-	defer func() { s.loopErr = errors.Join(loopErr, release()) }()
+	defer func() { s.loopErr = errors.Join(loopErr, hooks.release()) }()
 	s.readyc <- nil
 
-	for {
+	loopErr = hooks.pump(sink, func() (bool, error) {
 		// ABI: &m is a live local MSG for the call. GetMessage returns a 32-bit BOOL: 0 for
 		// WM_QUIT, -1 on error, so only the low 32 bits are read.
 		r, _, err := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		runtime.KeepAlive(&m)
 		switch int32(r) {
 		case 0:
-			return
+			return false, nil
 		case -1:
-			loopErr = fmt.Errorf("read hook messages: %w", err)
-			return
+			return false, fmt.Errorf("read hook messages: %w", err)
 		}
-		// Hook callbacks run inside GetMessage; nothing here needs dispatching.
-		sink.loopAlive()
-		// stop sets quit before posting WM_QUIT. If the post failed, the pulse timer's next
-		// WM_TIMER still brings the loop here within hookPulse, so the hooks come off anyway.
-		if s.quitRequested() {
-			return
-		}
-	}
+		return true, nil
+	}, s.quitRequested)
 }
 
 // nativeHooks is hookAPI on user32, for the calling thread. Every call must come from the hook
@@ -292,6 +291,12 @@ func (nativeHooks) uninstall(name string, h uintptr) error {
 		return fmt.Errorf("remove %s hook: %w", name, err)
 	}
 	return nil
+}
+
+// keyHeld asks for the key's asynchronous state, whose top bit means down.
+func (nativeHooks) keyHeld(vk uint32) bool {
+	r, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+	return r&0x8000 != 0
 }
 
 // startPulse starts a thread timer (no window): it posts WM_TIMER to this thread's queue, and

@@ -232,7 +232,10 @@ type Dependencies struct {
 	// single-flight, so implementations only query the CLI.
 	ListModels func(context.Context, core.AgentKind) ([]core.ModelInfo, error)
 	Timing     Timing
-	Now        func() time.Time // tests
+	// TurnStarted is called as each turn begins, with the controller locked: it must not block or
+	// call back. The Windows takeover watcher uses it to renew its hooks. nil does nothing.
+	TurnStarted func()
+	Now         func() time.Time // tests
 }
 
 // Errors returned to the IPC layer for tool calls that are refused before admission.

@@ -50,6 +50,10 @@ type watcher interface {
 
 var _ watcher = (*takeover.Runner)(nil)
 
+// rearmer is a watcher that can renew its input watch on demand (Windows, whose hooks can be
+// removed silently). evdev has nothing to renew.
+type rearmer interface{ Rearm() }
+
 // backends is the platform's desktop services for the daemon core, built by desktopBackends in
 // platform_<os>.go: Wayland, niri and AT-SPI on Linux; Win32 (DXGI capture, SendInput) and UI
 // Automation on Windows. buildCore owns whichever of Screen and A11y implement io.Closer and
@@ -226,6 +230,10 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("core: tools: %w", err)
 	}
+	var turnStarted func()
+	if r, ok := d.Watcher.(rearmer); ok {
+		turnStarted = r.Rearm
+	}
 	life, cancel := context.WithCancel(ctx)
 	ctl, err := orchestrator.New(life, orchestrator.Dependencies{
 		NewAgent:      d.NewAgent,
@@ -239,6 +247,7 @@ func buildCore(ctx context.Context, d coreDeps) (_ *daemonCore, err error) {
 		BrowserStatus: bridge.Status,
 		ListModels:    d.ListModels,
 		Timing:        d.Timing,
+		TurnStarted:   turnStarted,
 	}, d.Settings)
 	if err != nil {
 		cancel()

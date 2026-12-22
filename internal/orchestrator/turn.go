@@ -150,6 +150,9 @@ func (c *Controller) beginTurnLocked(p phase) *turn {
 	tr := &turn{no: c.turnNo, ctx: ctx, cancel: cancel, start: c.now(), phase: p, msgIdx: -1,
 		calls: map[string]*call{}, gate: make(chan struct{}, 1)}
 	c.cur = tr
+	if c.deps.TurnStarted != nil {
+		c.deps.TurnStarted()
+	}
 	return tr
 }
 
