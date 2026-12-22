@@ -9,5 +9,5 @@ var platformA11y = a11yText{
 	ok:      "Accessibility allowed",
 	missing: "Accessibility isn't available",
 	late:    "Accessibility didn't answer in time",
-	fix:     "Optional: fazai reads window text through Accessibility and works from screenshots without it.",
+	fix:     "Turn on fazai in System Settings, Privacy & Security, Accessibility, then check again. fazai can still see through screenshots without it.",
 }
