@@ -43,6 +43,10 @@ var (
 	procIsIconic               = user32.NewProc("IsIconic")
 	procGetNextDlgTabItem      = user32.NewProc("GetNextDlgTabItem")
 	procGetClassInfoExW        = user32.NewProc("GetClassInfoExW")
+	procBeginDeferWindowPos    = user32.NewProc("BeginDeferWindowPos")
+	procDeferWindowPos         = user32.NewProc("DeferWindowPos")
+	procEndDeferWindowPos      = user32.NewProc("EndDeferWindowPos")
+	procRedrawWindow           = user32.NewProc("RedrawWindow")
 )
 
 const (
@@ -109,6 +113,10 @@ const (
 	dtSingleLine     = 0x0020
 	dtNoPrefix       = 0x0800
 	dtEditControl    = 0x2000
+	swpNoCopyBits    = 0x0100
+	rdwInvalidate    = 0x0001
+	rdwErase         = 0x0004
+	rdwAllChildren   = 0x0080
 	clearTypeQuality = 5
 	fontPointsBody   = 9
 	fontPointsTitle  = 12
@@ -633,10 +641,11 @@ func (w *settingsWindow) relayout() {
 		body = layoutSettings(max(1, client.w-int(bar)), v.sc, v.line, v.item, hidden, m)
 	}
 	v.layout = settingsLayout{rects: map[ctlID]pxRect{}, top: full.top, content: body.content}
+	var header []placement
 	for id, r := range full.rects {
 		if id.header() {
 			v.layout.rects[id] = r
-			move(v.ctls[id], r, 0)
+			header = append(header, placement{v.ctls[id], r})
 		}
 	}
 	for id, r := range body.rects {
@@ -653,13 +662,47 @@ func (w *settingsWindow) relayout() {
 			call(procShowScrollBar, v.ctls[id], sbVert, on)
 		}
 	}
-	move(v.body, pxRect{0, full.top, client.w, full.top + v.viewH}, 0)
+	header = append(header, placement{v.body, pxRect{0, full.top, client.w, full.top + v.viewH}})
+	placeAll(v.hwnd, header)
 	w.scrollBody(v.scroll)
 }
 
-func move(hwnd uintptr, r pxRect, scroll int) {
-	call(procSetWindowPos, hwnd, 0, uintptr(r.x0), uintptr(r.y0-scroll), uintptr(r.w()), uintptr(r.h()),
+func move(hwnd uintptr, r pxRect) {
+	call(procSetWindowPos, hwnd, 0, uintptr(r.x0), uintptr(r.y0), uintptr(r.w()), uintptr(r.h()),
 		swpNoZOrder|swpNoActivate)
+}
+
+// placement is one child window's new rectangle in its parent.
+type placement struct {
+	hwnd uintptr
+	r    pxRect
+}
+
+// placeAll moves children of parent together and then repaints parent and every child. Moved
+// one at a time, a control passing over a sibling paints on it (the controls don't clip
+// siblings) and copied bits outlive the layout: stale text stays on screen until something
+// else repaints it.
+func placeAll(parent uintptr, ps []placement) {
+	const flags = swpNoZOrder | swpNoActivate | swpNoCopyBits
+	// ABI: BeginDeferWindowPos(int) returns an HDWP, NULL on failure; DeferWindowPos(HDWP,
+	// HWND, HWND after, int x, int y, int cx, int cy, UINT flags) returns the HDWP to use next,
+	// NULL after freeing it on failure; EndDeferWindowPos(HDWP) applies them all.
+	dwp, _ := call(procBeginDeferWindowPos, uintptr(len(ps)))
+	for i, p := range ps {
+		if dwp == 0 {
+			for _, q := range ps[i:] {
+				call(procSetWindowPos, q.hwnd, 0, uintptr(q.r.x0), uintptr(q.r.y0), uintptr(q.r.w()), uintptr(q.r.h()), flags)
+			}
+			break
+		}
+		dwp, _ = call(procDeferWindowPos, dwp, p.hwnd, 0, uintptr(p.r.x0), uintptr(p.r.y0),
+			uintptr(p.r.w()), uintptr(p.r.h()), flags)
+	}
+	if dwp != 0 {
+		call(procEndDeferWindowPos, dwp)
+	}
+	// ABI: RedrawWindow(HWND, const RECT*, HRGN, UINT flags); NULLs mean the whole window.
+	call(procRedrawWindow, parent, 0, 0, rdwInvalidate|rdwErase|rdwAllChildren)
 }
 
 // scrollBody puts the body at offset pos, as near as it allows.
@@ -673,13 +716,14 @@ func (w *settingsWindow) scrollBody(pos int) {
 	// range hides the bar.
 	call(procSetScrollInfo, v.body, sbVert, uintptr(unsafe.Pointer(&si)), 1)
 	runtime.KeepAlive(&si)
+	var body []placement
 	for id, r := range v.layout.rects {
 		if !id.header() {
-			move(v.ctls[id], r, v.scroll)
+			r.y0, r.y1 = r.y0-v.scroll, r.y1-v.scroll
+			body = append(body, placement{v.ctls[id], r})
 		}
 	}
-	call(procInvalidateRect, v.body, 0, 1)
-	call(procInvalidateRect, v.hwnd, 0, 1)
+	placeAll(v.body, body)
 }
 
 func (w *settingsWindow) wheel(delta int) {
@@ -876,7 +920,7 @@ func (w *settingsWindow) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintpt
 		if err := w.setDPI(int(uint16(wp))); err != nil {
 			slog.Warn("winhud: settings window DPI", "err", err)
 		}
-		move(hwnd, to, 0)
+		move(hwnd, to)
 		w.relayout()
 		return 0, true
 	case wmActivate:
