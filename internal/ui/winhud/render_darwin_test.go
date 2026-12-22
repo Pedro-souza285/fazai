@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nathabonfim59/fazai/internal/core"
+	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/ui/cocoa"
+	"github.com/nathabonfim59/fazai/internal/ui/scene"
 )
 
 // These tests draw with the real system fonts into memory only: no window, no input, no screen
@@ -211,4 +215,42 @@ func TestMacCapsuleImage(t *testing.T) {
 	if got[3] != 0 {
 		t.Error("the capsule's corner is not transparent")
 	}
+}
+
+// Annotations on a 2x display: laid out in points, drawn at the display's density with real fonts.
+func TestMacMarksRender(t *testing.T) {
+	m := scene.New()
+	m.SetOutputs([]desktop.Output{{Name: "a", Logical: desktop.Rect{W: 480, H: 300}, Scale: 2}})
+	for i, a := range []core.Annotation{
+		{Kind: core.AnnHighlight, Rect: desktop.Rect{X: 40, Y: 40, W: 180, H: 90}},
+		{Kind: core.AnnCircle, Rect: desktop.Rect{X: 60, Y: 60, W: 100, H: 50}, Color: "warn"},
+		{Kind: core.AnnArrow, From: desktop.Point{X: 400, Y: 60}, To: desktop.Point{X: 240, Y: 90}},
+		{Kind: core.AnnLabel, From: desktop.Point{X: 260, Y: 180}, Text: "Clique aqui para enviar a declaração 👍"},
+	} {
+		if !m.Add(fmt.Sprint(i), a, time.Now()) {
+			t.Fatalf("annotation %d refused", i)
+		}
+	}
+	d := display{Per: 2, Sc: mustScale(t, 2*baseDPI)}
+	list := d.inPixels(m.List("a"))
+	box, labels, err := layoutMarks(list, 960, 600, d.Sc, newTestMacText(t, 2*baseDPI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if box != (pxRect{0, 0, 960, 600}) {
+		t.Fatalf("a highlight dims %v of the display", box)
+	}
+	var c canvas
+	if err := c.resize(box.w(), box.h()); err != nil {
+		t.Fatal(err)
+	}
+	clear(c.pix)
+	paintMarks(&c, 0, 0, list, labels, d.Sc)
+	if p := pixelAt(&c, 300, 100); p[3] != 0 {
+		t.Errorf("the highlighted area is dimmed: %v", p)
+	}
+	if p := pixelAt(&c, 900, 550); p[3] == 0 {
+		t.Error("the rest is not dimmed")
+	}
+	emitReview(t, "marks", 2*baseDPI, &c)
 }
