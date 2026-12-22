@@ -111,3 +111,42 @@ jobs:
           path: ${{ runner.temp }}/fazai.exe
           if-no-files-found: error
           retention-days: 14
+
+  macos:
+    # Compiles and tests what macOS shares with Linux. There is no desktop backend or UI there yet:
+    # nothing here captures the screen, sends input or asks for a permission.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: test
+        run: go test -count=1 ./...
+      # The packages that start and stop processes, where macOS has code of its own.
+      - name: race
+        run: go test -race -count=1 -timeout 15m ./internal/macsys/... ./internal/ipc/... ./internal/tools/... ./internal/takeover/...
+      # The daemon runs until it is stopped: ask it for one scripted turn, up to its approval.
+      - name: Headless demo
+        timeout-minutes: 5
+        env:
+          FAZAI_SOCKET: /tmp/fazai-demo/fazai.sock
+        run: |
+          go build -o "$RUNNER_TEMP/fazai" ./cmd/fazai
+          "$RUNNER_TEMP/fazai" --demo --headless 2>demo.log &
+          pid=$!
+          for _ in $(seq 1 50); do [ -S "$FAZAI_SOCKET" ] && break; sleep 0.2; done
+          "$RUNNER_TEMP/fazai" ctl ask "hello"
+          for _ in $(seq 1 60); do grep -q approval_requested demo.log && break; sleep 0.5; done
+          kill -INT "$pid"
+          wait "$pid"
+          grep -q approval_requested demo.log
