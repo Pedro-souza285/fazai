@@ -294,12 +294,21 @@ int fz_ax_children(fz_ax_ref e, const char *attr, int max, fz_ax_ref *out, int *
 	FZ_END(FZ_AX_EXCEPTION)
 }
 
+static void drop_windows(fz_ax_window *ws, int *n) {
+	while (*n > 0) {
+		fz_ax_window *w = &ws[--*n];
+		free(w->title);
+		CFRelease((CFTypeRef)(void *)w->ref);
+	}
+}
+
 int fz_ax_windows(int pid, int max, fz_ax_window *out, int *n) {
 	*n = 0;
 	if (pid <= 0 || pid == getpid()) return kAXErrorIllegalArgument;
 	FZ_BEGIN
 		init_timeout();
-		id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+		// Only plain references use it below, and ARC doesn't count those.
+		NS_VALID_UNTIL_END_OF_SCOPE id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
 		if (!app) return kAXErrorFailure;
 		AXUIElementRef a = (__bridge AXUIElementRef)app;
 		CFArrayRef raw = NULL;
@@ -316,8 +325,15 @@ int fz_ax_windows(int pid, int max, fz_ax_window *out, int *n) {
 			CFTypeRef r = (__bridge CFTypeRef)w;
 			if (CFGetTypeID(r) != AXUIElementGetTypeID() || is_own((AXUIElementRef)r)) continue;
 			NSArray *v = nil;
-			if (batch((AXUIElementRef)r, @[ @"AXTitle", @"AXPosition", @"AXSize", @"AXMinimized" ], &v) != kAXErrorSuccess)
-				continue; // closed while listing
+			err = checked((AXUIElementRef)r,
+				batch((AXUIElementRef)r, @[ @"AXTitle", @"AXPosition", @"AXSize", @"AXMinimized" ], &v));
+			if (err == kAXErrorCannotComplete) {
+				// Leaving it out could make another window look like the only match, and a stuck
+				// application would cost a timeout for each of its windows.
+				drop_windows(out, n);
+				return err;
+			}
+			if (err != kAXErrorSuccess) continue; // closed while listing
 			fz_ax_window *o = &out[*n];
 			memset(o, 0, sizeof *o);
 			o->title = copy_text(v[0]);
@@ -336,7 +352,8 @@ int fz_ax_menu_bar(int pid, fz_ax_ref *out) {
 	*out = 0;
 	if (pid <= 0 || pid == getpid()) return kAXErrorIllegalArgument;
 	FZ_BEGIN
-		id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+		// Only plain references use it below, and ARC doesn't count those.
+		NS_VALID_UNTIL_END_OF_SCOPE id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
 		if (!app) return kAXErrorFailure;
 		return checked((__bridge AXUIElementRef)app, copy_element((__bridge AXUIElementRef)app, @"AXMenuBar", out));
 	FZ_END(FZ_AX_EXCEPTION)
@@ -347,7 +364,8 @@ int fz_ax_app_flag(int pid, const char *attr, bool *out) {
 	if (pid <= 0 || pid == getpid()) return kAXErrorIllegalArgument;
 	FZ_BEGIN
 		init_timeout();
-		id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+		// Only plain references use it below, and ARC doesn't count those.
+		NS_VALID_UNTIL_END_OF_SCOPE id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
 		if (!app) return kAXErrorFailure;
 		CFTypeRef raw = NULL;
 		AXError err = AXUIElementCopyAttributeValue((__bridge AXUIElementRef)app, (__bridge CFStringRef)@(attr), &raw);
@@ -360,12 +378,12 @@ int fz_ax_app_flag(int pid, const char *attr, bool *out) {
 int fz_ax_frontmost(void) {
 	FZ_BEGIN
 		init_timeout();
-		id sys = CFBridgingRelease(AXUIElementCreateSystemWide());
+		NS_VALID_UNTIL_END_OF_SCOPE id sys = CFBridgingRelease(AXUIElementCreateSystemWide());
 		if (!sys) return 0;
 		CFTypeRef raw = NULL;
 		if (AXUIElementCopyAttributeValue((__bridge AXUIElementRef)sys, CFSTR("AXFocusedApplication"), &raw) != kAXErrorSuccess || !raw)
 			return 0;
-		id app = CFBridgingRelease(raw);
+		NS_VALID_UNTIL_END_OF_SCOPE id app = CFBridgingRelease(raw);
 		pid_t pid = 0;
 		if (CFGetTypeID((__bridge CFTypeRef)app) != AXUIElementGetTypeID() ||
 			AXUIElementGetPid((__bridge AXUIElementRef)app, &pid) != kAXErrorSuccess)
@@ -415,7 +433,8 @@ int fz_ax_set_text(fz_ax_ref e, const char *utf8, int len) {
 int fz_ax_set_app_flag(int pid, const char *attr, bool v) {
 	if (pid <= 0 || pid == getpid()) return kAXErrorIllegalArgument;
 	FZ_BEGIN
-		id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+		// Only plain references use it below, and ARC doesn't count those.
+		NS_VALID_UNTIL_END_OF_SCOPE id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
 		if (!app) return kAXErrorFailure;
 		AXUIElementRef a = (__bridge AXUIElementRef)app;
 		NSString *name = @(attr);
