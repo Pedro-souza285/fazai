@@ -58,13 +58,17 @@ static char *copy_text(id v) {
 		if (CFStringIsSurrogateHighCharacter([s characterAtIndex:n - 1])) n--;
 		s = [s substringToIndex:n];
 	}
-	NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
-	if (!d) return NULL;
-	char *out = malloc(d.length + 1);
+	// A lone surrogate becomes "?" instead of losing the whole text.
+	CFRange all = CFRangeMake(0, (CFIndex)s.length);
+	CFIndex need = 0;
+	CFStringGetBytes((__bridge CFStringRef)s, all, kCFStringEncodingUTF8, '?', false, NULL, 0, &need);
+	char *out = malloc((size_t)need + 1);
 	if (!out) return NULL;
-	const char *src = d.bytes;
-	for (NSUInteger i = 0; i < d.length; i++) out[i] = src[i] ? src[i] : ' ';
-	out[d.length] = 0;
+	CFIndex got = 0;
+	CFStringGetBytes((__bridge CFStringRef)s, all, kCFStringEncodingUTF8, '?', false, (UInt8 *)out, need, &got);
+	for (CFIndex i = 0; i < got; i++)
+		if (!out[i]) out[i] = ' ';
+	out[got] = 0;
 	return out;
 }
 
@@ -125,7 +129,7 @@ static void decode_attrs(NSArray *v, fz_ax_attrs *out) {
 	out->desc = copy_text(v[4]);
 	out->help = copy_text(v[5]);
 	out->placeholder = copy_text(v[6]);
-	out->secure_known = subrole_known(v[1]);
+	out->secure_known = subrole_known(v[1]) && (out->subrole || ![v[1] isKindOfClass:NSString.class]);
 	out->protected_content = flag(v[7]) == FZ_AX_YES;
 	out->enabled = flag(v[8]);
 	out->focused = flag(v[9]);
