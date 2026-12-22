@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -21,6 +23,9 @@ type a11ySnap struct {
 	pid    int
 	nodes  map[int]desktop.A11yNode
 	rev    uint64
+	// effects is the registry's effect count when the snapshot was recorded: once any mutating
+	// tool has run since, the snapshot may no longer match the screen.
+	effects uint64
 }
 
 // a11yGround is a prepared accessibility action's grounding: which snapshot revision, generation
@@ -90,12 +95,13 @@ func (r *Registry) recordA11ySnap(ctx context.Context, gen, seq uint64, snap des
 	}
 	r.snapRev++
 	r.snap = &a11ySnap{
-		id:     snap.ID,
-		app:    snap.App,
-		window: snap.Window,
-		pid:    snap.PID,
-		nodes:  nodes,
-		rev:    r.snapRev,
+		id:      snap.ID,
+		app:     snap.App,
+		window:  snap.Window,
+		pid:     snap.PID,
+		nodes:   nodes,
+		rev:     r.snapRev,
+		effects: r.effects,
 	}
 	return nil
 }
@@ -167,36 +173,68 @@ func (r *Registry) actA11y(ctx context.Context, g a11yGround, target *desktop.Po
 	return do(ctx)
 }
 
-// elementHintAt returns a one-line suggestion when a coordinate click lands on an actionable
-// accessible element of the latest snapshot, so the model can switch to click_element, which acts
-// by name and is steadier than a pixel. It returns "" when no snapshot is held (for example after
-// a Reset, so the hint never points at a stale layout) or no actionable element covers the point.
-// When elements overlap, the smallest covering one wins, since that is the innermost control.
-func (r *Registry) elementHintAt(p desktop.Point) string {
+// elementHintAt returns a suggestion for the result of a left click at p, computed just before
+// the click is sent: when p lies inside an actionable element of the latest accessibility
+// snapshot, the model can use click_element next time, which acts on the element itself and is
+// steadier than a pixel. The hint is advisory, so it is dropped whenever the snapshot may not
+// describe what is under p:
+//   - no snapshot is held (none taken, or a Reset dropped it);
+//   - any mutating tool ran since the snapshot was recorded (the screen may have changed);
+//   - the focused window is not the snapshot's process, or does not contain p (the snapshot can
+//     name another app via elements pid, and its bounds ignore windows stacked above it).
+//
+// Bounds and p share one space on both backends: desktop logical on Linux (AT-SPI window extents
+// plus the compositor's window origin), physical screen pixels on Windows (UIA under per-monitor
+// DPI awareness, the win32 desktop layout). When elements overlap, the smallest covering one wins,
+// since that is the innermost control. Role and name come from the screen and are untrusted: they
+// are cut to one short line and Go-quoted so they cannot read as part of the hint.
+func (r *Registry) elementHintAt(ctx context.Context, p desktop.Point) string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.snap == nil {
+	snap, effects := r.snap, r.effects
+	r.mu.Unlock()
+	if snap == nil || snap.effects != effects || snap.pid <= 0 || r.deps.Windows == nil {
 		return ""
 	}
 	var best desktop.A11yNode
 	var bestArea float64
 	found := false
-	for _, n := range r.snap.nodes {
-		if len(n.Actions) == 0 || n.Bounds.Empty() || !n.Bounds.Contains(p) {
+	for _, n := range snap.nodes { // nodes are never mutated after recordA11ySnap
+		if len(n.Actions) == 0 || !validBounds(n.Bounds) || !n.Bounds.Contains(p) {
 			continue
 		}
-		if area := n.Bounds.W * n.Bounds.H; !found || area < bestArea {
+		if area := n.Bounds.W * n.Bounds.H; !found || area < bestArea || (area == bestArea && n.Ref > best.Ref) {
 			best, bestArea, found = n, area, true
 		}
 	}
 	if !found {
 		return ""
 	}
-	who := best.Role
-	if best.Name != "" {
-		who = fmt.Sprintf("%s %q", best.Role, best.Name)
+	ctx, cancel := context.WithTimeout(ctx, hintFocusTimeout)
+	defer cancel()
+	w, ok, err := r.deps.Windows.Focused(ctx)
+	if err != nil || !ok || w.PID != snap.pid || (!w.Bounds.Empty() && !w.Bounds.Contains(p)) {
+		return ""
 	}
-	return fmt.Sprintf(" That point is inside the %s (snapshot %q, ref %d); click_element acts by name and is steadier than a coordinate.", who, r.snap.id, best.Ref)
+	desc := "role " + hintQuote(best.Role, 32)
+	if best.Name != "" {
+		desc += ", name " + hintQuote(best.Name, 48)
+	}
+	return fmt.Sprintf(" Before this click, that point was inside ref %d (%s) of elements snapshot %q; "+
+		"next time use click_element with that snapshot and ref instead of a coordinate. "+
+		"This click was already sent: do not repeat it.", best.Ref, desc, snap.id)
+}
+
+// hintFocusTimeout bounds the focused-window lookup of the click hint, which delays the click.
+const hintFocusTimeout = 500 * time.Millisecond
+
+// hintQuote renders untrusted screen text on one line, cut to max runes and Go-quoted, so quotes,
+// line breaks and control characters in it cannot end the quote or start a new line.
+func hintQuote(s string, max int) string {
+	r := []rune(oneLine(s))
+	if len(r) > max {
+		r = append(r[:max-1], '…')
+	}
+	return strconv.Quote(string(r))
 }
 
 func elementsDef() *toolDef {

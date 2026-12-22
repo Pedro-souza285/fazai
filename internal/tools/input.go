@@ -88,6 +88,12 @@ func clickDef(name, verb, did, what string, kind core.PulseKind, b desktop.Butto
 				Target: &desktop.Point{X: p.X, Y: p.Y},
 			}
 			return Prepared{Step: step, Run: func(ctx context.Context) (mcp.CallResult, error) {
+				// The hint describes the screen before this click, which may change it. Only a
+				// single left click has a click_element counterpart.
+				hint := ""
+				if b == desktop.ButtonLeft && count == 1 {
+					hint = r.elementHintAt(ctx, p)
+				}
 				err := r.inject(ctx, &g, step.Target, kind, func(ctx context.Context) error {
 					return r.passThrough(ctx, func() error { return r.deps.Input.Click(ctx, p, b, count) })
 				})
@@ -95,7 +101,7 @@ func clickDef(name, verb, did, what string, kind core.PulseKind, b desktop.Butto
 					return mcp.CallResult{}, err
 				}
 				msg := fmt.Sprintf("%s at pixel (%g, %g) of the %s screenshot.", did, x, y, g.out)
-				return textResult(msg + r.elementHintAt(p)), nil
+				return textResult(msg + hint), nil
 			}}, nil
 		},
 	}
