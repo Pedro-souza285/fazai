@@ -20,6 +20,7 @@ type macPanel struct {
 	in     pointerSink
 
 	through bool // the mouse is ignored for a guard
+	keys    [pageKeys]hotKeyOps
 }
 
 var _ surfaceOps = (*macPanel)(nil)
@@ -112,10 +113,14 @@ func (m *macPanel) present(c *canvas, x, y int) error {
 }
 
 func (m *macPanel) destroy() error {
+	var errs []error
+	for k := range pageKeys {
+		errs = append(errs, m.unregisterPageKey(k))
+	}
 	m.p.Close()
 	m.plat.shown.meant(m.number, false, true)
 	m.in = nil
-	return nil
+	return errors.Join(errs...)
 }
 
 // pointer takes the panel's mouse input. fazai's own never counts, whatever its timing. Like a

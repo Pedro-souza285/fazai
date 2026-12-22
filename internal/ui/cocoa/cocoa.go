@@ -93,6 +93,39 @@ type Icon struct {
 	Title                string // for assistive technology
 }
 
+// Key is a shortcut: a virtual key code (Events.h) and Carbon's modifier bits.
+type Key struct{ Code, Mods uint32 }
+
+// Carbon's modifier bits, as Key takes them.
+const (
+	ModCommand = 1 << 8
+	ModShift   = 1 << 9
+	ModOption  = 1 << 11
+	ModControl = 1 << 12
+)
+
+// Input is an event a window that takes the keyboard is about to handle.
+type Input struct {
+	At        uint64 // Uptime when it happened
+	Own       bool   // fazai injected it
+	Secondary bool   // a click that would open a menu
+}
+
+// PromptEvents is what the prompt asks and tells, on the main thread.
+type PromptEvents struct {
+	Allow func(Input) bool // whether to handle an event; one refused is dropped unseen
+	Send  func(string)     // Return
+	Leave func()           // Esc, or the keyboard going to another window
+}
+
+// PromptLook is how the prompt is drawn: colours as 0xRRGGBB, lengths in points.
+type PromptLook struct {
+	Plate, Border, Text, Muted uint32
+	Radius, Inset, Size        float64
+	Placeholder                string
+	Name                       string // for assistive technology
+}
+
 // FontSpec asks for the system font. Size is in points and Weight on the CSS scale.
 type FontSpec struct {
 	Size   float64

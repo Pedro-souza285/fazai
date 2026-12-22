@@ -52,3 +52,19 @@ func NewStatusItem(MenuEvents) (*StatusItem, error) { return nil, ErrUnavailable
 func (*StatusItem) SetIcon(Icon) error              { return ErrUnavailable }
 func (*StatusItem) Cancel()                         {}
 func (*StatusItem) Close()                          {}
+
+// HotKey is never made in this build.
+type HotKey struct{}
+
+func NewHotKey(Key, func(uint64, bool)) (*HotKey, error) { return nil, ErrUnavailable }
+func (*HotKey) Close() error                             { return nil }
+func SystemHas(Key) bool                                 { return false }
+
+// Prompt is never made in this build.
+type Prompt struct{}
+
+func NewPrompt(PromptLook, PromptEvents) (*Prompt, error) { return nil, ErrUnavailable }
+func (*Prompt) Show(Rect) (bool, int, error)              { return false, 0, ErrUnavailable }
+func (*Prompt) Hide() (bool, bool, error)                 { return false, false, ErrUnavailable }
+func (*Prompt) Clear() error                              { return ErrUnavailable }
+func (*Prompt) Close()                                    {}

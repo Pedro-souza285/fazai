@@ -140,7 +140,7 @@ func TestMacMenuFollowsState(t *testing.T) {
 func TestMacWithoutMenuBarItem(t *testing.T) {
 	m := newFakeMac()
 	m.noStatus = errors.New("no room")
-	r := startMacRig(t, m, newHUD(m), newMacCtl())
+	r := startMacRig(t, m, newHUD(m, Options{}), newMacCtl())
 	r.ctl.state(core.StateThinking)
 	r.until("the capsule", func() bool { return r.capsule().visible })
 	r.h.Overlay().Pulse(desktop.Point{X: 1, Y: 1}, core.PulseClick)

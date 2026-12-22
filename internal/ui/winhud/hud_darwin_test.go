@@ -125,25 +125,25 @@ func (noCocoaHost) available() error { return cocoa.ErrUnavailable }
 
 func TestMacRunRefuses(t *testing.T) {
 	never := func() error { t.Error("a guard ran its function"); return nil }
-	h := newHUD(offMainHost{newFakeMac()})
+	h := newHUD(offMainHost{newFakeMac()}, Options{})
 	if err := h.Run(context.Background(), newMacCtl()); err == nil || !strings.Contains(err.Error(), "main thread") {
 		t.Errorf("off the main thread: %v", err)
 	}
 	if err := h.Overlay().HideForCapture(context.Background(), never); err == nil {
 		t.Error("a guard passed without a HUD")
 	}
-	h = newHUD(noCocoaHost{newFakeMac()})
+	h = newHUD(noCocoaHost{newFakeMac()}, Options{})
 	if err := h.Run(context.Background(), newMacCtl()); !errors.Is(err, cocoa.ErrUnavailable) {
 		t.Errorf("without cgo: %v", err)
 	}
 	if err := h.Overlay().PassThrough(context.Background(), never); !errors.Is(err, cocoa.ErrUnavailable) {
 		t.Errorf("a guard without cgo: %v", err)
 	}
-	h = newHUD(newFakeMac())
+	h = newHUD(newFakeMac(), Options{})
 	if err := h.Run(context.Background(), nil); err == nil {
 		t.Error("ran without a controller")
 	}
-	h = newHUD(newFakeMac())
+	h = newHUD(newFakeMac(), Options{})
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := h.Run(ended, newMacCtl()); err != nil {
@@ -189,7 +189,7 @@ func TestMacPassesDoNotNest(t *testing.T) {
 
 func TestMacGuardTimeout(t *testing.T) {
 	// Before Run nothing serves the guards: they wait for it, bounded by their caller.
-	h := newHUD(newFakeMac())
+	h := newHUD(newFakeMac(), Options{})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	err := h.Overlay().HideForCapture(ctx, func() error { t.Error("captured before the HUD ran"); return nil })

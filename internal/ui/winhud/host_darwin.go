@@ -28,6 +28,10 @@ type macHost interface {
 	newPanel(in func(cocoa.Pointer)) (panelOps, error)
 	// newStatus puts fazai in the menu bar.
 	newStatus(cocoa.MenuEvents) (statusOps, error)
+	newPrompt(cocoa.PromptLook, cocoa.PromptEvents) (promptOps, error)
+	// newHotKey takes a shortcut from every app; shortcutTaken is whether macOS uses it itself.
+	newHotKey(k cocoa.Key, pressed func(at uint64, own bool)) (hotKeyOps, error)
+	shortcutTaken(cocoa.Key) bool
 }
 
 // panelOps is a cocoa.Panel.
@@ -71,3 +75,21 @@ func (cocoaHost) newStatus(ev cocoa.MenuEvents) (statusOps, error) {
 	}
 	return s, nil
 }
+
+func (cocoaHost) newPrompt(l cocoa.PromptLook, ev cocoa.PromptEvents) (promptOps, error) {
+	p, err := cocoa.NewPrompt(l, ev)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (cocoaHost) newHotKey(k cocoa.Key, pressed func(uint64, bool)) (hotKeyOps, error) {
+	h, err := cocoa.NewHotKey(k, pressed)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (cocoaHost) shortcutTaken(k cocoa.Key) bool { return cocoa.SystemHas(k) }

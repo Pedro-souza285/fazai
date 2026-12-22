@@ -30,6 +30,8 @@ type fakeMac struct {
 	ss       []cocoa.Screen
 	panels   []*fakePanel
 	status   *fakeStatus
+	prompts  []*fakePrompt
+	keys     map[cocoa.Key]*fakeHotKey
 
 	mu      sync.Mutex
 	server  map[int]cocoa.Window // on screen, as the window server has it
@@ -39,14 +41,16 @@ type fakeMac struct {
 	listErr error
 	last    int // the last window number
 
-	noStatus error // no room in the menu bar; set before Run
+	noStatus error               // no room in the menu bar; set before Run
+	taken    map[cocoa.Key]error // shortcuts another app holds; set before Run
+	systems  bool                // macOS uses every shortcut itself; set before Run
 }
 
 func newFakeMac() *fakeMac {
 	return &fakeMac{
 		sig: make(chan struct{}, 1), inject: make(chan func()), born: time.Now(),
 		ss:     []cocoa.Screen{retina()},
-		server: map[int]cocoa.Window{}, leaving: map[int]int{},
+		server: map[int]cocoa.Window{}, leaving: map[int]int{}, keys: map[cocoa.Key]*fakeHotKey{},
 	}
 }
 
@@ -286,6 +290,90 @@ func (s *fakeStatus) choose(a tray.Action, own bool) {
 	}
 }
 
+// fakeHotKey is a shortcut fazai holds. stuck can't be released.
+type fakeHotKey struct {
+	m       *fakeMac
+	k       cocoa.Key
+	pressed func(at uint64, own bool)
+	stuck   bool
+}
+
+func (m *fakeMac) newHotKey(k cocoa.Key, pressed func(uint64, bool)) (hotKeyOps, error) {
+	if err := m.taken[k]; err != nil {
+		return nil, err
+	}
+	if m.keys[k] != nil {
+		return nil, errors.New("registered twice")
+	}
+	m.keys[k] = &fakeHotKey{m: m, k: k, pressed: pressed}
+	return m.keys[k], nil
+}
+
+func (m *fakeMac) shortcutTaken(cocoa.Key) bool { return m.systems }
+
+func (h *fakeHotKey) Close() error {
+	if h.stuck {
+		return errors.New("not released")
+	}
+	delete(h.m.keys, h.k)
+	return nil
+}
+
+// fakePrompt is the prompt's panel, with the text typed into it. keeps is one that would not
+// give the keyboard up.
+type fakePrompt struct {
+	m                    *fakeMac
+	ev                   cocoa.PromptEvents
+	number               int
+	visible, key, closed bool
+	keeps                bool
+	text                 string
+	at                   cocoa.Rect
+	shows                int
+}
+
+func (m *fakeMac) newPrompt(l cocoa.PromptLook, ev cocoa.PromptEvents) (promptOps, error) {
+	p := &fakePrompt{m: m, ev: ev, number: m.number()}
+	m.prompts = append(m.prompts, p)
+	return p, nil
+}
+
+func (p *fakePrompt) Show(at cocoa.Rect) (bool, int, error) {
+	p.m.order(p.number, cocoa.StatusLevel+2, true)
+	p.visible, p.key, p.at = true, true, at
+	p.shows++
+	return true, p.number, nil
+}
+
+func (p *fakePrompt) Hide() (bool, bool, error) {
+	if p.visible {
+		p.m.order(p.number, cocoa.StatusLevel+2, false)
+	}
+	p.visible, p.key = false, p.keeps
+	return false, p.keeps, nil
+}
+
+func (p *fakePrompt) Clear() error { p.text = ""; return nil }
+
+func (p *fakePrompt) Close() { p.Hide(); p.closed = true }
+
+// types is keys arriving at the panel while it has the keyboard; "\r" is Return and "\x1b" Esc.
+// It reports whether they were let in.
+func (p *fakePrompt) types(s string, in cocoa.Input) bool {
+	if !p.key || !p.ev.Allow(in) {
+		return false
+	}
+	switch s {
+	case "\r":
+		p.ev.Send(p.text)
+	case "\x1b":
+		p.ev.Leave()
+	default:
+		p.text += s
+	}
+	return true
+}
+
 // macRig runs a HUD on a fakeMac.
 type macRig struct {
 	t      testing.TB
@@ -399,7 +487,7 @@ func (c *macCtl) state(s core.State) {
 
 func newMacRig(t testing.TB) *macRig {
 	m := newFakeMac()
-	return startMacRig(t, m, newHUD(m), newMacCtl())
+	return startMacRig(t, m, newHUD(m, Options{}), newMacCtl())
 }
 
 func startMacRig(t testing.TB, m *fakeMac, h *HUD, ctl *macCtl) *macRig {

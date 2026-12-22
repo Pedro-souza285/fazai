@@ -21,6 +21,7 @@ import (
 // off the main thread, for passes they posted. So the main thread never waits for another
 // goroutine while the HUD runs, and nothing can deadlock on it.
 type HUD struct {
+	opts  Options
 	host  macHost
 	q     *uiQueue
 	ov    *overlay
@@ -30,18 +31,30 @@ type HUD struct {
 	quitting atomic.Bool
 
 	// Main-thread state.
-	plat *macPlatform
-	loop *hudLoop
-	menu *macTray // nil without a menu bar item
-	busy bool     // a pass runs: one that comes inside it waits for the next
+	plat   *macPlatform
+	loop   *hudLoop
+	menu   *macTray // nil without a menu bar item
+	prompt *macPrompt
+	hotKey hotKeyOps // the shortcut that opens the prompt, nil when it is off or taken
+	busy   bool      // a pass runs: one that comes inside it waits for the next
+}
+
+// Options are the HUD's choices that core.Settings has no field for.
+type Options struct {
+	// Shortcut opens the prompt from anywhere: a chord such as "ctrl+alt+space". "" is
+	// DefaultShortcut and NoShortcut takes none.
+	Shortcut string
 }
 
 // New makes the HUD. It touches no AppKit: the overlay exists at once, so the core can hold it
 // before Run, and anything it posts waits for the main thread.
-func New() *HUD { return newHUD(cocoaHost{}) }
+func New() *HUD { return NewWith(Options{}) }
 
-func newHUD(host macHost) *HUD {
-	h := &HUD{host: host, q: newUIQueue()}
+// NewWith is New with choices of the caller's.
+func NewWith(o Options) *HUD { return newHUD(cocoaHost{}, o) }
+
+func newHUD(host macHost, o Options) *HUD {
+	h := &HUD{opts: o, host: host, q: newUIQueue()}
 	h.plat = &macPlatform{host: host, shown: newMacPresenter(host.windows)}
 	h.ov, h.ovErr = newOverlay(overlayDeps{
 		Post:       h.q.post,
@@ -70,9 +83,18 @@ func (h *HUD) Overlay() core.Overlay {
 	return h.ov
 }
 
-// Show brings up a part of fazai, from any goroutine.
+// Show opens the prompt for "hud", from any goroutine. Before Run it waits for the HUD.
 func (h *HUD) Show(what string) {
-	slog.Debug("winhud: nothing to show", "what", what)
+	switch what {
+	case "hud":
+		h.later("open the prompt", func() {
+			if h.prompt != nil {
+				h.prompt.open()
+			}
+		})
+	default:
+		slog.Debug("winhud: nothing to show", "what", what)
+	}
 }
 
 // Run shows the HUD until ctx ends or it fails. It owns the main thread meanwhile.
@@ -154,7 +176,14 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	}
 	l := newHUDLoop(h.plat, overlayLink{h.ov}, ctl, time.Now, fail)
 	h.loop = l
+	h.prompt = newMacPrompt(h, ctl)
 	defer func() {
+		if h.hotKey != nil {
+			if e := h.hotKey.Close(); e != nil {
+				slog.Warn("winhud: release the shortcut", "err", e)
+			}
+		}
+		h.prompt.free()
 		if h.menu != nil {
 			h.menu.close()
 			// Last, once nothing else needs the main thread: joins a settings save in flight.
@@ -175,10 +204,15 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	}()
 
 	if err := h.host.start(cocoa.Handler{
-		Wake:    func() { h.pass(nil) },
-		Timer:   h.tick,
-		Screens: func() { h.pass(l.displaysChanged) },
-		Quit:    h.quit,
+		Wake:  func() { h.pass(nil) },
+		Timer: h.tick,
+		Screens: func() {
+			h.pass(func() {
+				h.prompt.close() // its place is the old display's
+				l.displaysChanged()
+			})
+		},
+		Quit: h.quit,
 	}); err != nil {
 		return fmt.Errorf("winhud: %w", err)
 	}
@@ -200,6 +234,7 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 		return err
 	}
 	h.startMenu(ctl, st)
+	h.startShortcut()
 	pump := &eventPump{post: h.q.post, apply: h.apply, fail: fail, ended: func() {
 		// A stream that closes as the daemon shuts down is expected; otherwise the HUD would
 		// sit on stale state, so it stops.
@@ -223,6 +258,7 @@ func (h *HUD) startMenu(ctl core.Controller, st core.Status) {
 		Gate:    h.ov.menuGate,
 		Refused: refusalNotice(h.q.post, h.apply),
 		Open:    func() { h.Show("window") },
+		Type:    func() { h.Show("hud") },
 	}, st)
 	if err == nil {
 		h.menu, err = newMacTray(h.host, m, h.q.post)
@@ -236,7 +272,10 @@ func (h *HUD) startMenu(ctl core.Controller, st core.Status) {
 }
 
 // apply takes one controller event. Main thread.
-func (h *HUD) apply(ev core.Event) { h.loop.apply(ev) }
+func (h *HUD) apply(ev core.Event) {
+	h.loop.apply(ev)
+	h.prompt.follow(ev)
+}
 
 // overlayLink adapts the overlay's registration to the loop's view of it.
 type overlayLink struct{ *overlay }
