@@ -33,6 +33,7 @@ var (
 	procTrackPopupMenuEx         = user32.NewProc("TrackPopupMenuEx")
 	procEndMenu                  = user32.NewProc("EndMenu")
 	procDestroyMenu              = user32.NewProc("DestroyMenu")
+	procInSendMessageEx          = user32.NewProc("InSendMessageEx")
 )
 
 // trayProcs are looked up before the tray makes anything: call reports a missing export as 0,
@@ -41,6 +42,7 @@ var trayProcs = []*windows.LazyProc{
 	procShellNotifyIconW, procCreateIconFromResourceEx, procDestroyIcon, procRegisterWindowMessageW,
 	procPostMessageW, procSetForegroundWindow, procFindWindowExW, procCreatePopupMenu,
 	procAppendMenuW, procTrackPopupMenuEx, procEndMenu, procDestroyMenu,
+	procInSendMessageEx,
 }
 
 const (
@@ -330,7 +332,7 @@ func (w *winTray) message(m uint32, wp, lp uintptr) bool {
 		// Version 4: LOWORD(lParam) is the event, HIWORD(lParam) the icon id, and wParam the
 		// signed screen position to anchor the menu at.
 		if uint16(lp>>16) == trayIconID && trayActivates(uint16(lp)) {
-			w.shell.activated(lowX(wp), lowY(wp), messageTime())
+			w.shell.activated(lowX(wp), lowY(wp), trayMessageTime())
 		}
 		return true
 	case m == wmTrayWork || (m == wmTimer && wp == trayMenuTimer):
@@ -345,6 +347,18 @@ func (w *winTray) message(m uint32, wp, lp uintptr) bool {
 		return true
 	}
 	return false
+}
+
+// trayMessageTime is the stamp of the callback being handled. The taskbar sends it, and
+// GetMessageTime only knows messages taken from the queue: for a sent one it gives an older
+// message's time, or 0, which reads as a click from before the last guard. A sent message is
+// handled as soon as the thread looks at its messages, so now is its time.
+func trayMessageTime() uint32 {
+	// ABI: InSendMessageEx(LPVOID NULL) returns the ISMEX_* flags, 0 for a posted message.
+	if r, _ := call(procInSendMessageEx, 0); r != 0 {
+		return uint32(bootMillis())
+	}
+	return messageTime()
 }
 
 func (w *winTray) wake() error {
