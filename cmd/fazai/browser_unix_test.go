@@ -29,13 +29,13 @@ func writeTestExecutable(t *testing.T, dir string) string {
 	return path
 }
 
+// manifestPaths is every manifest "all" writes below configDir, in order.
 func manifestPaths(configDir string) []string {
-	return []string{
-		filepath.Join(configDir, "google-chrome", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "chromium", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "net.imput.helium", "NativeMessagingHosts", "com.fazai.browser.json"),
-		filepath.Join(configDir, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", "com.fazai.browser.json"),
+	var paths []string
+	for _, dir := range allBrowserDirs {
+		paths = append(paths, filepath.Join(configDir, dir, "NativeMessagingHosts", "com.fazai.browser.json"))
 	}
+	return paths
 }
 
 func TestRunBrowserCommandInstallsAll(t *testing.T) {
@@ -77,10 +77,10 @@ func TestRunBrowserCommandInstallsSingleBrowser(t *testing.T) {
 		dir  string
 		args []string
 	}{
-		{name: "chrome", dir: "google-chrome", args: []string{"install", "--browser", "chrome"}},
-		{name: "chromium", dir: "chromium", args: []string{"install", "--browser=chromium"}},
+		{name: "chrome", dir: chromeDir, args: []string{"install", "--browser", "chrome"}},
+		{name: "chromium", dir: chromiumDir, args: []string{"install", "--browser=chromium"}},
 		{name: "helium", dir: "net.imput.helium", args: []string{"install", "--browser", "helium"}},
-		{name: "brave", dir: filepath.Join("BraveSoftware", "Brave-Browser"), args: []string{"install", "--browser", "brave"}},
+		{name: "brave", dir: braveDir, args: []string{"install", "--browser", "brave"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,7 +120,7 @@ func TestRunBrowserCommandPrintsPathsOnPartialError(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A regular file where the chromium config directory belongs makes the second manifest fail.
-	if err := os.WriteFile(filepath.Join(configDir, "chromium"), []byte("not a directory\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(configDir, chromiumDir), []byte("not a directory\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer

@@ -4,22 +4,19 @@ package ipc
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestDefaultSocketPathUnix(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
-	if got := defaultSocketPath(); got != "/run/user/1000/fazai/fazai.sock" {
-		t.Fatalf("got %q", got)
-	}
-	t.Setenv("XDG_RUNTIME_DIR", "")
-	want := filepath.Join(os.TempDir(), fmt.Sprintf("fazai-%d", os.Getuid()), "fazai", "fazai.sock")
-	if got := defaultSocketPath(); got != want {
-		t.Fatalf("fallback: got %q, want %q", got, want)
+// A path the kernel would cut or refuse is reported with what to do about it.
+func TestListenRefusesALongPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), strings.Repeat("x", maxUnixSocketPath), "fazai.sock")
+	var s Server
+	if err := s.Listen(path); err == nil || !strings.Contains(err.Error(), "FAZAI_SOCKET") {
+		t.Fatalf("got %v, want advice to set FAZAI_SOCKET", err)
 	}
 }
 

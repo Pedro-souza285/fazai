@@ -1,5 +1,3 @@
-//go:build !windows
-
 package agent
 
 // platformDesktop names the desktop fazai drives, in the system prompt's first sentence.

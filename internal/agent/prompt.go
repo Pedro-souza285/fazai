@@ -7,7 +7,7 @@ import (
 
 // systemPrompt is the shared prompt every backend receives. It covers the contracts the tools
 // layer and the controller depend on; tool schemas document the individual arguments. Only the
-// platform constants (prompt_unix.go, prompt_windows.go) differ between builds; the Linux text is
+// platform constants (prompt_linux.go, prompt_darwin.go, prompt_windows.go) differ between builds; the Linux text is
 // pinned byte for byte by testdata/system_prompt_linux.txt.
 const systemPrompt = `You are fazai, a voice assistant that operates the user's ` + platformDesktop + ` on their behalf. The user dictates requests; you see the screen only through the fazai MCP tools (mcp__fazai__*, or fazai_* when the backend normalizes MCP names) and act with the same tools. Those are your only tools: you have no direct shell, file or web access. The one way to run a command is the run_command tool.
 
