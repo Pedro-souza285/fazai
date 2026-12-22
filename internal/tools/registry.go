@@ -114,6 +114,7 @@ type Registry struct {
 	snapSeq uint64    // monotonic sequence assigned when an elements capture starts
 	gen     uint64    // bumps on Reset
 	rev     uint64    // bumps on every recorded shot
+	effects uint64    // bumps after every mutating tool run; dates an accessibility snapshot
 }
 
 // New builds the registry. The screenshot map starts empty: input tools require a screenshot of
@@ -139,6 +140,14 @@ func New(deps Dependencies) (*Registry, error) {
 		r.byName[d.name] = d
 	}
 	return r, nil
+}
+
+// noteEffect records that a mutating tool ran (or tried to), so an accessibility snapshot taken
+// before it no longer describes the screen for the coordinate-click hint.
+func (r *Registry) noteEffect() {
+	r.mu.Lock()
+	r.effects++
+	r.mu.Unlock()
 }
 
 // Reset drops the screenshot and accessibility snapshot maps and bumps the generation, so calls
@@ -185,6 +194,13 @@ func (r *Registry) Prepare(ctx context.Context, name string, raw json.RawMessage
 		return Prepared{}, err
 	}
 	p.Mutates = d.mutates
+	if d.mutates && p.Run != nil {
+		run := p.Run
+		p.Run = func(ctx context.Context) (mcp.CallResult, error) {
+			defer r.noteEffect()
+			return run(ctx)
+		}
+	}
 	p.RequiresTakeover = d.mutates || d.takeover
 	p.Consequential = argBool(args, "consequential")
 	return p, nil
