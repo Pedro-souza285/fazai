@@ -2,6 +2,8 @@ package agent
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"strconv"
 	"syscall"
 	"time"
@@ -13,6 +15,10 @@ import (
 // back from a file still names the process this test started before signalling it.
 func rpcProcStartTime(pid int) (string, error) {
 	p, err := macsys.Lookup(pid)
+	if errors.Is(err, macsys.ErrNoProcess) {
+		// The shared tests look for the error Linux gives for a missing /proc entry.
+		return "", fmt.Errorf("%w: %w", os.ErrNotExist, err)
+	}
 	if err != nil {
 		return "", err
 	}
