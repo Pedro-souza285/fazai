@@ -111,6 +111,14 @@ func TestFocus(t *testing.T) {
 	if len(ff.asked) != 1 || ff.asked[0] != want {
 		t.Fatalf("%+v", ff.asked)
 	}
+	f.recs[1].onScreen = false
+	if err := w.Focus(ctxBG, "mac:1"); err == nil {
+		t.Fatal("reported a window that is not on screen")
+	}
+	f.recs[1].onScreen = true
+	if want.Hidden = true; len(ff.asked) != 2 || ff.asked[1] != want {
+		t.Fatalf("%+v", ff.asked)
+	}
 	// A window behind another of the same application is not in front; under its own sheet it is.
 	behind := window(3, 100, "behind", desktop.Rect{X: 400, Y: 400, W: 700, H: 400})
 	sheet := window(4, 100, "", desktop.Rect{X: 500, Y: 420, W: 200, H: 100})

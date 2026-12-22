@@ -238,7 +238,7 @@ func (w *Windows) Focus(ctx context.Context, id string) error {
 		if r.id != num {
 			continue
 		}
-		err := w.focus.Focus(ctx, ax.Window{PID: r.pid, Title: r.title, Bounds: r.bounds, Front: l.windows[i].Focused},
+		err := w.focus.Focus(ctx, ax.Window{PID: r.pid, Title: r.title, Bounds: r.bounds, Front: l.windows[i].Focused, Hidden: !r.onScreen},
 			func() (bool, error) { return w.inFront(r.id, r.pid) })
 		if err != nil {
 			return fmt.Errorf("macos: focus %s: %w", id, err)

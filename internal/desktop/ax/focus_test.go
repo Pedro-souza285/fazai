@@ -42,6 +42,28 @@ func TestMatchWindow(t *testing.T) {
 	}
 }
 
+// Another window in the place of one that is not on screen is not that one: raising it would leave
+// the user in front of the wrong window.
+func TestMatchHiddenWindow(t *testing.T) {
+	ws := []axWindow[int]{{title: "Inbox", bounds: winRect, focused: true}}
+	for title, want := range map[string]error{"Report": errNoWindow, "Inbox": nil, "In": nil} {
+		if _, err := matchWindow(ws, Window{Title: title, Bounds: winRect, Hidden: true}); !errors.Is(err, want) {
+			t.Errorf("%q: %v", title, err)
+		}
+	}
+
+	f := background()
+	f.wins[0].title = "Inbox"
+	w := formWindow()
+	w.Hidden = true
+	if err := focusRig(t, f).Focus(ctxBG, w, nil); !errors.Is(err, errNoWindow) {
+		t.Fatalf("%v", err)
+	}
+	if got := f.done(); slices.Contains(got, "AXRaise 1") || !slices.Contains(got, "activate") {
+		t.Fatalf("%v", got)
+	}
+}
+
 func focusRig(t *testing.T, f *fakeAX) *focuser[int] {
 	t.Helper()
 	fc := newFocuser[int](f, nil, selfPID)

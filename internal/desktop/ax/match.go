@@ -16,6 +16,7 @@ type Window struct {
 	Title  string       // "" when unknown: without the Screen Recording permission macOS hides it
 	Bounds desktop.Rect // global points
 	Front  bool         // the list says it is the application's front window
+	Hidden bool         // it is not on screen: minimized, on another Space or a background tab
 }
 
 // axWindow is one of an application's windows as Accessibility lists it.
@@ -44,11 +45,13 @@ func sameTitle(ax, listed string) bool {
 }
 
 // matchWindow returns the index of the one window want describes, or an error when none or more
-// than one fits: acting on the wrong window is worse than not acting.
+// than one fits: acting on the wrong window is worse than not acting. A window that is not on screen
+// needs its title to agree even when it is the only one: Accessibility may not list it, and the one
+// in its place is then another (two full-size windows on two Spaces, or two tabs).
 func matchWindow[E comparable](ws []axWindow[E], want Window) (int, error) {
 	var fit []int
 	for i, w := range ws {
-		if sameRect(w.bounds, want.Bounds) {
+		if sameRect(w.bounds, want.Bounds) && (!want.Hidden || sameTitle(w.title, want.Title)) {
 			fit = append(fit, i)
 		}
 	}
