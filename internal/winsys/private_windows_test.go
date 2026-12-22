@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -865,5 +866,90 @@ func TestDiscardReportsFailure(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "gone")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("discarded file still exists: %v", err)
+	}
+}
+
+// The SID readers agree with the known fields of a SID held in Go memory, where x/sys's own
+// accessors abort a race build.
+func TestSIDReaders(t *testing.T) {
+	for _, c := range []struct {
+		sid  string
+		auth windows.SidIdentifierAuthority
+		sub  []uint32
+	}{
+		{"S-1-5-21-1-2-3-1001", windows.SECURITY_NT_AUTHORITY, []uint32{21, 1, 2, 3, 1001}},
+		{"S-1-5-18", windows.SECURITY_NT_AUTHORITY, []uint32{18}},
+		{"S-1-1-0", windows.SECURITY_WORLD_SID_AUTHORITY, []uint32{0}},
+	} {
+		sid, err := windows.StringToSid(c.sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := sidSubAuthorityCount(sid); int(n) != len(c.sub) {
+			t.Errorf("%s: %d sub-authorities, want %d", c.sid, n, len(c.sub))
+		}
+		if a := sidAuthority(sid); a != c.auth {
+			t.Errorf("%s: authority %v, want %v", c.sid, a, c.auth)
+		}
+		if sub := sidSubAuthorities(sid); !slices.Equal(sub, c.sub) {
+			t.Errorf("%s: sub-authorities %v, want %v", c.sid, sub, c.sub)
+		}
+	}
+}
+
+// aceSID bounds every SID read by the ACE's own size and rejects a malformed SID before
+// formatting it, on an ACE held in Go memory: the race build's checkptr sees each read.
+func TestACESIDRejectsMalformedSIDs(t *testing.T) {
+	type sidBytes struct {
+		rev, count byte
+		auth       [6]byte
+		subs       []uint32
+	}
+	nt := [6]byte{0, 0, 0, 0, 0, 5}
+	for _, c := range []struct {
+		name    string
+		aceSize uint16
+		sid     sidBytes
+		want    string // the SID string, or a fragment of the error
+		ok      bool
+	}{
+		{"local system", 20, sidBytes{1, 1, nt, []uint32{18}}, "S-1-5-18", true},
+		{"padded", 24, sidBytes{1, 1, nt, []uint32{18}}, "S-1-5-18", true},
+		{"account", 36, sidBytes{1, 5, nt, []uint32{21, 1, 2, 3, 1001}}, "S-1-5-21-1-2-3-1001", true},
+		{"no room for the header", 15, sidBytes{1, 1, nt, []uint32{18}}, "too short for a SID", false},
+		{"empty ACE", 0, sidBytes{1, 1, nt, []uint32{18}}, "too short for a SID", false},
+		{"count past the ACE", 20, sidBytes{1, 2, nt, []uint32{21, 1}}, "too short for its 16-byte SID", false},
+		{"count past the maximum", 128, sidBytes{1, 16, nt, make([]uint32, 16)}, "more than 15", false},
+		{"count 255", 128, sidBytes{1, 255, nt, nil}, "more than 15", false},
+		{"revision 2", 20, sidBytes{2, 1, nt, []uint32{18}}, "invalid SID", false},
+		{"revision 0", 20, sidBytes{0, 1, nt, []uint32{18}}, "invalid SID", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// Word-aligned like an ACL, and larger than every AceSize above, so the only bound on
+			// a read is the one aceSID applies.
+			words := new([64]uint32)
+			buf := unsafe.Slice((*byte)(unsafe.Pointer(words)), len(words)*4)
+			binary.LittleEndian.PutUint16(buf[2:], c.aceSize)
+			buf[8], buf[9] = c.sid.rev, c.sid.count
+			copy(buf[10:16], c.sid.auth[:])
+			for i, s := range c.sid.subs {
+				binary.LittleEndian.PutUint32(buf[16+4*i:], s)
+			}
+			// Filler where a read past AceSize would land: a parsed SID would show it.
+			for i := 16 + 4*len(c.sid.subs); i < len(buf); i++ {
+				buf[i] = 0xee
+			}
+			got, err := aceSID((*windows.ACCESS_ALLOWED_ACE)(unsafe.Pointer(words)), 7)
+			runtime.KeepAlive(words)
+			if c.ok {
+				if err != nil || got != c.want {
+					t.Fatalf("aceSID = %q, %v, want %q", got, err, c.want)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "ACE 7") {
+				t.Fatalf("aceSID = %q, %v, want an ACE 7 error containing %q", got, err, c.want)
+			}
+		})
 	}
 }

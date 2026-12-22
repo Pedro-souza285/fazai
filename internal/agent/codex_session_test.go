@@ -75,6 +75,10 @@ func runFakeCodexVersion(scenario string) int {
 	fakeCodexLog(record, map[string]any{
 		"kind": "version", "pid": os.Getpid(), "argv": os.Args[1:], "cwd": cwd, "env": os.Environ(),
 	})
+	if scenario == "versionhang" {
+		// Bounded, but far longer than any limit the test sets: only the probe's deadline ends it.
+		time.Sleep(time.Minute)
+	}
 	out, exit := fakeCodexVersionOutput(scenario)
 	_, _ = os.Stdout.WriteString(out)
 	return exit

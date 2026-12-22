@@ -125,13 +125,13 @@ func currentAccount() (account, error) {
 	if err != nil {
 		return account{}, err
 	}
-	n := uint32(sid.SubAuthorityCount())
+	sub := sidSubAuthorities(sid)
 	a := account{name: name, domain: domain, computer: computer, user: use == windows.SidTypeUser}
 	// A local or domain account SID is S-1-5-21-x-y-z-RID: five sub-authorities.
-	if sid.IdentifierAuthority() == windows.SECURITY_NT_AUTHORITY && n == 5 &&
-		sid.SubAuthority(0) == windows.SECURITY_NT_NON_UNIQUE_RID {
+	if sidAuthority(sid) == windows.SECURITY_NT_AUTHORITY && len(sub) == 5 &&
+		sub[0] == windows.SECURITY_NT_NON_UNIQUE_RID {
 		a.local = true
-		a.rid = sid.SubAuthority(n - 1)
+		a.rid = sub[4]
 	}
 	return a, nil
 }

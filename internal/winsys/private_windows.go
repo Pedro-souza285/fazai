@@ -742,6 +742,29 @@ func readSecurity(h windows.Handle) (securityView, *windows.ACL, error) {
 	return v, dacl, nil
 }
 
+// The three readers below take a SID's fields from its own bytes (winnt.h SID: revision,
+// sub-authority count, 6-byte authority, then the sub-authorities). x/sys gets them through
+// advapi32 calls that return an address as a uintptr; turning that back into a pointer into Go
+// memory is invalid, and the race detector's checkptr aborts the process on it. Each one needs a
+// SID already known to hold the bytes it reads: a bounds check or IsValid.
+
+func sidSubAuthorityCount(sid *windows.SID) uint8 {
+	return *(*uint8)(unsafe.Add(unsafe.Pointer(sid), 1))
+}
+
+func sidAuthority(sid *windows.SID) windows.SidIdentifierAuthority {
+	return *(*windows.SidIdentifierAuthority)(unsafe.Add(unsafe.Pointer(sid), 2))
+}
+
+// sidSubAuthorities aliases the SID's memory.
+func sidSubAuthorities(sid *windows.SID) []uint32 {
+	n := sidSubAuthorityCount(sid)
+	if n == 0 {
+		return nil // no bytes follow the header to point at
+	}
+	return unsafe.Slice((*uint32)(unsafe.Add(unsafe.Pointer(sid), sidHeaderSize)), n)
+}
+
 // aceSID reads the SID of an allow or deny ACE, never past AceSize. GetAce has already checked
 // that the ACE lies inside its ACL.
 func aceSID(a *windows.ACCESS_ALLOWED_ACE, i uint32) (string, error) {
@@ -753,7 +776,7 @@ func aceSID(a *windows.ACCESS_ALLOWED_ACE, i uint32) (string, error) {
 	// SidStart (offset 8, asserted above) and its 8-byte header is inside AceSize per the check
 	// just made. The ACE lives inside the caller's descriptor, which the caller keeps alive.
 	sid := (*windows.SID)(unsafe.Pointer(&a.SidStart))
-	if err := checkACESID(size, sid.SubAuthorityCount(), true); err != nil {
+	if err := checkACESID(size, sidSubAuthorityCount(sid), true); err != nil {
 		return "", fmt.Errorf("ACE %d: %w", i, err)
 	}
 	if !sid.IsValid() {

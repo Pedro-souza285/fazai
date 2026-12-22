@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -20,8 +19,10 @@ import (
 const CodexMinimumVersion = "0.177.4"
 
 const (
-	codexClientName          = "fazai"
-	codexVersionProbeTimeout = 5 * time.Second
+	codexClientName = "fazai"
+	// A cold or loaded machine can take several seconds just to start the CLI (a Node shim, a
+	// first antivirus scan), so the probe gets the same budget as the app-server's startup.
+	codexVersionProbeTimeout = codexStartupTimeout
 	codexVersionMaxOutput    = 64 << 10
 	codexVersionMaxToken     = 40
 	codexDoctorHint          = "Run fazai doctor to check the installation."
@@ -168,7 +169,11 @@ func checkCodexVersion(ctx context.Context, spec *codexLaunchSpec, run codexVers
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("agent: Codex version probe: %w", err)
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, codexVersionProbeTimeout)
+	timeout := spec.probeTimeout
+	if timeout <= 0 {
+		timeout = codexVersionProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := run(probeCtx, tools.Cmd{
 		Argv:      append(append([]string{spec.exe}, spec.lead...), "--version"),
