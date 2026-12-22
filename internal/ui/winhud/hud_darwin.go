@@ -256,9 +256,9 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	h.startMenu(ctl, st)
 	h.startShortcut()
 	pump := &eventPump{post: h.q.post, apply: h.apply, fail: fail, ended: func() {
-		// A stream that closes as the daemon shuts down is expected; otherwise the HUD would
-		// sit on stale state, so it stops.
-		if ctx.Err() == nil {
+		// A stream that closes as the daemon shuts down, or as the user quits, is expected;
+		// otherwise the HUD would sit on stale state, so it stops.
+		if ctx.Err() == nil && !h.quitting.Load() {
 			fail(errStreamEnded)
 		}
 	}}

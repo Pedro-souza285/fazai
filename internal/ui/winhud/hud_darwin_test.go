@@ -121,6 +121,19 @@ func TestMacEndClosesTheMenu(t *testing.T) {
 	}
 }
 
+// The events may end before Run does once the user quit: that is no failure of the HUD's.
+func TestMacQuitOutlivesTheStream(t *testing.T) {
+	r := newMacRig(t)
+	r.main(func() {
+		r.m.h.Quit()
+		close(r.ctl.events)
+		time.Sleep(20 * time.Millisecond) // the pump sees it while the main thread is here
+	})
+	if err := r.wait(); err != nil {
+		t.Errorf("Run: %v", err)
+	}
+}
+
 func TestMacEndedStreamStopsTheHUD(t *testing.T) {
 	r := newMacRig(t)
 	close(r.ctl.events)
