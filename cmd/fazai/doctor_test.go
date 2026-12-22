@@ -7,11 +7,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/browser"
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/health"
@@ -236,8 +236,8 @@ func TestDoctorCheckerUsesSelectedAgentProbe(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			posixOnly(t) // the fake CLIs are shell scripts
-			if runtime.GOOS == "darwin" {
-				t.Skip("macOS has no private storage for agent checks yet, so they fail closed")
+			if err := agent.OpenCodeUnsupported(); err != nil && c.agent == core.AgentOpenCode {
+				t.Skip(err)
 			}
 			bin := t.TempDir()
 			p := filepath.Join(bin, string(c.agent))
@@ -485,11 +485,14 @@ func TestDoctorCheckerSelectsAgentWithoutRunningIt(t *testing.T) {
 			if err := doctor(context.Background(), &out, &health.Checker{Probes: probes}); err == nil {
 				t.Fatalf("a missing %s passed doctor:\n%s", c.label, out.String())
 			}
-			got := out.String()
-			if !strings.Contains(got, "  fail  "+c.label) || !strings.Contains(got, "isn't installed") {
+			got, want := out.String(), "isn't installed"
+			if c.agent == core.AgentOpenCode && agent.OpenCodeUnsupported() != nil {
+				want = "isn't supported"
+			}
+			if !strings.Contains(got, "  fail  "+c.label) || !strings.Contains(got, want) {
 				t.Fatalf("output lacks the missing %s:\n%s", c.label, got)
 			}
-			if c.agent != core.AgentClaude && strings.Contains(got, "Claude Code") {
+			if c.agent != core.AgentClaude && strings.Contains(got, "  fail  Claude Code") {
 				t.Fatalf("output says Claude Code for %s:\n%s", c.agent, got)
 			}
 		})
