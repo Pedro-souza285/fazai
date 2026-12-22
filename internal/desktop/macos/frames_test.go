@@ -60,6 +60,18 @@ func TestFramesAbandoned(t *testing.T) {
 	}
 }
 
+// Nothing is captured for a caller that already left.
+func TestFramesCancelled(t *testing.T) {
+	f := &frames{drop: func(uintptr) {}}
+	ctx, cancel := context.WithCancel(ctxBG)
+	cancel()
+	for range 50 {
+		if _, err := f.request(ctx, func(uint64) { t.Fatal("started") }); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Every image is either handed over or dropped, whoever wins.
 func TestFramesRace(t *testing.T) {
 	var d drops

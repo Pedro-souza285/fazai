@@ -30,6 +30,9 @@ type frames struct {
 // request calls start with a number and waits until deliver gets the answer to it, or ctx ends. The
 // answer to an abandoned request is dropped when it comes.
 func (f *frames) request(ctx context.Context, start func(token uint64)) (uintptr, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err // the select below may still pick a free slot
+	}
 	f.once.Do(func() { f.slots = make(chan struct{}, maxPending) })
 	select {
 	case f.slots <- struct{}{}:
