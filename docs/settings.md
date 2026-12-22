@@ -54,6 +54,8 @@ The valid values are Low, Medium, High, X-high and Max (`low`, `medium`, `high`,
 | conversation history | `~/.local/state/fazai/history/` (or `$XDG_STATE_HOME/fazai`), one JSON file per conversation |
 | daemon socket | `$XDG_RUNTIME_DIR/fazai/fazai.sock` |
 
+These are the Linux paths. [Windows](./windows.md#settings-and-data) and [macOS](./macos.md#settings-and-data) have their own.
+
 History holds your requests, the agent's answers and a one-line summary of each step. It never holds screenshots or audio. Delete conversations from the Conversations page, or remove the folder.
 
 `settings.json` is written by the window; you rarely need to edit it. If you do, stop the daemon first. Fields you leave out keep their defaults, and if fazai can't read the file it reports the problem and runs with the defaults. The field names are `agent` (`claude`, `codex` or `opencode`, with empty meaning `claude`), `model`, `effort`, `approvals` (`consequential`, `everything`, `nothing` or `yolo`), `need_takeover`, `language`, `continue_within` (in nanoseconds), `show_overlay` and `hud_edge` (`top` or `bottom`).

@@ -1,8 +1,8 @@
 # Keeping Linux and Windows in step
 
 The Windows port lives beside the Linux code, not in a fork of it: most packages are shared, and
-each platform adds only its own files. macOS follows the same split, but has no desktop backend or
-UI yet: there, fazai compiles, passes the shared tests and runs `--demo --headless`. This page is the routine for changes going either way.
+each platform adds only its own files. macOS follows the same split, and [fazai on macOS](./macos.md)
+says what is still untested there. This page is the routine for changes going either way.
 
 ## How the code is split
 
