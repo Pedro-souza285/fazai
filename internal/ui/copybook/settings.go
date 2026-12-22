@@ -91,6 +91,11 @@ const (
 	// button's pressed state carries the choice for assistive technology.
 	SettingsSelectedMark Key = "✓"
 
+	// The native Windows window names itself and its model list, which GTK gets from the
+	// app window and from the rows.
+	SettingsWindowTitle Key = "fazai settings"
+	SettingsModelList   Key = "Vision models"
+
 	// settingsSaveFailed leads a controller error, which follows as its own sentence.
 	settingsSaveFailed = "Couldn't save your settings."
 )

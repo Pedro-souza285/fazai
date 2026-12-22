@@ -81,6 +81,8 @@ type uiThread struct {
 	quitting   atomic.Bool
 	threadID   uint32
 	timerID    uintptr
+	// filter, when set, sees each window message before dispatch; true consumes it.
+	filter func(*msg) bool
 }
 
 // newUIThread prepares the calling goroutine's locked OS thread.
@@ -190,6 +192,7 @@ func (t *uiThread) pump(timer func()) (quit bool, err error) {
 				}
 				timer()
 			}
+		case t.filter != nil && t.filter(&m):
 		default:
 			// ABI: DispatchMessageW(const MSG*) calls the window procedure; its result is the
 			// procedure's and carries no error.

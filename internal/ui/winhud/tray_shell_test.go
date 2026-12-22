@@ -694,6 +694,7 @@ func guardedShell(t *testing.T) (*testRig, *shellRig) {
 	r := newShellRig(t, core.StateIdle, nil)
 	m, err := newTrayModel(trayModelDeps{
 		Ctl: r.ctl, Quit: func() {}, Gate: o.o.menuGate, Refused: func(error) {},
+		Open: func() {},
 	}, core.Status{State: core.StateIdle, Settings: core.DefaultSettings()})
 	if err != nil {
 		t.Fatal(err)

@@ -161,3 +161,40 @@ func TestLiveCapture(t *testing.T) {
 		}
 	}
 }
+
+// The class is what marks fazai's settings window. The window made here is never shown.
+func TestNativeInfoMarksTheSettingsClass(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	def := user32.NewProc("DefWindowProcW")
+	if err := def.Find(); err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(SettingsWindowClass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc := struct {
+		size, style                        uint32
+		proc                               uintptr
+		clsExtra, wndExtra                 int32
+		instance, icon, cursor, background uintptr
+		menu, class                        *uint16
+		iconSm                             uintptr
+	}{proc: def.Addr(), class: name}
+	wc.size = uint32(unsafe.Sizeof(wc))
+	if atom, err := call(user32.NewProc("RegisterClassExW"), uintptr(unsafe.Pointer(&wc))); atom == 0 {
+		t.Fatal(err)
+	}
+	hwnd, err := call(user32.NewProc("CreateWindowExW"), 0, uintptr(unsafe.Pointer(name)), 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0)
+	runtime.KeepAlive(name)
+	if hwnd == 0 {
+		t.Fatal(err)
+	}
+	defer call(user32.NewProc("DestroyWindow"), hwnd)
+	in, ierr := nativeWindows{}.info(hwnd)
+	if ierr != nil || !in.own {
+		t.Fatalf("info = %+v, %v: want it marked as fazai's", in, ierr)
+	}
+}

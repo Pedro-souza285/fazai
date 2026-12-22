@@ -266,3 +266,12 @@ func TestRegressionFocusCancelledDuringNudgeHasNoSideEffects(t *testing.T) {
 		t.Errorf("focused after cancel: %v", f.calls)
 	}
 }
+
+// fazai's own settings window is never listed or focused, so the agent cannot change its own
+// permissions.
+func TestFazaiSettingsWindowIsOutOfReach(t *testing.T) {
+	own := windowInfo{hwnd: 7, visible: true, title: "fazai settings", appWindow: true, own: true}
+	if switchable(own) {
+		t.Fatal("fazai's settings window is switchable")
+	}
+}

@@ -212,25 +212,15 @@ func (p *Page) buildStrips() *gtk.ScrolledWindow {
 // list scrolls inside it. Effort is the last row so OpenCode can hide the row and its own
 // hairline without disturbing the picker.
 func (p *Page) buildAgent() *gtk.Box {
-	p.agent = p.newChoice(copybook.SettingsAgent, copybook.SettingsAgentHint, []option{
-		{value: string(core.AgentClaude), label: copybook.AgentName(core.AgentClaude)},
-		{value: string(core.AgentCodex), label: copybook.AgentName(core.AgentCodex)},
-		{value: string(core.AgentOpenCode), label: copybook.AgentName(core.AgentOpenCode)},
-	}, func(f *Form, v string) {
+	p.agent = p.newChoice(copybook.SettingsAgent, copybook.SettingsAgentHint, AgentOptions(), func(f *Form, v string) {
 		if p.st.setAgent(core.AgentKind(v)) {
 			p.syncAgentSearch()
 			p.requestModelsForDraft()
 		}
 	})
 	p.picker = newModelPicker(p)
-	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, []option{
-		{value: "", label: copybook.SettingsEffortDefault},
-		{value: "low", label: copybook.SettingsEffortLow},
-		{value: "medium", label: copybook.SettingsEffortMedium},
-		{value: "high", label: copybook.SettingsEffortHigh},
-		{value: "xhigh", label: copybook.SettingsEffortXHigh},
-		{value: "max", label: copybook.SettingsEffortMax},
-	}, func(f *Form, v string) { f.Effort = v })
+	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, EffortOptions(),
+		func(f *Form, v string) { f.Effort = v })
 
 	g := gtk.NewBox(gtk.OrientationVertical, style.LabelGap)
 	g.Append(newLabel(copybook.Text(copybook.SettingsGroupAgent), style.ClassTitle))
@@ -249,12 +239,8 @@ func (p *Page) buildAgent() *gtk.Box {
 
 func (p *Page) buildApprovals() *gtk.Box {
 	p.approvalWarning = newWrapped(copybook.Text(copybook.SettingsYoloWarning), style.ClassStrong)
-	p.approvals = p.newChoice(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, []option{
-		{value: string(core.ApproveConsequential), label: copybook.SettingsApproveImportant},
-		{value: string(core.ApproveEverything), label: copybook.SettingsApproveEvery},
-		{value: string(core.ApproveNothing), label: copybook.SettingsApproveCommands},
-		{value: string(core.ApproveYolo), label: copybook.SettingsApproveYolo, detail: copybook.SettingsYoloWarning},
-	}, func(f *Form, v string) { f.Approvals = core.ApprovalMode(v) })
+	p.approvals = p.newChoice(copybook.SettingsApprovals, copybook.SettingsApprovalsHint, ApprovalOptions(),
+		func(f *Form, v string) { f.Approvals = core.ApprovalMode(v) })
 	p.takeover = p.newSwitch(copybook.SettingsTakeover, copybook.SettingsTakeoverHint,
 		func(f *Form, on bool) { f.NeedTakeover = on })
 	approvalControl := gtk.NewBox(gtk.OrientationVertical, style.Space8)
@@ -278,10 +264,8 @@ func (p *Page) buildDictation() *gtk.Box {
 func (p *Page) buildScreen() *gtk.Box {
 	p.overlay = p.newSwitch(copybook.SettingsOverlay, copybook.SettingsOverlayHint,
 		func(f *Form, on bool) { f.ShowOverlay = on })
-	p.edge = p.newChoice(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, []option{
-		{value: "top", label: copybook.SettingsEdgeTop},
-		{value: "bottom", label: copybook.SettingsEdgeBottom},
-	}, func(f *Form, v string) { f.HUDEdge = v })
+	p.edge = p.newChoice(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, EdgeOptions(),
+		func(f *Form, v string) { f.HUDEdge = v })
 	return group(copybook.SettingsGroupScreen,
 		inlineRow(copybook.SettingsOverlay, copybook.SettingsOverlayHint, p.overlay),
 		inlineRow(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, p.edge.box))
@@ -343,14 +327,6 @@ func (p *Page) newSwitch(title, hint copybook.Key, set func(*Form, bool)) *gtk.S
 	return s
 }
 
-// option is one segment of a choice: the value it stores, its label and any extra copy its
-// accessible description needs beyond the row's shared title and hint.
-type option struct {
-	value  string
-	label  copybook.Key
-	detail copybook.Key
-}
-
 // choice is an inline segmented choice for a short enum: a row of grouped toggle buttons,
 // at most one pressed. The pressed segment shows a check mark in a slot every segment
 // reserves, so choosing never shifts the row, plus the selected fill; assistive technology
@@ -363,7 +339,7 @@ type choice struct {
 	values  []string
 }
 
-func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form, string)) *choice {
+func (p *Page) newChoice(title, hint copybook.Key, opts []Option, set func(*Form, string)) *choice {
 	c := &choice{box: gtk.NewBox(gtk.OrientationHorizontal, style.Space2)}
 	c.box.SetHAlign(gtk.AlignStart)
 	c.box.SetVAlign(gtk.AlignCenter)
@@ -380,15 +356,15 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 		inner.Append(mark)
 		// Ellipsized, so a narrow window shrinks the segments instead of widening the
 		// page; the accessible name stays whole.
-		text := newLabel(copybook.Text(o.label))
+		text := newLabel(copybook.Text(o.Label))
 		text.SetEllipsize(pango.EllipsizeEnd)
 		inner.Append(text)
 		b.SetChild(inner)
 		optionAbout := about
-		if o.detail != "" {
-			optionAbout += " " + copybook.Text(o.detail)
+		if o.Detail != "" {
+			optionAbout += " " + copybook.Text(o.Detail)
 		}
-		describe(b, copybook.Text(o.label), optionAbout)
+		describe(b, copybook.Text(o.Label), optionAbout)
 
 		press := gtk.NewGestureClick()
 		press.SetName(selectOnPress)
@@ -400,7 +376,7 @@ func (p *Page) newChoice(title, hint copybook.Key, opts []option, set func(*Form
 		})
 		b.AddController(press)
 
-		value := o.value
+		value := o.Value
 		b.ConnectToggled(func() {
 			c.render()
 			if !b.Active() || p.syncing || p.st.closed || p.st.form == nil {
@@ -577,16 +553,7 @@ func (p *Page) refresh() {
 // requestModelsForDraft asks for the draft agent's catalog when nothing is in flight and
 // nothing is cached. Only actions that can open or switch the draft agent call it; rendering
 // never does I/O.
-func (p *Page) requestModelsForDraft() {
-	agent := p.st.agent()
-	if agent == "" {
-		return
-	}
-	view := p.st.catalogView(agent)
-	if !view.Loading && !view.Loaded {
-		p.st.requestModels(agent)
-	}
-}
+func (p *Page) requestModelsForDraft() { p.st.requestModelsForDraft() }
 
 // syncAgentSearch updates the search field after a real agent switch cleared the stored
 // query, without counting as a user edit.

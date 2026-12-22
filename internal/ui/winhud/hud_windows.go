@@ -18,8 +18,8 @@ import (
 )
 
 // HUD is fazai's face on Windows: the capsule on its own locked OS thread, with the overlay
-// that guards captures and pointer input. The Windows HUD has no text entry, main window,
-// settings page or history; those stay with `fazai ctl` and the tray.
+// that guards captures and pointer input, and the settings window. The Windows HUD has no text
+// entry, main window or history; those stay with `fazai ctl` and the tray.
 //
 // From PR #3 (4e23de0): the native layered-window HUD and its message loop, rebuilt on the
 // phase 2 model, overlay guards and controller contracts.
@@ -34,12 +34,18 @@ type HUD struct {
 	loop *hudLoop
 
 	notif *winTray // nil without a tray; Run reads it once the UI thread ended
+
+	prefs *settingsWindow
+	// prefsRef is the settings window's place among the guarded surfaces. UI-thread state.
+	prefsRef  *surfaceRef
+	prefsHWND uintptr
 }
 
 // New makes the HUD. It touches no window: the overlay exists at once, so the core can hold
 // it before Run, and anything it posts waits for the UI thread.
 func New() *HUD {
 	h := &HUD{q: newUIQueue()}
+	h.prefs = newSettingsWindow(h.settingsHost())
 	h.ov, h.ovErr = newOverlay(overlayDeps{
 		Post:       h.q.post,
 		Done:       h.q.done(),
@@ -64,9 +70,15 @@ func (h *HUD) Overlay() core.Overlay {
 	return h.ov
 }
 
-// Show has nothing to open on Windows: there is no text entry or main window.
+// Show opens the settings window for "window" (and "settings"), from any goroutine. There is
+// no text entry on Windows, so "hud" shows nothing.
 func (h *HUD) Show(what string) {
-	slog.Debug("winhud: nothing to show on Windows", "what", what)
+	switch what {
+	case "window", "settings":
+		h.prefs.open()
+	default:
+		slog.Debug("winhud: nothing to show on Windows", "what", what)
+	}
 }
 
 // Run shows the HUD until ctx ends or it fails. It runs the UI on a new goroutine locked to
@@ -95,12 +107,16 @@ func (h *HUD) Run(ctx context.Context, ctl core.Controller) error {
 	if h.notif != nil {
 		h.notif.join()
 	}
+	h.prefs.join()
 	return err
 }
 
 // shutdownEarly releases overlay waiters when the UI thread never starts: the queue's done
 // wakes them, and nothing posted ever runs. The overlay has no windows yet.
-func (h *HUD) shutdownEarly() { h.q.stop() }
+func (h *HUD) shutdownEarly() {
+	h.q.stop()
+	h.prefs.q.stop()
+}
 
 // run is the UI thread. The process is already per-monitor DPI aware (the daemon prepares the
 // platform before New; native tests do it themselves). Cleanup order matters: the context
@@ -112,7 +128,7 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 	if err != nil {
 		// This goroutine is the UI thread, so the overlay may close here.
 		err = errors.Join(err, h.ov.close())
-		h.q.stop()
+		h.shutdownEarly()
 		return err
 	}
 	var (
@@ -144,6 +160,8 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 		if h.notif != nil {
 			h.notif.stop() // Run joins it, off this thread
 		}
+		h.releaseSettings() // out of the guards before its window goes
+		h.prefs.stop()      // Run joins it, off this thread
 		close(stopAll)
 		if unsub != nil {
 			unsub()
@@ -186,7 +204,12 @@ func (h *HUD) run(ctx context.Context, ctl core.Controller) (err error) {
 			record(qerr)
 		}
 	})
-	pump := &eventPump{post: h.q.post, apply: l.apply, fail: fail, ended: func() {
+	h.prefs.start(ctl)
+	apply := func(ev core.Event) {
+		l.apply(ev)
+		h.prefs.event(ev)
+	}
+	pump := &eventPump{post: h.q.post, apply: apply, fail: fail, ended: func() {
 		// A stream that closes as the daemon shuts down is expected; otherwise the HUD would
 		// sit on stale state, so it stops.
 		if ctx.Err() == nil {
@@ -211,8 +234,12 @@ func (h *HUD) startTray(ctl core.Controller, st core.Status, quit func()) *winTr
 				slog.Debug("winhud: quit from the tray", "err", err)
 			}
 		},
-		Gate:    h.ov.menuGate,
-		Refused: refusalNotice(h.q.post, h.loop.apply),
+		Gate: h.ov.menuGate,
+		Refused: refusalNotice(h.q.post, func(ev core.Event) {
+			h.loop.apply(ev)
+			h.prefs.event(ev)
+		}),
+		Open: func() { h.Show("window") },
 	}, st)
 	if err != nil {
 		slog.Warn("winhud: tray unavailable", "err", err)

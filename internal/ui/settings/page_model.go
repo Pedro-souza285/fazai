@@ -250,6 +250,19 @@ func (s *state) savedAgent() core.AgentKind {
 	return effectiveAgent(s.form.base.Agent)
 }
 
+// requestModelsForDraft asks for the draft agent's catalog when nothing is in flight and
+// nothing is cached.
+func (s *state) requestModelsForDraft() {
+	agent := s.agent()
+	if agent == "" {
+		return
+	}
+	view := s.catalogView(agent)
+	if !view.Loading && !view.Loaded {
+		s.requestModels(agent)
+	}
+}
+
 // dismiss hides the current notice.
 func (s *state) dismiss() { s.notice = "" }
 

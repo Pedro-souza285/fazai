@@ -31,6 +31,9 @@ const (
 	rolePassive surfaceRole = iota
 	// roleInteractive takes clicks (the HUD's buttons) except while a pointer guard holds it.
 	roleInteractive
+	// roleWindow is the settings window. It takes keys as well as clicks, so letting input
+	// through is not enough: its setPassThrough always refuses and a pointer guard hides it.
+	roleWindow
 )
 
 // overlayPlatform is what the guards need from Windows beyond one window: display affinity and
