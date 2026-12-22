@@ -278,6 +278,70 @@ func TestSetText(t *testing.T) {
 	}
 }
 
+// Adding to a text is checked like any other change. Only a text that was not read to its end can't
+// tell.
+func TestSetTextThatContinuesTheOldOne(t *testing.T) {
+	f := form()
+	g := start(t, f, Config{})
+	to := func(s desktop.A11ySnapshot) int { return find(t, s, "To").Ref }
+	s := snap(t, g, desktop.A11yQuery{})
+	if err := g.SetText(ctxBG, s.ID, to(s), "ana@example.com, bia@example.com"); !errors.Is(err, ErrActionUnconfirmed) {
+		t.Fatalf("an ignored addition: %v", err)
+	}
+	for shown, same := range map[string]bool{
+		strings.Repeat("x", textUnits):                  true,
+		strings.Repeat("x", textUnits-1):                true, // cut before a pair
+		strings.Repeat("\U0001F600", textUnits/2):       true,
+		strings.Repeat("x", textUnits-2):                false,
+		strings.Repeat("é", textUnits/2):                false, // many bytes, still whole
+		"":                                              false,
+		strings.Repeat("x", textUnits-1) + "\U0001F600": true,
+	} {
+		if sameText(shown, shown+" and more") != same {
+			t.Errorf("%d bytes: same = %v", len(shown), !same)
+		}
+	}
+}
+
+// A field without a value is an empty one, before and after.
+func TestSetTextOfAnEmptyField(t *testing.T) {
+	f := form()
+	f.nodes[3].hasVal = false
+	g := start(t, f, Config{})
+	s := snap(t, g, desktop.A11yQuery{})
+	to := find(t, s, "To").Ref
+	if err := g.SetText(ctxBG, s.ID, to, "bia"); !errors.Is(err, ErrActionUnconfirmed) {
+		t.Fatalf("an ignored text: %v", err)
+	}
+	f.after = func(f *fakeAX, _ string) { f.nodes[3].val.text, f.nodes[3].hasVal = "bia", true }
+	if err := g.SetText(ctxBG, s.ID, to, "bia"); err != nil {
+		t.Fatal(err)
+	}
+	f.after = func(f *fakeAX, _ string) { f.nodes[3].val.text, f.nodes[3].hasVal = "", false }
+	if err := g.SetText(ctxBG, s.ID, to, ""); err != nil {
+		t.Fatalf("cleared: %v", err)
+	}
+}
+
+// Once the application took a change, no failed check afterwards says that it didn't happen.
+func TestFailedCheckAfterTheChange(t *testing.T) {
+	for _, code := range []int{axAttributeUnsupported, axNoValue, axIllegalArgument, axAPIDisabled, axInvalidElement, axCannotComplete, axFailure} {
+		f := form()
+		g := start(t, f, Config{})
+		s := snap(t, g, desktop.A11yQuery{})
+		to := find(t, s, "To").Ref
+		f.after = func(f *fakeAX, _ string) { f.nodes[3].err = map[string]error{"attrs": axError(code)} }
+		if err := g.Do(ctxBG, s.ID, to, "focus"); !errors.Is(err, ErrActionUnconfirmed) {
+			t.Errorf("focus, AXError %d: %v", code, err)
+		}
+		f.edit(func() { f.nodes[3].err = nil })
+		f.after = func(f *fakeAX, _ string) { f.nodes[3].err = map[string]error{"value": axError(code)} }
+		if err := g.SetText(ctxBG, s.ID, to, "bia"); !errors.Is(err, ErrActionUnconfirmed) {
+			t.Errorf("set text, AXError %d: %v", code, err)
+		}
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	locked := errors.New("the screen is locked")
 	for name, c := range map[string]struct {

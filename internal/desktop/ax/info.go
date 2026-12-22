@@ -27,6 +27,8 @@ const (
 	maxWindows      = 64
 	valueLimit      = 200
 	nameLimit       = 200
+	// textUnits is how many UTF-16 units of a text are read: kTextUnits in ax_darwin.m.
+	textUnits = 1024
 )
 
 var (

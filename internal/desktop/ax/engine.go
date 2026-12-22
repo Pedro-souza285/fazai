@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -501,6 +502,12 @@ func failed(n info, err error, what string) error {
 	case errors.Is(err, errUnsupported), errors.Is(err, errRefused), errors.Is(err, ErrPermission):
 		return fmt.Errorf("ax: %s on the %s: %w", what, describe(n), err)
 	}
+	return unconfirmed(n, err, what)
+}
+
+// unconfirmed is for every error after the change was sent and accepted: whatever a later read
+// says, "I don't support this" included, it doesn't take the change back.
+func unconfirmed(n info, err error, what string) error {
 	return fmt.Errorf("%w (%s on the %s): %w", ErrActionUnconfirmed, what, describe(n), err)
 }
 
@@ -568,7 +575,7 @@ func (g *engine[E]) focus(t target[E], ok, begin func() error) error {
 		return a.focused == yes, err
 	})
 	if err != nil {
-		return failed(t.info, err, "focus")
+		return unconfirmed(t.info, err, "focus")
 	}
 	if !took {
 		return fmt.Errorf("ax: the %s did not take focus", describe(t.info))
@@ -611,10 +618,17 @@ func (g *engine[E]) SetText(ctx context.Context, snapshotID string, ref int, tex
 		if !t.info.canType {
 			return outcome{err: fmt.Errorf("ax: the %s is not editable", describe(t.info))}
 		}
-		var before value
-		known := false
+		// An editable element that has no value is an empty one.
+		read := func() (string, error) {
+			v, err := g.c.value(t.el)
+			if errors.Is(err, errUnsupported) {
+				return "", nil
+			}
+			return v.text, err
+		}
+		before, known := "", false
 		if !t.info.secure() {
-			before, err = g.c.value(t.el)
+			before, err = read()
 			known = err == nil
 		}
 		if err := begin(); err != nil {
@@ -623,27 +637,36 @@ func (g *engine[E]) SetText(ctx context.Context, snapshotID string, ref int, tex
 		if err := failed(t.info, g.c.setText(t.el, text), "set text"); err != nil {
 			return outcome{err: err}
 		}
-		if !known || sameText(before.text, text) {
+		if !known || sameText(before, text) {
 			return outcome{} // nothing to compare with
 		}
 		changed, err := g.settled(ok, func() (bool, error) {
-			now, err := g.c.value(t.el)
-			return now.text != before.text, err
+			now, err := read()
+			return now != before && (now != "" || text == ""), err
 		})
 		if errors.Is(err, errProtected) {
 			return outcome{}
 		}
 		if err != nil {
-			return outcome{err: failed(t.info, err, "set text")}
+			return outcome{err: unconfirmed(t.info, err, "set text")}
 		}
 		if !changed {
-			return outcome{err: fmt.Errorf("%w: the %s still shows its old text", ErrActionUnconfirmed, describe(t.info))}
+			return outcome{err: fmt.Errorf("%w: the %s still shows its old text, or none", ErrActionUnconfirmed, describe(t.info))}
 		}
 		return outcome{}
 	})
 }
 
-// sameText compares a value, which is read only up to a limit, with the text to set.
+// sameText reports whether a value already looks like the text to set. A value is read only up to
+// textUnits, so one that long is compared by its beginning. A shorter one is whole: adding to it is
+// a change like any other.
 func sameText(shown, text string) bool {
-	return shown == text || (shown != "" && len(shown) < len(text) && strings.HasPrefix(text, shown))
+	if shown == text {
+		return true
+	}
+	units := 0
+	for _, r := range shown {
+		units += utf16.RuneLen(r)
+	}
+	return units >= textUnits-1 && strings.HasPrefix(text, shown) // one less when a pair was cut
 }
