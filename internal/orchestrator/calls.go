@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -327,7 +328,7 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 		out = errResult(err.Error())
 	case res.IsError:
 		step.Status = core.StepFailed
-		step.Error = firstText(res)
+		step.Error = failureSummary(res)
 	default:
 		step.Status = core.StepOK
 	}
@@ -339,11 +340,26 @@ func (c *Controller) runCall(cl *call, p mcp.CallParams) mcp.CallResult {
 	return out
 }
 
-func firstText(r mcp.CallResult) string {
+// maxFailureSummary bounds a failed step's text, in characters.
+const maxFailureSummary = 300
+
+// failureSummary is what a failed step says: the first line of the result's text. The step is
+// shown, saved in the history and handed to a replacement agent, while the rest of the text can
+// be anything the tool read, such as a command's whole output with a secret in it. The agent that
+// made the call still gets the full result.
+func failureSummary(r mcp.CallResult) string {
 	for _, b := range r.Content {
-		if b.Type == "text" && b.Text != "" {
-			return b.Text
+		if b.Type != "text" {
+			continue
 		}
+		line, _, _ := strings.Cut(strings.TrimSpace(b.Text), "\n")
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		if n := []rune(line); len(n) > maxFailureSummary {
+			line = string(n[:maxFailureSummary]) + "…"
+		}
+		return line
 	}
 	return "Failed"
 }
