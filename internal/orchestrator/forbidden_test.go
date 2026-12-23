@@ -354,7 +354,7 @@ func TestForbiddenToolRevokesAndCancelsAdmittedCall(t *testing.T) {
 			errText = e.Text
 		}
 	}
-	if resolved == nil || resolved.ID != req.Approval.ID || resolved.Allowed == nil || *resolved.Allowed {
+	if resolved == nil || resolved.ID != req.Approval.ID || resolved.Outcome != core.ApprovalDenied {
 		t.Fatalf("pending approval not denied: %+v", resolved)
 	}
 	if want := "codex tried to use a forbidden tool, so fazai stopped it"; errText != want {

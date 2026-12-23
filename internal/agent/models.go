@@ -470,7 +470,7 @@ func runCatalogProgram(ctx context.Context, deps catalogDeps, cli, exe string, a
 		Env:       env,
 		Dir:       dir,
 		MaxOutput: deps.maxCommand,
-		ReapGroup: true,
+		Lifetime:  tools.ReapGroup,
 	})
 	if err != nil {
 		if ctx.Err() == nil && cctx.Err() != nil {

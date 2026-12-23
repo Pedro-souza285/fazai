@@ -775,8 +775,12 @@ func TestDetachFailsPendingAndOldSessionCannotUseBridge(t *testing.T) {
 	}
 	for name, ch := range map[string]<-chan testOutcome{"active": active, "queued": queued} {
 		out := outcomeWithin(t, ch, 200*time.Millisecond)
-		if out.err == nil || out.err.Error() != "Browser extension is not connected" {
-			t.Fatalf("%s call detach error = %v", name, out.err)
+		want := "Browser extension is not connected"
+		if name == "active" {
+			want = errUnknownAction.Error() + ": " + want // the click was delivered: it may have happened
+		}
+		if out.err == nil || out.err.Error() != want {
+			t.Fatalf("%s call detach error = %v, want %q", name, out.err, want)
 		}
 	}
 	if _, err := b.poll(token); err == nil || err.Error() != "Browser extension is not connected" {

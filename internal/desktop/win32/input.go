@@ -570,10 +570,17 @@ func (e *Input) runeEvents(r rune) []inputEvent {
 	return evs
 }
 
+// normalNewlines turns CRLF and lone CR into newlines.
+func normalNewlines(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+}
+
+// CheckText reports whether Type can enter text.
+func (e *Input) CheckText(text string) error { return checkText(normalNewlines(text)) }
+
 // Type enters text exactly, independent of the keyboard layout. CRLF and lone CR are newlines.
 func (e *Input) Type(ctx context.Context, text string) error {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
+	text = normalNewlines(text)
 	if err := checkText(text); err != nil {
 		return err
 	}

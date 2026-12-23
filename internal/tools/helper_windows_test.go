@@ -182,7 +182,7 @@ func TestWinHelpersGoToTheInjectedRunner(t *testing.T) {
 		}
 	}
 	for _, i := range []int{0, 1, 2, 3} {
-		if !calls[i].Detached || calls[i].ReapGroup {
+		if calls[i].Lifetime != Detached {
 			t.Errorf("call %d: %+v", i, calls[i])
 		}
 	}

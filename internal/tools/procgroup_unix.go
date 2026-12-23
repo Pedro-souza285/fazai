@@ -44,7 +44,7 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = drainDelay
 	var stdout, stderr limitBuffer
-	if !c.Detached {
+	if c.Lifetime != Detached {
 		// Detached commands may leave a long-lived child (wl-copy serving the selection, a
 		// launched app) that inherited our descriptors: with pipes, closing our end after
 		// WaitDelay could SIGPIPE it. They get /dev/null instead and report only their exit.
@@ -86,7 +86,7 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 
 	werr := waitExit(pid)
 	mu.Lock()
-	if werr == nil && c.ReapGroup {
+	if werr == nil && c.Lifetime == ReapGroup {
 		// The leader is a zombie, not yet reaped, so its group id is still ours: stragglers
 		// ("cmd &") must not outlive the command or hold the output open.
 		if err := killGroup(cmd, pid); err != nil {
@@ -129,6 +129,7 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 		res.OutputIncomplete = true
 	case errors.As(exitErr, &ee):
 		res.ExitCode = ee.ExitCode()
+		res.OutputIncomplete = stdout.cut || stderr.cut
 	default:
 		return res, fmt.Errorf("wait %s: %w", c.Argv[0], exitErr)
 	}
