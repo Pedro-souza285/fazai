@@ -98,7 +98,10 @@ type Input struct {
 	now   func() time.Time
 }
 
-var _ desktop.Input = (*Input)(nil)
+var (
+	_ desktop.Input       = (*Input)(nil)
+	_ desktop.TextChecker = (*Input)(nil)
+)
 
 func newInput(sys inputSystem, ready func() error) *Input {
 	return &Input{sys: sys, ready: ready, held: map[uint16]bool{}, buttons: map[desktop.Button]bool{}, pause: inputSleep, now: time.Now}
@@ -493,10 +496,17 @@ func inputPieces(text string) [][]inputEvent {
 	return out
 }
 
+// inputNewlines turns CRLF and lone CR into newlines.
+func inputNewlines(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+}
+
+// CheckText reports whether Type can enter text. It sends nothing.
+func (e *Input) CheckText(text string) error { return checkInputText(inputNewlines(text)) }
+
 // Type enters text exactly, independent of the keyboard layout. CRLF and lone CR are newlines.
 func (e *Input) Type(ctx context.Context, text string) error {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
+	text = inputNewlines(text)
 	if err := checkInputText(text); err != nil {
 		return err
 	}
