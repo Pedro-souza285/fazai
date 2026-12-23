@@ -40,10 +40,19 @@ func TestMacCapsuleOnScreen(t *testing.T) {
 	}
 }
 
+// ask shows a question and returns its Allow button once an Allow counts: hudmodel ignores one in
+// the first half second.
+func (r *macRig) ask(id string) *macPanel {
+	r.t.Helper()
+	r.ctl.waiting(id)
+	allow := r.button(ActionAllow)
+	time.Sleep(600 * time.Millisecond)
+	return allow
+}
+
 func TestMacAnswerIsTheUsers(t *testing.T) {
 	r := newMacRig(t)
-	r.ctl.waiting("q1")
-	allow := r.button(ActionAllow)
+	allow := r.ask("q1")
 	r.click(allow, true)
 	r.idle()
 	if got := r.ctl.answered(); len(got) != 0 {
@@ -58,8 +67,7 @@ func TestMacAnswerIsTheUsers(t *testing.T) {
 // Input that was on its way when a guard began is void after it, whoever sent it.
 func TestMacStaleClickIsVoid(t *testing.T) {
 	r := newMacRig(t)
-	r.ctl.waiting("q1")
-	allow := r.button(ActionAllow)
+	allow := r.ask("q1")
 	fp := allow.p.(*fakePanel)
 	before := r.m.uptime()
 	if err := r.h.Overlay().PassThrough(context.Background(), func() error { return nil }); err != nil {
