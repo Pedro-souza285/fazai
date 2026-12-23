@@ -1023,6 +1023,40 @@ func TestPersistNoImagesOrRawPayloads(t *testing.T) {
 	}
 }
 
+// TestPersistNoFailedCommandOutput checks that a failed command leaves its first line in the
+// history and not its output, which may hold a secret, while the agent still gets all of it.
+func TestPersistNoFailedCommandOutput(t *testing.T) {
+	const secret = "AWS_SECRET_ACCESS_KEY=hunter2"
+	st, dirs := realStore(t)
+	h := newHarness(t, withStore(st))
+	h.tools.setResult("click", &mcp.CallResult{IsError: true, Content: []mcp.Content{
+		{Type: "text", Text: "Exit code 1.\n--- stdout ---\n" + secret + "\n"},
+	}})
+	a, ft := h.startTurn("run it")
+	if r := h.result(h.call(a, "r1", "click")); r.err != nil || !strings.Contains(r.res.Content[0].Text, secret) {
+		t.Fatalf("the agent lost the output: %+v", r)
+	}
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+	if err := h.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(filepath.Join(dirs.State, "history"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("history files %v %v", files, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dirs.State, "history", files[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("history file contains the command's output:\n%s", data)
+	}
+	if !strings.Contains(string(data), "Exit code 1.") {
+		t.Fatalf("history file lacks the failure:\n%s", data)
+	}
+}
+
 // TestCloseReportsShutdownCleanup checks a cleanup problem after Close began, which no notice
 // can show, is in Close's error.
 func TestCloseReportsShutdownCleanup(t *testing.T) {

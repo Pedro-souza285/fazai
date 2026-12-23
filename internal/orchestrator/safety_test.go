@@ -191,6 +191,9 @@ func TestErrorResultReleasesFirst(t *testing.T) {
 	}{
 		{"with text", []mcp.Content{{Type: "image", Data: "x"}, {Type: "text", Text: "Couldn't find the button"}}, "Couldn't find the button"},
 		{"no text", nil, "Failed"},
+		{"blank text", []mcp.Content{{Type: "text", Text: " \n"}}, "Failed"},
+		{"first line only", []mcp.Content{{Type: "text", Text: "Exit code 2.\n--- stdout ---\nTOKEN=hunter2\n"}}, "Exit code 2."},
+		{"long line", []mcp.Content{{Type: "text", Text: strings.Repeat("é", 400)}}, strings.Repeat("é", 300) + "…"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
