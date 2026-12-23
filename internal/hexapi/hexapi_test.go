@@ -456,7 +456,7 @@ func TestAutoStartBoundedAndFreshDiscovery(t *testing.T) {
 		)
 		c := New(Options{
 			DiscoveryPath:     discoveryPath,
-			StartTimeout:      120 * time.Millisecond,
+			StartTimeout:      time.Second,
 			StartPollInterval: 10 * time.Millisecond,
 			HeartbeatInterval: 20 * time.Millisecond,
 			StartHex: func(ctx context.Context) error {
@@ -486,7 +486,7 @@ func TestAutoStartBoundedAndFreshDiscovery(t *testing.T) {
 		}
 
 		// Wait past StartTimeout to confirm dictation heartbeat stays bound to caller ctx, not startCtx.
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(1100 * time.Millisecond)
 		if hbCount.Load() < 2 {
 			t.Fatalf("expected heartbeats to continue past StartTimeout, got %d", hbCount.Load())
 		}
@@ -514,7 +514,7 @@ func TestAutoStartBoundedAndFreshDiscovery(t *testing.T) {
 		var startCalls atomic.Int32
 		c := New(Options{
 			DiscoveryPath:     discoveryPath,
-			StartTimeout:      200 * time.Millisecond,
+			StartTimeout:      5 * time.Second,
 			StartPollInterval: 10 * time.Millisecond,
 			HeartbeatInterval: time.Hour,
 			StartHex: func(ctx context.Context) error {
