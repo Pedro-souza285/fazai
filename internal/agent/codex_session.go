@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -320,10 +321,23 @@ func (c *codexStartup) initialize(ctx context.Context, spec *codexLaunchSpec) er
 	if filepath.Clean(*out.CodexHome) != filepath.Clean(wantHome) {
 		return codexInitError("initialize response used the wrong Codex home")
 	}
-	if *out.PlatformFamily != "unix" || *out.PlatformOS != "linux" {
+	if family, system := codexPlatform(runtime.GOOS); *out.PlatformFamily != family || *out.PlatformOS != system {
 		return codexInitError("initialize response reported an unsupported platform")
 	}
 	return nil
+}
+
+// codexPlatform is what the app-server must report for the system fazai runs on: Rust's
+// std::env::consts::FAMILY and OS. The two are compared because fazai starts a local, native Codex:
+// one that runs elsewhere (a Linux build inside WSL, say) would not see the same paths.
+func codexPlatform(goos string) (family, system string) {
+	switch goos {
+	case "windows":
+		return "windows", "windows"
+	case "darwin":
+		return "unix", "macos"
+	}
+	return "unix", goos
 }
 
 func (c *codexStartup) sendInitialized(ctx context.Context) error {

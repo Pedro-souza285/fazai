@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -80,9 +81,10 @@ func runFakeCodexTurnScript(scenario string) {
 				if method != "initialized" {
 					switch method {
 					case "initialize":
+						family, system := codexPlatform(runtime.GOOS)
 						fakeCodexAnswer(id, map[string]any{
 							"userAgent": fakeCodexUserAgent("0.177.4"), "codexHome": os.Getenv("CODEX_HOME"),
-							"platformFamily": "unix", "platformOs": "linux",
+							"platformFamily": family, "platformOs": system,
 						})
 					case "account/read":
 						fakeCodexAnswer(id, map[string]any{
