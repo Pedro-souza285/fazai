@@ -160,6 +160,7 @@ func (c *Controller) finishDictation(tr *turn, d Dictation) {
 	if text == "" {
 		c.endTurnLocked(tr, false)
 		c.setStateLocked(core.StateIdle, "Nothing was heard")
+		c.noticeLocked("Nothing was heard") // idle hides the HUD, so its reason alone is never seen
 		return
 	}
 	c.askLocked(tr, text)

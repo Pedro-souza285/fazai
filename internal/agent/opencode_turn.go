@@ -14,7 +14,7 @@ const (
 	maxOpenCodeAssistantMessages       = 1024
 	maxOpenCodePermissionOptions       = 16
 	maxOpenCodePermissionOptionIDBytes = 256
-	maxOpenCodeIdleDrainFrames         = inboundBuffer
+	maxOpenCodeIdleDrainFrames         = 16 // commands, options, title and usage, a few times over
 )
 
 var (
@@ -109,9 +109,8 @@ func (s *OpenCode) Turn(ctx context.Context, text string, fn func(Event)) (Resul
 
 // drainOpenCodeIdle inspects currently queued post-response frames before a prompt. The channel
 // is receive-only and parameterized so tests can prove the bound synchronously without sending
-// into the live process reader queue. A full reader queue is already backpressure beyond the
-// small bounded metadata allowance, so exhausting the cap retires conservatively rather than
-// racing the reader for one more frame.
+// into the live process reader queue. The reader refills it meanwhile, so the cap allows for what
+// OpenCode sends after a turn; more than that retires the process rather than racing the reader.
 func (s *OpenCode) drainOpenCodeIdle(ctx context.Context, inbound <-chan rpcMessage, fn func(Event)) (bool, error) {
 	drained := 0
 	for {
@@ -186,14 +185,14 @@ func (s *OpenCode) admitOpenCodeIdleFrame(msg rpcMessage, fn func(Event)) error 
 		return s.failOpenCodeTurn(errors.New("agent: OpenCode session update invalid"))
 	}
 	switch update.Kind {
-	case "available_commands_update":
-		return nil
+	case "available_commands_update", "usage_update", "session_info_update":
+		return nil // OpenCode may still send the last turn's title or usage
 	case "config_option_update":
 		if err := s.admitOpenCodeConfigUpdate(update); err != nil {
 			return s.failOpenCodeTurn(err)
 		}
 		return nil
-	case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk", "usage_update", "session_info_update":
+	case "agent_message_chunk", "agent_thought_chunk", "user_message_chunk":
 		return s.failOpenCodeTurn(errors.New("agent: OpenCode sent stale pre-prompt activity"))
 	default:
 		return s.forbiddenOpenCodeTurn(msg, fn)
@@ -208,10 +207,13 @@ type openCodeTurnState struct {
 	assistant        map[string][]byte
 	assistantOrder   []string
 	assistantBytes   int
+	sent             map[string]int // bytes of each message already handed on
+	lastSent         string
+	streaming        string // the message the latest chunk belongs to
 }
 
 func newOpenCodeTurnState(interruptTimeout time.Duration) *openCodeTurnState {
-	return &openCodeTurnState{interruptTimeout: interruptTimeout, assistant: map[string][]byte{}}
+	return &openCodeTurnState{interruptTimeout: interruptTimeout, assistant: map[string][]byte{}, sent: map[string]int{}}
 }
 
 func (st *openCodeTurnState) ensureCancelDeadline() time.Time {
@@ -242,6 +244,24 @@ func (st *openCodeTurnState) addAssistantText(id, text string) error {
 	}
 	st.assistant[id] = append(st.assistant[id], text...)
 	return nil
+}
+
+// flushAssistant hands on every message that grew since the last flush, in order. A message that
+// grew after a later one was handed on sends only its new text: the rest is already history.
+func (st *openCodeTurnState) flushAssistant(emit func(Event)) {
+	for _, id := range st.assistantOrder {
+		text := st.assistant[id]
+		n, seen := st.sent[id]
+		if seen && n == len(text) {
+			continue
+		}
+		st.sent[id] = len(text)
+		if seen && id != st.lastSent {
+			text = text[n:]
+		}
+		st.lastSent = id
+		emit(AssistantText{ID: id, Text: string(text)})
+	}
 }
 
 func (s *OpenCode) runOpenCodeTurn(ctx context.Context, promptID json.RawMessage, start time.Time, fn func(Event), wirePrompt, userPrompt string) (Result, error) {
@@ -392,9 +412,7 @@ func (s *OpenCode) runOpenCodeTurn(ctx context.Context, promptID json.RawMessage
 				s.proc.fail(errOpenCodeUncertainCancel)
 				return finishKilledCancel()
 			}
-			for _, id := range st.assistantOrder {
-				emit(AssistantText{ID: id, Text: string(st.assistant[id])})
-			}
+			st.flushAssistant(emit)
 			res := result(false, terminal.Usage)
 			switch terminal.StopReason {
 			case "max_tokens", "max_turn_requests":
@@ -442,6 +460,10 @@ func (s *OpenCode) handleOpenCodeTurnNotification(msg rpcMessage, st *openCodeTu
 	case "agent_message_chunk":
 		s.noteOpenCodePromptAccepted()
 		st.activity = true
+		if n := len(st.assistantOrder); n > 0 && st.streaming != update.MessageID {
+			st.flushAssistant(emit) // the previous message is complete
+		}
+		st.streaming = update.MessageID
 		if err := st.addAssistantText(update.MessageID, update.Text); err != nil {
 			return err
 		}
@@ -466,6 +488,7 @@ func (s *OpenCode) handleOpenCodeTurnNotification(msg rpcMessage, st *openCodeTu
 			}
 			return errOpenCodeForbiddenWire
 		}
+		st.flushAssistant(emit) // what was said before the tool call comes before it
 		emit(ToolUse{ID: update.ToolCallID, Name: canonical})
 		return nil
 	case "tool_call_update":

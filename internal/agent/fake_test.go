@@ -330,6 +330,10 @@ func runFakeClaude(scenario string) {
 						"message": map[string]any{"id": id, "content": []map[string]any{fakeText("once")}}})
 				}
 				fakeResult(false, "")
+			case "lostimage":
+				fakeAssistant(id, fakeText(lostImagePrefix+" and was removed."))
+				fakeAssistant(id+"-b", fakeText("Done."))
+				fakeResult(false, "Done.")
 			case "badtool":
 				fakeAssistant(id, fakeTool("toolu_9", "Bash"))
 				fakeResult(false, "")

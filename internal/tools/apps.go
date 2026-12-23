@@ -78,7 +78,7 @@ func (r *Registry) openURL(ctx context.Context, url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.Detached, c.KeepRunning = true, true
+	c.Lifetime, c.KeepRunning = Detached, true
 	res, waiting, err := r.execute(ctx, c, openURLWait)
 	switch {
 	case err != nil:

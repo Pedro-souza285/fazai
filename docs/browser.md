@@ -71,7 +71,7 @@ The extension reconnects by itself:
 - If you reload the extension or load an updated copy, it reconnects; open `http` and `https` tabs still do not require a mandatory reload.
 - To switch which profile is connected, close the connected browser or disable the extension there; a waiting profile connects after the old session ends.
 
-Commands are not retried across a lost connection: a cancelled or disconnected action is never sent twice. Once a changing action has been delivered, cancellation or a deadline can leave its effect unknown. If it cannot be confirmed, the tools report the distinct failure “Browser action outcome unknown”; check the current browser or page state before retrying.
+Commands are not retried across a lost connection: a cancelled or disconnected action is never sent twice. Once a changing action has been delivered, cancellation, a deadline or a lost connection can leave its effect unknown. If it cannot be confirmed, the tools report the distinct failure “Browser action outcome unknown”; check the current browser or page state before retrying.
 
 ## Permissions and limits
 

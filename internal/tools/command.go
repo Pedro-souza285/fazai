@@ -22,6 +22,23 @@ const (
 	helperTimeout         = 15 * time.Second
 )
 
+// Lifetime is what happens to the processes a command started once the command itself exits. A
+// timeout or a cancel ends the command's process group whatever the value, except with
+// Cmd.KeepRunning.
+type Lifetime uint8
+
+const (
+	// KeepGroup leaves them alone on Linux; on Windows the command's job still ends them.
+	KeepGroup Lifetime = iota
+	// ReapGroup kills the command's process group, so background processes it started in that
+	// group do not outlive it (one that left the group with setsid does).
+	ReapGroup
+	// Detached marks a helper that hands its work to a long-lived process (gtk-launch, xdg-open,
+	// wl-copy): nothing is killed when it exits, and stdout/stderr are /dev/null so the survivor
+	// never holds a pipe of ours. Only the exit code is reported.
+	Detached
+)
+
 // Cmd is one process to run. Argv[0] is looked up in PATH; nothing here ever goes through a
 // shell unless the caller itself puts one in Argv (only run_command does).
 type Cmd struct {
@@ -31,13 +48,8 @@ type Cmd struct {
 	Stdin []byte   // nil means /dev/null
 	// MaxOutput bounds the bytes kept of each of stdout and stderr; the rest is counted and dropped.
 	MaxOutput int
-	// ReapGroup kills the command's process group once its leader exits, so background processes
-	// it started in that group do not outlive it (one that left the group with setsid does).
-	ReapGroup bool
-	// Detached marks a helper that hands its work to a long-lived process (gtk-launch, xdg-open,
-	// wl-copy): nothing is killed when it exits, and stdout/stderr are /dev/null so the survivor
-	// never holds a pipe of ours. Only the exit code is reported. Excludes ReapGroup.
-	Detached bool
+	// Lifetime says what happens to processes the command leaves behind when it exits.
+	Lifetime Lifetime
 	// KeepRunning, with Detached, makes ctx bound only the wait: the process is left alone when it
 	// ends. For a helper that may itself become the app it opens. POSIX only.
 	KeepRunning bool
@@ -172,14 +184,14 @@ type helper struct {
 	hint    string // appended to a failure: what usually causes it
 }
 
-// runHelper runs h detached (see Cmd.Detached) and turns a timeout or a non-zero exit into an
+// runHelper runs h Detached and turns a timeout or a non-zero exit into an
 // error. A detached helper has no stderr to quote, so the hint says what to check instead.
 func (r *Registry) runHelper(ctx context.Context, h helper) error {
 	c, err := r.newCmd(h.argv, h.stdin, 0)
 	if err != nil {
 		return err
 	}
-	c.Detached = true
+	c.Lifetime = Detached
 	res, timedOut, err := r.execute(ctx, c, h.timeout)
 	switch {
 	case err != nil:
@@ -334,7 +346,7 @@ func runCommandDef() *toolDef {
 					return mcp.CallResult{}, err
 				}
 				c := Cmd{Argv: append([]string(nil), argv...), Dir: dir, Env: r.cmdEnv(),
-					MaxOutput: maxOutputPerStream, ReapGroup: true}
+					MaxOutput: maxOutputPerStream, Lifetime: ReapGroup}
 				res, timedOut, err := r.execute(ctx, c, timeout)
 				if err != nil {
 					return mcp.CallResult{}, failure(ctx, "run_command", err)

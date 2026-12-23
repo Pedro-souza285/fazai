@@ -118,7 +118,7 @@ func TestOptionsValidate(t *testing.T) {
 	}
 	for _, e := range []string{"", "low", "medium", "high", "xhigh", "max"} {
 		o := ok
-		o.Effort = e
+		o.Effort = core.Effort(e)
 		if err := o.validate(); err != nil {
 			t.Errorf("effort %q: %v", e, err)
 		}

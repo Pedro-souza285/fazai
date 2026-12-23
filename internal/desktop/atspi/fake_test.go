@@ -119,7 +119,8 @@ type fakeBus struct {
 	log   []string
 	errs  map[string]error // "<path> <iface>.<method>" or "<iface>.<method>" -> error
 	pidEr map[string]error
-	hang  bool // every call waits for its context
+	hang  bool   // every call waits for its context
+	stuck string // path of one object whose calls wait for their context
 }
 
 func newFakeBus() *fakeBus {
@@ -199,7 +200,7 @@ func (f *fakeBus) Call(ctx context.Context, o Object, iface, method string, args
 	key := iface + "." + method
 	f.mu.Lock()
 	f.log = append(f.log, o.Path+" "+key)
-	hang := f.hang
+	hang := f.hang || (f.stuck != "" && f.stuck == o.Path)
 	if e, ok := f.errs[o.Path+" "+key]; ok {
 		f.mu.Unlock()
 		return nil, e
@@ -308,7 +309,7 @@ func (f *fakeBus) Property(ctx context.Context, o Object, iface, name string) (a
 	key := iface + "." + name
 	f.mu.Lock()
 	f.log = append(f.log, o.Path+" "+key)
-	hang := f.hang
+	hang := f.hang || (f.stuck != "" && f.stuck == o.Path)
 	if e, ok := f.errs[o.Path+" "+key]; ok {
 		f.mu.Unlock()
 		return nil, e

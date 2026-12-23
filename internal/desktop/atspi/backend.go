@@ -37,6 +37,9 @@ type Config struct {
 	Timeout       time.Duration // one snapshot, including waiting for the operation gate (default 8 s)
 	OpTimeout     time.Duration // one Do or SetText, including waiting for the gate (default 10 s)
 	ActionTimeout time.Duration // wait for an app to answer an action (default 2 s)
+	// ElementTimeout bounds one call about one element inside the tree (default 2 s). An app
+	// answers those in milliseconds; a stuck element is left out instead of costing the snapshot.
+	ElementTimeout time.Duration
 }
 
 const (
@@ -73,6 +76,9 @@ func (c *Config) defaults() {
 	}
 	if c.ActionTimeout <= 0 {
 		c.ActionTimeout = 2 * time.Second
+	}
+	if c.ElementTimeout <= 0 {
+		c.ElementTimeout = 2 * time.Second
 	}
 	if c.Dial == nil {
 		c.Dial = Dial
@@ -372,13 +378,16 @@ func (b *Backend) readFrom(ctx context.Context, tr Transport, pid int, wantTitle
 	w.origin = b.windowOrigin(ctx, pid, root, countShowing(wins))
 	w.wantExt = !w.origin.Empty()
 	w.seen[root.obj] = true
+	inTree := &elementTransport{Transport: tr, limit: b.cfg.ElementTimeout}
+	w.tr = inTree
 	if err := w.visit(ctx, root, 0, -1); err != nil {
 		return desktop.A11ySnapshot{}, nil, err
 	}
+	w.truncated = w.truncated || inTree.slow.Load()
 	if len(w.out) <= 1 && root.childCount == 0 {
 		return desktop.A11ySnapshot{}, nil, fmt.Errorf("%w: %q has an empty accessibility tree%s", ErrNoContent, root.name, chromiumHint(ctx, tr, root.app, false))
 	}
-	return desktop.A11ySnapshot{App: appName, Window: root.name, PID: pid, Nodes: w.out}, w.targets, nil
+	return desktop.A11ySnapshot{App: appName, Window: root.name, PID: pid, Nodes: w.out, Truncated: w.truncated}, w.targets, nil
 }
 
 // appsForPID lists the registry (bounded) and returns the applications owned by pid.
