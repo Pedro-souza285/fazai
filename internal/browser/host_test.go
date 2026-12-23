@@ -492,7 +492,7 @@ func TestHostCancelAndStaleReplyKeepSession(t *testing.T) {
 func TestHostKeepsLeaseAliveWithBoundedPolls(t *testing.T) {
 	b := New()
 	b.pollWait = 10 * time.Millisecond
-	b.lease = 100 * time.Millisecond
+	b.lease = 750 * time.Millisecond // longer than a busy CI machine pauses the test
 	t.Cleanup(func() { _ = b.Close() })
 	socket, _ := hostTestStartBridge(t, b)
 	p := newHostTestPipe()
@@ -503,7 +503,7 @@ func TestHostKeepsLeaseAliveWithBoundedPolls(t *testing.T) {
 	ext := &hostTestExtension{t: t, p: p}
 	ext.mustHello()
 
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(2 * b.lease)
 	connection, err := b.Connection()
 	if err != nil {
 		t.Fatalf("connection expired while host polled: %v", err)

@@ -225,6 +225,10 @@ func RunHost(ctx context.Context, origin string, in io.Reader, out io.Writer, so
 			return err
 		case ev := <-events:
 			if ev.err != nil {
+				// Cancelling closes stdin, so the read error that follows is not the reason.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if errors.Is(ev.err, io.EOF) {
 					return nil
 				}
