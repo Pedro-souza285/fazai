@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,6 +78,23 @@ func TestTakeoverCantBeTurnedOff(t *testing.T) {
 	defer c.Close()
 	if !c.Controller().Settings().NeedTakeover {
 		t.Fatal("the settings file turned takeover detection off")
+	}
+}
+
+// macOS shows its question once, so each click must open the list as well.
+func TestAskingOpensTheList(t *testing.T) {
+	open, failed := openPrivacyPane, errors.New("no System Settings")
+	t.Cleanup(func() { openPrivacyPane = open })
+	var did []string
+	openPrivacyPane = func(pane string) error { did = append(did, pane); return failed }
+	ask := askFor(func() { did = append(did, "asked") }, "Privacy_ListenEvent")
+	for range 2 {
+		if err := ask(); !errors.Is(err, failed) {
+			t.Errorf("the failure is lost: %v", err)
+		}
+	}
+	if want := []string{"asked", "Privacy_ListenEvent", "asked", "Privacy_ListenEvent"}; !slices.Equal(did, want) {
+		t.Errorf("%v, want %v", did, want)
 	}
 }
 

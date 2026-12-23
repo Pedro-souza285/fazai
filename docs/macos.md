@@ -16,7 +16,7 @@ scripts/macos/build.sh                  # writes dist/macos/Fazai.app and a zip 
 scripts/macos/build.sh --out <folder>   # another place, relative to your current folder
 ```
 
-The app runs on both processors. Move `Fazai.app` to your Applications folder before you open it, and keep it there.
+The app runs on both processors. Move `Fazai.app` to your Applications folder before you open it, and keep it there. macOS doesn't list an app in a temporary folder such as `/tmp` under **Privacy & Security**, so you couldn't give it permissions.
 
 Without a certificate the app gets an ad-hoc signature. It isn't notarized, so macOS blocks a copy that came through a browser or a message. If you trust where it came from, try to open it once, then choose **Open Anyway** under **Privacy & Security** in System Settings. An app you built on the same Mac opens normally.
 

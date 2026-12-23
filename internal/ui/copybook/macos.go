@@ -14,7 +14,7 @@ const (
 	SetupPermissionUnchecked Key = SetupMarkUnchecked
 	// SetupPermissionAsk is the button that has macOS ask the user. Nothing else does.
 	SetupPermissionAsk  Key = "Allow…"
-	SetupPermissionHint Key = "macOS asks once. After that, turn fazai on in System Settings, under Privacy & Security."
+	SetupPermissionHint Key = "Turn fazai on in the list that opens. It is in System Settings, under Privacy & Security."
 )
 
 // SetupLine is a check or permission as one line: its title, state and what to know about it.

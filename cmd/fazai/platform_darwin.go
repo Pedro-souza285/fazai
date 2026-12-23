@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"time"
 
 	"github.com/nathabonfim59/fazai/internal/agent"
 	"github.com/nathabonfim59/fazai/internal/core"
@@ -86,15 +89,31 @@ func macAgentProblem(k core.AgentKind) string {
 // macPermissions are the three fazai needs, as System Settings names them. The settings window
 // calls Request only for the user's own click.
 func macPermissions() []winhud.Permission {
-	ask := func(request func()) func() error {
-		return func() error { request(); return nil }
-	}
 	return []winhud.Permission{
 		{Title: "Screen & System Audio Recording", Why: "Lets fazai see the screen. It records no audio. After you allow it, quit fazai and open it again.",
-			Granted: func() bool { return macos.CheckPermissions().ScreenRecording }, Request: ask(macos.RequestScreenRecording)},
+			Granted: func() bool { return macos.CheckPermissions().ScreenRecording }, Request: askFor(macos.RequestScreenRecording, "Privacy_ScreenCapture")},
 		{Title: "Accessibility", Why: "Lets fazai click, type and read buttons and fields.",
-			Granted: func() bool { return macos.CheckPermissions().Accessibility }, Request: ask(macos.RequestAccessibility)},
+			Granted: func() bool { return macos.CheckPermissions().Accessibility }, Request: askFor(macos.RequestAccessibility, "Privacy_Accessibility")},
 		{Title: "Input Monitoring", Why: "Lets fazai notice when you use the mouse or keyboard, so it can pause. It never records what you type.",
-			Granted: func() bool { return macos.CheckPermissions().InputMonitoring }, Request: ask(macos.RequestInputMonitoring)},
+			Granted: func() bool { return macos.CheckPermissions().InputMonitoring }, Request: askFor(macos.RequestInputMonitoring, "Privacy_ListenEvent")},
+	}
+}
+
+// openPrivacyPane shows a list of System Settings, Privacy & Security. A variable for the tests.
+var openPrivacyPane = func(pane string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?"+pane).Run(); err != nil {
+		return fmt.Errorf("open System Settings: %w", err)
+	}
+	return nil
+}
+
+// askFor has macOS ask for a permission, which also puts fazai in the list, and opens the list.
+// macOS shows its question only once, so without the list a later click would do nothing.
+func askFor(request func(), pane string) func() error {
+	return func() error {
+		request()
+		return openPrivacyPane(pane)
 	}
 }
