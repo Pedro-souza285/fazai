@@ -211,13 +211,18 @@ type evdevDevice struct {
 	f       *os.File
 }
 
-// isVirtualDevice reports whether the device sits under /devices/virtual (uinput) in sysfs.
+// bluetoothUHID is where the kernel puts a Bluetooth LE keyboard or mouse: BlueZ feeds it through
+// uhid, which also lives under /devices/virtual. 0005 is the HID bus number for Bluetooth.
+const bluetoothUHID = "/devices/virtual/misc/uhid/0005:"
+
+// isVirtualDevice reports whether the device is a software one: it sits under /devices/virtual
+// (uinput) in sysfs and is not a Bluetooth device.
 func (r *Runner) isVirtualDevice(name string) bool {
 	p, err := filepath.EvalSymlinks(filepath.Join(r.sysDir, name, "device"))
 	if err != nil {
 		return true
 	}
-	return strings.Contains(p, "/devices/virtual/")
+	return strings.Contains(p, "/devices/virtual/") && !strings.Contains(p, bluetoothUHID)
 }
 
 func (r *Runner) Run(ctx context.Context, emit func(Event), report func(Health)) error {

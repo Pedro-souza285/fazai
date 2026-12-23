@@ -93,10 +93,13 @@ func fakeEvdevTree(t *testing.T, devs map[string]map[string]string) (*Runner, ma
 			t.Fatal(err)
 		}
 		// Physical devices hang off a bus in sysfs; names ending in "-virtual" sit under
-		// /devices/virtual like uinput devices do.
+		// /devices/virtual like uinput devices do. HID_ID places a device under uhid, as BlueZ does.
 		devDir := filepath.Join(root, "devices", "platform", name)
 		if strings.HasSuffix(props["NAME"], "virtual") {
 			devDir = filepath.Join(root, "devices", "virtual", "input", name)
+		}
+		if id := props["HID_ID"]; id != "" {
+			devDir = filepath.Join(root, "devices", "virtual", "misc", "uhid", id, "input", name)
 		}
 		_ = os.MkdirAll(devDir, 0o755)
 		_ = os.MkdirAll(filepath.Join(r.sysDir, name), 0o755)
@@ -245,5 +248,34 @@ func TestLinuxRunnerVirtualDevicesDoNotCountForHealth(t *testing.T) {
 	err := r.Run(context.Background(), func(Event) {}, func(st Health) { last = st })
 	if err == nil || last.Keyboard || last.Fault == "" {
 		t.Fatalf("err=%v status=%+v; a uinput keyboard alone must not make the watcher healthy", err, last)
+	}
+}
+
+// A Bluetooth LE keyboard and mouse are the user's own hardware, although sysfs lists them under
+// /devices/virtual. Other uhid devices come from software and still do not count.
+func TestLinuxRunnerCountsBluetoothDevices(t *testing.T) {
+	for _, c := range []struct {
+		name, keyboard, mouse string
+		healthy               bool
+	}{
+		{"bluetooth", "0005:05AC:0267.0003", "0005:046D:B023.0004", true},
+		{"software keyboard on uhid", "0003:1234:5678.0003", "0005:046D:B023.0004", false},
+	} {
+		r, _ := fakeEvdevTree(t, map[string]map[string]string{
+			"event0": {"ID_INPUT": "1", "ID_INPUT_KEYBOARD": "1", "HID_ID": c.keyboard},
+			"event1": {"ID_INPUT": "1", "ID_INPUT_MOUSE": "1", "HID_ID": c.mouse},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		var first *Health
+		_ = r.Run(ctx, func(Event) {}, func(st Health) {
+			if first == nil {
+				first = &st
+			}
+			cancel()
+		})
+		cancel()
+		if first == nil || (first.Fault == "") != c.healthy || first.Keyboard != c.healthy || !first.Pointer {
+			t.Errorf("%s: first status %+v, want healthy %v", c.name, first, c.healthy)
+		}
 	}
 }
