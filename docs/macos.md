@@ -168,7 +168,7 @@ The macOS build was written on one Intel Mac with macOS 26 and a single screen. 
 - Everything on Apple silicon. The app is built for it, and no one has run it there.
 - macOS 14, 15 and 27, and Macs with a camera housing.
 - Several screens, screens with different scaling, and apps in full screen.
-- A full session with a real agent. On that Mac, a script in place of the agent took screenshots, moved the pointer, clicked and typed one line in TextEdit. Dragging, scrolling and shortcuts were not tried.
+- Long sessions. On that Mac, Claude Code opened TextEdit and typed one line, and nothing more was asked of it. Dragging, scrolling and shortcuts were not tried.
 - How fast fazai pauses when you touch a real mouse, trackpad or keyboard.
 - Whether permissions survive a rebuild with a certificate, and what an approved command can do with them.
 - Voice through Hex.
