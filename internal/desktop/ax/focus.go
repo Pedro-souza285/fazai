@@ -11,6 +11,8 @@ const (
 	// focusTime bounds one Focus: long enough for the animation between two Spaces.
 	focusTime = 3 * time.Second
 	focusPoll = 50 * time.Millisecond
+	// listTime bounds Lists, which runs inside every window listing that needs it.
+	listTime = 300 * time.Millisecond
 )
 
 // focuser brings windows to the front, one at a time.
@@ -24,6 +26,56 @@ type focuser[E comparable] struct {
 
 func newFocuser[E comparable](c client[E], session func() error, self int) *focuser[E] {
 	return &focuser[E]{c: c, session: session, self: self, limit: focusTime, gate: make(chan struct{}, 1)}
+}
+
+// Lists tells which of an application's windows Accessibility lists too. Those it doesn't are helpers
+// attached to another window: a sheet, or the spelling suggestion under a word. All of ws must have
+// the same PID. It never waits long: an application may be stuck, and Focus may be running.
+func (f *focuser[E]) Lists(ctx context.Context, ws []Window) ([]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(ws) == 0 {
+		return nil, nil
+	}
+	if !f.c.trusted() {
+		return nil, ErrPermission
+	}
+	select {
+	case f.gate <- struct{}{}:
+	default:
+		return nil, errBusy
+	}
+	type answer struct {
+		listed []bool
+		err    error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		defer func() { <-f.gate }()
+		els, err := f.c.windows(ws[0].PID)
+		listed := make([]bool, len(ws))
+		for _, el := range els {
+			for i, w := range ws {
+				listed[i] = listed[i] || sameRect(el.bounds, w.Bounds)
+			}
+			f.c.release(el.el)
+		}
+		done <- answer{listed, err}
+	}()
+	t := time.NewTimer(listTime)
+	defer t.Stop()
+	select {
+	case a := <-done:
+		if a.err != nil {
+			return nil, fmt.Errorf("ax: listing the application's windows: %w", a.err)
+		}
+		return a.listed, nil
+	case <-t.C:
+		return nil, errBusy
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Focus un-minimizes and raises a window and activates its application, then checks that the
