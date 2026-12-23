@@ -23,7 +23,8 @@ const (
 )
 
 // Lifetime is what happens to the processes a command started once the command itself exits. A
-// timeout or a cancel ends the command's process group whatever the value.
+// timeout or a cancel ends the command's process group whatever the value, except with
+// Cmd.KeepRunning.
 type Lifetime uint8
 
 const (
@@ -49,6 +50,9 @@ type Cmd struct {
 	MaxOutput int
 	// Lifetime says what happens to processes the command leaves behind when it exits.
 	Lifetime Lifetime
+	// KeepRunning, with Detached, makes ctx bound only the wait: the process is left alone when it
+	// ends. For a helper that may itself become the app it opens. POSIX only.
+	KeepRunning bool
 }
 
 // CmdResult is what a finished process produced.
@@ -64,7 +68,7 @@ type CmdResult struct {
 // Runner starts a process and waits for it. A non-zero exit is not an error: it is reported in
 // CmdResult. The error is non-nil only when the process could not start or ctx ended; on ctx end
 // the runner kills the process group, reaps it and returns the partial output with ctx.Err(); a
-// failed kill is joined to that error as a *GroupKillError.
+// failed kill is joined to that error as a *GroupKillError. With Cmd.KeepRunning nothing is killed.
 type Runner interface {
 	Run(ctx context.Context, c Cmd) (CmdResult, error)
 }
