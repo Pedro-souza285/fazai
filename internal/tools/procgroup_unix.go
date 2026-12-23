@@ -57,6 +57,9 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 	if err := cmd.Start(); err != nil {
 		return CmdResult{}, fmt.Errorf("start %s: %w", c.Argv[0], err)
 	}
+	if c.Detached && c.KeepRunning {
+		return waitOrLeave(ctx, cmd)
+	}
 	pid := cmd.Process.Pid
 
 	var (
@@ -136,6 +139,26 @@ func runProcess(ctx context.Context, c Cmd) (CmdResult, error) {
 		return res, fmt.Errorf("wait for %s to exit: %w", c.Argv[0], werr)
 	}
 	return res, nil
+}
+
+// waitOrLeave waits for cmd until ctx ends, and then leaves it running. The goroutine reaps it
+// whenever it exits.
+func waitOrLeave(ctx context.Context, cmd *exec.Cmd) (CmdResult, error) {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-ctx.Done():
+		return CmdResult{}, ctx.Err()
+	case err := <-done:
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return CmdResult{ExitCode: ee.ExitCode()}, nil
+		}
+		if err != nil {
+			return CmdResult{}, fmt.Errorf("wait %s: %w", cmd.Args[0], err)
+		}
+		return CmdResult{}, nil
+	}
 }
 
 // killGroup SIGKILLs the process group led by pid. A group that is already gone (ESRCH) is

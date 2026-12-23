@@ -38,6 +38,9 @@ type Cmd struct {
 	// wl-copy): nothing is killed when it exits, and stdout/stderr are /dev/null so the survivor
 	// never holds a pipe of ours. Only the exit code is reported. Excludes ReapGroup.
 	Detached bool
+	// KeepRunning, with Detached, makes ctx bound only the wait: the process is left alone when it
+	// ends. For a helper that may itself become the app it opens. POSIX only.
+	KeepRunning bool
 }
 
 // CmdResult is what a finished process produced.
@@ -53,7 +56,7 @@ type CmdResult struct {
 // Runner starts a process and waits for it. A non-zero exit is not an error: it is reported in
 // CmdResult. The error is non-nil only when the process could not start or ctx ended; on ctx end
 // the runner kills the process group, reaps it and returns the partial output with ctx.Err(); a
-// failed kill is joined to that error as a *GroupKillError.
+// failed kill is joined to that error as a *GroupKillError. With Cmd.KeepRunning nothing is killed.
 type Runner interface {
 	Run(ctx context.Context, c Cmd) (CmdResult, error)
 }

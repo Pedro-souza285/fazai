@@ -158,7 +158,7 @@ func TestOpenURL(t *testing.T) {
 			t.Fatalf("%q: %d calls", u, len(calls))
 		}
 		wantArgv(t, calls[0], "xdg-open", want)
-		if !calls[0].Detached || calls[0].ReapGroup {
+		if !calls[0].Detached || !calls[0].KeepRunning || calls[0].ReapGroup {
 			t.Fatalf("%q: cmd %+v", u, calls[0])
 		}
 	}
