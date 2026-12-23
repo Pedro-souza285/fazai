@@ -246,8 +246,9 @@ func (w *widgets) buildRows() {
 	w.approval = gtk.NewBox(gtk.OrientationVertical, rowGap)
 	w.approvalTitle = boundedLabel(titleLines, "fazai-approval-title")
 	w.risk = boundedLabel(riskLines, "fazai-approval-risk")
-	// The command is shown exactly: no wrapping, no ellipsis, selectable, scrolling both
-	// ways inside a bounded box.
+	// The command is shown exactly, except that characters which draw nothing or reorder text
+	// show as U+FFFD (layout.VisibleCommand). No wrapping, no ellipsis, selectable, scrolling
+	// both ways inside a bounded box.
 	w.detail = newLabel("fazai-approval-detail")
 	w.detail.SetSelectable(true)
 	w.detail.SetWrap(false)
@@ -389,16 +390,20 @@ func (w *widgets) show(prev, s layout.Scene) {
 	pa, a := prev.Approval, s.Approval
 	setVisible(w.approval, prev.HasApproval, s.HasApproval)
 	if pa.Title != a.Title {
-		w.approvalTitle.SetText(a.Title)
-		w.approvalTitle.SetTooltipText(a.Title)
+		title := layout.VisibleProse(a.Title)
+		w.approvalTitle.SetText(title)
+		w.approvalTitle.SetTooltipText(title)
 	}
 	setVisible(w.risk, pa.Risk != "", a.Risk != "")
 	if pa.Risk != a.Risk {
-		w.risk.SetText(a.Risk)
-		w.risk.SetTooltipText(a.Risk)
+		risk := layout.VisibleProse(a.Risk)
+		w.risk.SetText(risk)
+		w.risk.SetTooltipText(risk)
 	}
 	setVisible(w.detailScroll, pa.Detail != "", a.Detail != "")
-	setText(w.detail, pa.Detail, a.Detail)
+	if pa.Detail != a.Detail {
+		w.detail.SetText(layout.VisibleCommand(a.Detail))
+	}
 	if pa.ID != a.ID {
 		w.rebuildAnswer(a.ID)
 		// A new question starts at the beginning of its command.

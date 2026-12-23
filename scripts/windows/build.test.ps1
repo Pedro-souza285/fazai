@@ -12,6 +12,7 @@ $source = Join-Path $PSScriptRoot 'build.ps1'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("fazai build test ção " + [guid]::NewGuid().ToString('N'))
 $root = Join-Path $tmp 'check out'
 $buildScript = Join-Path $root 'scripts\windows\build.ps1'
+$syso = 'cmd\fazai\rsrc_windows_amd64.syso'
 $failures = 0
 
 # Read by the mocks below without a scope modifier: they run inside build.ps1's scope chain, where
@@ -25,6 +26,8 @@ function Reset-Mock {
     $fbtMock.GitExit = 0
     $fbtMock.ModCache = @('C:\Users\runner admin\go\pkg\mod')
     $fbtMock.EnvExit = 0
+    $fbtMock.ResExit = 0
+    $fbtMock.SysoAtBuild = $false
     $fbtMock.BuildExit = 0
     $fbtMock.BuildViaProcess = $false
     $fbtMock.Binary = [Text.Encoding]::UTF8.GetBytes("MZ`0fazai`0github.com/nathabonfim59/fazai/cmd/fazai`0")
@@ -45,7 +48,12 @@ function go {
             $global:LASTEXITCODE = $fbtMock.EnvExit
             if ($fbtMock.EnvExit -eq 0) { $fbtMock.ModCache }
         }
+        'run' {
+            $global:LASTEXITCODE = $fbtMock.ResExit
+            [IO.File]::WriteAllText((Join-Path $root $syso), 'object')
+        }
         'build' {
+            $fbtMock.SysoAtBuild = Test-Path -LiteralPath (Join-Path $root $syso)
             if ($fbtMock.BuildViaProcess) {
                 # A real child process, so $LASTEXITCODE comes from the OS like go.exe's would.
                 & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command "exit $($fbtMock.BuildExit)"
@@ -121,6 +129,7 @@ $savedEnv = @{
 try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $buildScript) -Force | Out-Null
     New-Item -ItemType Directory -Path $callerDir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $root 'cmd\fazai') -Force | Out-Null
     Copy-Item -LiteralPath $source -Destination $buildScript
     Set-Content -LiteralPath (Join-Path $root 'go.mod') -Value 'module github.com/nathabonfim59/fazai'
 
@@ -215,6 +224,29 @@ try {
         With-Binary $root
         Invoke-Build @{ Out = 'nocheck.exe' }
         Assert-True (@($fbtMock.Calls | Where-Object { $_.Tool -eq 'go' -and $_.Args[0] -eq 'env' }).Count -eq 0) 'GOMODCACHE queried'
+    }
+
+    Test-Case 'the resources carry the version, are there for go build and are removed' {
+        Invoke-Build
+        $run = @($fbtMock.Calls | Where-Object { $_.Tool -eq 'go' -and $_.Args[0] -eq 'run' })
+        Assert-True ($run.Count -eq 1) "go run called $($run.Count) times"
+        Assert-True (($run[0].Args -join ' ') -eq 'run ./internal/winres -version v1.2.3-4-gabcdef0 -dir cmd/fazai') "args: $($run[0].Args)"
+        Assert-True ($run[0].Goos -eq 'windows' -and $run[0].Location -eq $root) "GOOS $($run[0].Goos) in $($run[0].Location)"
+        Assert-True $fbtMock.SysoAtBuild 'go build ran without the resources'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $syso))) 'the object was left behind'
+    }
+
+    Test-Case 'failing resources stop the build and leave no object' {
+        $fbtMock.ResExit = 1
+        Assert-Throws { Invoke-Build } 'Windows resources failed \(exit 1\)'
+        Assert-True (@(BuildCalls).Count -eq 0) 'go build ran anyway'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $syso))) 'the object was left behind'
+    }
+
+    Test-Case 'a failing go build leaves no object' {
+        $fbtMock.BuildExit = 3
+        Assert-Throws { Invoke-Build } 'go build failed'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root $syso))) 'the object was left behind'
     }
 
     Test-Case 'a failing go build process fails the script with its exit code' {

@@ -21,8 +21,9 @@ var (
 	procReleaseActCtx    = kernel32.NewProc("ReleaseActCtx")
 )
 
-// controlsManifest asks for the themed common controls. The binary carries no manifest
-// resource, so the settings thread activates this one for itself.
+// controlsManifest asks for the themed common controls. The program's own manifest
+// (internal/winres) doesn't, and a plain go build has none, so the settings thread activates this
+// one for itself.
 const controlsManifest = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
 <dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"

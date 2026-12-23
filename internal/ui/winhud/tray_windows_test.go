@@ -92,6 +92,61 @@ func TestTrayForgedMessagesNeverAct(t *testing.T) {
 	r.wantCalls(t)
 }
 
+// The taskbar sends its callback, it doesn't post it. A tray thread that has not taken a posted
+// message for a while, as when fazai is idle, must open the menu all the same.
+func TestTraySentCallbackAsksForTheMenu(t *testing.T) {
+	lockThread(t)
+	w := newWinTray(newTrayRig(t, core.StateIdle, core.ApproveConsequential).m)
+	if err := w.createWindow(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.destroyWindow(); err != nil {
+			t.Error(err)
+		}
+	}()
+	w.shell.added = true // as if the icon were up
+	hwnd := w.hwnd.Load()
+	click := func() bool {
+		t.Helper()
+		sent := make(chan error, 1)
+		go func() {
+			// ABI: SendNotifyMessageW(HWND, UINT, WPARAM, LPARAM) returns BOOL and, for another
+			// thread's window, doesn't wait. A goroutine off this locked thread is on another.
+			r, err := call(user32.NewProc("SendNotifyMessageW"), hwnd, wmTrayCallback, 0, trayIconID<<16|wmContextMenu)
+			if r != 0 {
+				err = nil
+			}
+			sent <- err
+		}()
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		// Runs the window procedure for the sent message; nothing posted is taken.
+		// ABI: PeekMessageW(MSG*, HWND, UINT min, UINT max, UINT remove PM_NOREMOVE) returns BOOL.
+		var m msg
+		call(procPeekMessageW, uintptr(unsafe.Pointer(&m)), hwnd, wmTrayCallback, wmTrayCallback, 0)
+		runtime.KeepAlive(&m)
+		w.shell.mu.Lock()
+		defer w.shell.mu.Unlock()
+		asked := w.shell.pending
+		w.shell.pending = false
+		return asked
+	}
+	if !click() {
+		t.Error("a click on an idle tray was dropped")
+	}
+	w.shell.hold(guardKind(0), true)
+	if click() {
+		t.Error("a click during a guard was kept")
+	}
+	w.shell.hold(guardKind(0), false)
+	time.Sleep(50 * time.Millisecond) // past the clock's tick, so the click is after the guard
+	if !click() {
+		t.Error("a click after a guard was dropped")
+	}
+}
+
 func TestTrayStopBeforeItRuns(t *testing.T) {
 	r := newTrayRig(t, core.StateIdle, core.ApproveConsequential)
 	w := newWinTray(r.m)
