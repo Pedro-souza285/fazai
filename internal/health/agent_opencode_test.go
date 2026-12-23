@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -547,9 +548,13 @@ func TestOpenCodeTimeoutIncompleteAndFailedKill(t *testing.T) {
 		return nil, nil, ctx.Err()
 	}}
 	o.Exec = fake.run
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	r := checkOpenCode(ctx, o)
+	// Simulated time: on a slow machine a real deadline can end during the version check.
+	var r Result
+	synctest.Test(t, func(*testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		r = checkOpenCode(ctx, o)
+	})
 	if r.Status != Failed || !strings.Contains(r.Summary, "didn't answer in time") || !strings.Contains(r.Fix, "opencode auth list") {
 		t.Fatalf("timeout: %+v", r)
 	}
