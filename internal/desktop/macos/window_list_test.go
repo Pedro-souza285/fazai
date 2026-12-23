@@ -14,6 +14,19 @@ import (
 type fakeFocuser struct {
 	asked []ax.Window
 	err   error
+	// helpers are the places of windows Accessibility doesn't list.
+	helpers  []desktop.Rect
+	listsErr error
+	listed   int // calls of Lists
+}
+
+func (f *fakeFocuser) Lists(_ context.Context, ws []ax.Window) ([]bool, error) {
+	f.listed++
+	out := make([]bool, len(ws))
+	for i, w := range ws {
+		out[i] = !slices.Contains(f.helpers, w.Bounds)
+	}
+	return out, f.listsErr
 }
 
 func (f *fakeFocuser) Focus(_ context.Context, w ax.Window, confirm func() (bool, error)) error {
@@ -185,5 +198,63 @@ func TestOwnWindows(t *testing.T) {
 	}
 	if (ownID{pid: 1}).is(2, appInfo{}) {
 		t.Error("unknown applications taken for fazai")
+	}
+}
+
+// The spelling suggestion under a word and a sheet are windows to the window server. The window the
+// user works in is the one behind them.
+func TestFocusedBehindHelpers(t *testing.T) {
+	doc := window(1, 100, "notes.txt", desktop.Rect{X: 118, Y: 58, W: 586, H: 488})
+	bubble := window(5, 100, "", desktop.Rect{X: 108, Y: 159, W: 83, H: 45})
+	sheet := window(6, 100, "", desktop.Rect{X: 200, Y: 100, W: 400, H: 200})
+	dialog := window(7, 100, "", desktop.Rect{X: 300, Y: 200, W: 300, H: 150})
+	tab := window(8, 100, "other tab", doc.bounds)
+	other := window(2, 200, "", desktop.Rect{X: 0, Y: 0, W: 300, H: 300})
+	helpers := []desktop.Rect{bubble.bounds, sheet.bounds}
+	for name, c := range map[string]struct {
+		recs    []windowRecord
+		helpers []desktop.Rect
+		change  func(*fakeSystem, *fakeFocuser)
+		focus   string
+		list    []string
+		asks    bool
+	}{
+		"suggestion":         {recs: []windowRecord{bubble, doc}, helpers: helpers, focus: "mac:1", list: []string{"mac:1"}, asks: true},
+		"both":               {recs: []windowRecord{bubble, sheet, other, doc}, helpers: helpers, focus: "mac:1", list: []string{"mac:2", "mac:1"}, asks: true},
+		"untitled dialog":    {recs: []windowRecord{dialog, doc}, helpers: helpers, focus: "mac:7", list: []string{"mac:7", "mac:1"}, asks: true},
+		"titled window":      {recs: []windowRecord{doc, bubble}, helpers: helpers, focus: "mac:1", list: []string{"mac:1", "mac:5"}},
+		"nothing behind":     {recs: []windowRecord{bubble, other}, helpers: helpers, focus: "mac:5", list: []string{"mac:5", "mac:2"}},
+		"unlisted tab first": {recs: []windowRecord{bubble, tab, doc}, helpers: append(helpers, doc.bounds), focus: "mac:5", list: []string{"mac:5", "mac:8", "mac:1"}, asks: true},
+		"application stuck": {recs: []windowRecord{bubble, doc}, helpers: helpers, focus: "mac:5", list: []string{"mac:5", "mac:1"}, asks: true,
+			change: func(_ *fakeSystem, ff *fakeFocuser) { ff.listsErr = errBoom }},
+		"no permission": {recs: []windowRecord{bubble, doc}, helpers: helpers, focus: "mac:5", list: []string{"mac:5", "mac:1"},
+			change: func(f *fakeSystem, _ *fakeFocuser) { f.allowed.Accessibility = false }},
+	} {
+		f := mac()
+		f.facts.front, f.recs = 100, c.recs
+		_, w, ff := rig(t, f)
+		ff.helpers = c.helpers
+		if c.change != nil {
+			c.change(f, ff)
+		}
+		ws, err := w.List(ctxBG)
+		if err != nil || !slices.Equal(ids(ws), c.list) {
+			t.Errorf("%s: list %v %v, want %v", name, ids(ws), err, c.list)
+		}
+		if win, ok, err := w.Focused(ctxBG); err != nil || !ok || win.ID != c.focus {
+			t.Errorf("%s: focused %+v %v %v, want %s", name, win, ok, err, c.focus)
+		}
+		if (ff.listed > 0) != c.asks {
+			t.Errorf("%s: asked Accessibility %d times", name, ff.listed)
+		}
+	}
+
+	// Focusing the document works while the suggestion sticks out of it.
+	f := mac()
+	f.facts.front, f.recs = 100, []windowRecord{bubble, doc}
+	_, w, ff := rig(t, f)
+	ff.helpers = helpers
+	if err := w.Focus(ctxBG, "mac:1"); err != nil {
+		t.Error(err)
 	}
 }
