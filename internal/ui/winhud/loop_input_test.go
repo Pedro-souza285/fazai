@@ -134,6 +134,7 @@ func TestInputQueuedForAReusedWindowIsDropped(t *testing.T) {
 	in(pointerUp, 2, 2, up)
 	r.l.settle()
 	wantLoopAnswers(t, r)
+	r.clock.advance(time.Second)
 	r.click(tg)
 	wantLoopAnswers(t, r, loopAnswer{"q2", true})
 }

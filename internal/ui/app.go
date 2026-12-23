@@ -43,12 +43,12 @@ var (
 type hudSurface interface {
 	hudTracker
 	Refresh()
-	SetEdge(edge string)
+	SetEdge(edge core.HUDEdge)
 	SetReduced(on bool)
 	Close()
 }
 
-type hudFactory func(model *hudmodel.Model, edge string) (hudSurface, error)
+type hudFactory func(model *hudmodel.Model, edge core.HUDEdge) (hudSurface, error)
 
 type mainLoopRunner func(
 	ctx context.Context,
@@ -353,7 +353,7 @@ func (a *App) runGTKLoop(
 		// change arrives on this thread. Shutdown disconnects it, on every exit path.
 		a.reduced, a.unwatchAnimations = watchAnimations(gtk.SettingsGetDefault(), a.setReduced)
 
-		err := onActivate(func(model *hudmodel.Model, edge string) (hudSurface, error) {
+		err := onActivate(func(model *hudmodel.Model, edge core.HUDEdge) (hudSurface, error) {
 			return hud.New(gtkApp, a.surfaces.Coordinator(), model, edge)
 		})
 		if err != nil {

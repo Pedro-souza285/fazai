@@ -3,6 +3,7 @@ package layout
 import (
 	"math"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
 
@@ -14,9 +15,9 @@ const (
 	EdgeBottom
 )
 
-// ParseEdge reads the settings value: "bottom" is the bottom edge, anything else the top.
-func ParseEdge(s string) Edge {
-	if s == "bottom" {
+// ParseEdge reads the settings value: HUDBottom is the bottom edge, anything else the top.
+func ParseEdge(e core.HUDEdge) Edge {
+	if e == core.HUDBottom {
 		return EdgeBottom
 	}
 	return EdgeTop

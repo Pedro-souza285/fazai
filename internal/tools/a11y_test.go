@@ -1363,3 +1363,29 @@ func TestA11yCallerSliceMutationCannotCorruptCache(t *testing.T) {
 		t.Fatalf("cached actions should be immutable: %v", err)
 	}
 }
+
+func TestTruncatedSnapshotsSaySo(t *testing.T) {
+	const note = "The list may be incomplete"
+	some := []desktop.A11yNode{{Role: "frame", Parent: -1}}
+	for _, nodes := range [][]desktop.A11yNode{nil, some} {
+		for _, truncated := range []bool{false, true} {
+			got := formatA11ySnapshot(desktop.A11ySnapshot{ID: "s", Nodes: nodes, Truncated: truncated})
+			if strings.Contains(got, note) != truncated {
+				t.Errorf("%d nodes, truncated %v: %q", len(nodes), truncated, got)
+			}
+		}
+	}
+}
+
+func TestSetTextRefusesUnsettableTextBeforeApproval(t *testing.T) {
+	for name, text := range map[string]string{
+		"NUL": "a\x00b", "not UTF-8": "a\xff", "too long": strings.Repeat("x", maxSetTextLen+1),
+	} {
+		if checkSetText(text) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := checkSetText(strings.Repeat("x", maxSetTextLen)); err != nil {
+		t.Errorf("text at the limit: %v", err)
+	}
+}

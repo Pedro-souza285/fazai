@@ -252,7 +252,7 @@ func stepStarted(tool string) func(core.Event) bool {
 
 func approvalResolved(allowed bool) func(core.Event) bool {
 	return func(e core.Event) bool {
-		return e.Kind == core.EvApprovalResolved && e.Approval != nil && e.Approval.Allowed != nil && *e.Approval.Allowed == allowed
+		return e.Kind == core.EvApprovalResolved && e.Approval != nil && (e.Approval.Outcome == core.ApprovalAllowed) == allowed
 	}
 }
 
@@ -615,7 +615,7 @@ func TestM2RunCommandAlwaysAsksAndRunsOnlyAfterAllow(t *testing.T) {
 			if want := wantShellArgv(t, "echo hi"); !slices.Equal(cmd.Argv, want) {
 				t.Errorf("argv = %q, want %q", cmd.Argv, want)
 			}
-			if cmd.Dir != testFakeHome || !cmd.ReapGroup || cmd.Detached || cmd.MaxOutput <= 0 {
+			if cmd.Dir != testFakeHome || cmd.Lifetime != tools.ReapGroup || cmd.MaxOutput <= 0 {
 				t.Errorf("cmd = %+v", cmd)
 			}
 			if !slices.Contains(cmd.Env, "HOME="+testFakeHome) {
@@ -664,7 +664,7 @@ func TestM2RunCommandDeniedExpiredOrCancelledNeverRuns(t *testing.T) {
 		m.ask("clean up")
 		c.untilKind(core.EvApprovalRequested)
 		res := c.until("expired", func(e core.Event) bool { return e.Kind == core.EvApprovalResolved })
-		if res.Approval == nil || res.Approval.Allowed == nil || *res.Approval.Allowed || !res.Approval.Expired {
+		if res.Approval == nil || res.Approval.Outcome != core.ApprovalExpired {
 			t.Errorf("approval resolution = %+v, want denied and expired", res.Approval)
 		}
 		if o := recvOut(t, outs); !o.failed() {
@@ -689,7 +689,7 @@ func TestM2RunCommandDeniedExpiredOrCancelledNeverRuns(t *testing.T) {
 		c.untilKind(core.EvApprovalRequested)
 		(<-cancels)() // Claude withdraws the call: the proxy sends tools.cancel
 		res := c.until("denied", func(e core.Event) bool { return e.Kind == core.EvApprovalResolved })
-		if res.Approval == nil || res.Approval.Allowed == nil || *res.Approval.Allowed || res.Approval.Expired {
+		if res.Approval == nil || res.Approval.Outcome != core.ApprovalDenied {
 			t.Errorf("approval resolution = %+v, want denied, not expired", res.Approval)
 		}
 		if o := recvOut(t, outs); !errors.Is(o.err, context.Canceled) {
@@ -788,7 +788,7 @@ func TestM2DesktopHelpersUseExactArgvAndNeverTheShell(t *testing.T) {
 		}
 	}
 	for i := 0; i < 3; i++ {
-		if !runs[i].Detached {
+		if runs[i].Lifetime != tools.Detached {
 			t.Errorf("command %d should be detached: %+v", i, runs[i])
 		}
 	}

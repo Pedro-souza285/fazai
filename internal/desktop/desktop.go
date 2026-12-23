@@ -133,6 +133,11 @@ type Input interface {
 	ReleaseAll(ctx context.Context) error
 }
 
+// TextChecker is an Input that can tell, without sending anything, whether Type would refuse text.
+type TextChecker interface {
+	CheckText(text string) error
+}
+
 // ErrOffscreen is returned for points outside every output.
 var ErrOffscreen = errors.New("desktop: point is outside every output")
 
@@ -159,6 +164,8 @@ type A11ySnapshot struct {
 	Window string // window title the tree belongs to
 	PID    int
 	Nodes  []A11yNode
+	// Truncated: a limit cut the walk short, so the window may have elements that Nodes lacks.
+	Truncated bool
 }
 
 // A11yQuery selects what to snapshot.

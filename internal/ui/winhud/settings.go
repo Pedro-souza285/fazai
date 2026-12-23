@@ -6,7 +6,7 @@ import "github.com/nathabonfim59/fazai/internal/core"
 // the overlay draws, and the Yolo marker. A save and its EvSettings echo both arrive, so the
 // loop compares against the last applied values before touching anything.
 type hudSettings struct {
-	edge    string
+	edge    core.HUDEdge
 	overlay bool
 	yolo    bool
 }

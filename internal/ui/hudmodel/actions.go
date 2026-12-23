@@ -66,13 +66,17 @@ func (m *Model) SubmitEntry(text string) bool {
 
 // Answer resolves only the currently displayed, unanswered and unexpired ID.
 // The pending view remains until its resolution event arrives, but Answered
-// prevents duplicate input in the meantime.
+// prevents duplicate input in the meantime. An allow within allowDelay of the
+// question appearing is ignored.
 func (m *Model) Answer(id string, allow bool) bool {
 	if m.actions == nil || m.view.State != core.StateWaiting || !m.view.HasApproval || id == "" || m.view.Approval.ID != id || m.view.Approval.Answered || m.view.Approval.Expired {
 		return false
 	}
 	if m.approvalExpired() {
 		m.view.Approval.Expired = true
+		return false
+	}
+	if allow && m.now().Sub(m.approvalAt) < allowDelay {
 		return false
 	}
 	m.view.Approval.Answered = true

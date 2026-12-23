@@ -1709,7 +1709,7 @@ func runLiveOpenCodePlainProbe(ctx context.Context, spec *openCodeLaunchSpec, pr
 		Env:       spec.env,
 		Dir:       spec.cwd,
 		MaxOutput: liveOpenCodeRunMaxOutput,
-		ReapGroup: true,
+		Lifetime:  toolregistry.ReapGroup,
 	})
 	zeroBytes(res.Stderr)
 	if err != nil {

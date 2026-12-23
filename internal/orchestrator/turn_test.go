@@ -157,11 +157,10 @@ func TestStatusAndEventsAreCopies(t *testing.T) {
 	if st.Pending == nil || st.Pending.ID != req.Approval.ID || st.State != core.StateWaiting {
 		t.Fatalf("status pending %+v state %s", st.Pending, st.State)
 	}
-	yes := true
-	st.Pending.Allowed = &yes
+	st.Pending.Outcome = core.ApprovalAllowed
 	st.Pending.Detail = "tampered"
 	req.Approval.Detail = "tampered"
-	if p := h.c.Status().Pending; p.Detail != "exact click detail" || p.Allowed != nil {
+	if p := h.c.Status().Pending; p.Detail != "exact click detail" || p.Outcome != core.ApprovalPending {
 		t.Fatalf("pending mutated through a copy: %+v", p)
 	}
 	h.c.Answer(req.Approval.ID, true)
@@ -500,4 +499,20 @@ func TestCloseCancelsAndReleases(t *testing.T) {
 		t.Fatalf("call after close: %v", err)
 	}
 	close(block)
+}
+
+func TestLostImageIsANoticeNotAReply(t *testing.T) {
+	h := newHarness(t)
+	_, ft := h.startTurn("look")
+	h.emit(ft, agent.ImageLost{})
+	if n := h.untilKind(core.EvNotice); n.Text != "Claude couldn't read a screenshot and goes on without it" {
+		t.Fatalf("notice %q", n.Text)
+	}
+	h.finish(ft, agent.Result{}, nil)
+	h.untilState(core.StateDone)
+	for _, m := range h.c.Status().Conversation.Messages {
+		if m.Role == core.RoleAssistant {
+			t.Fatalf("saved as a reply: %q", m.Text)
+		}
+	}
 }

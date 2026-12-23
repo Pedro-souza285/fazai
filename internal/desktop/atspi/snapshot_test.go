@@ -682,3 +682,32 @@ func decodeStatesForTest(t *testing.T, bits ...uint) states {
 	}
 	return states(v)
 }
+
+// One element that never answers costs itself, not the snapshot.
+func TestStuckElementIsLeftOut(t *testing.T) {
+	bus, w, _ := demo()
+	bus.stuck = "/name"
+	b, _ := backendFor(bus, w, func(c *Config) { c.ElementTimeout = 30 * time.Millisecond })
+	snap, err := b.Snapshot(ctxBG, desktop.A11yQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, n := range snap.Nodes {
+		names = append(names, n.Name)
+	}
+	if got := strings.Join(names, ","); got != "Demo — Form,OK,Hello" || !snap.Truncated {
+		t.Fatalf("nodes %q truncated %v, want everything but the stuck entry, marked truncated", got, snap.Truncated)
+	}
+}
+
+func TestSnapshotSaysWhenALimitLeftSomethingOut(t *testing.T) {
+	for limit, want := range map[int]bool{2: true, 100: false} {
+		bus, w, _ := demo()
+		b, _ := backendFor(bus, w, nil)
+		snap, err := b.Snapshot(ctxBG, desktop.A11yQuery{MaxNodes: limit})
+		if err != nil || snap.Truncated != want {
+			t.Errorf("max %d: truncated %v err %v, want %v", limit, snap.Truncated, err, want)
+		}
+	}
+}

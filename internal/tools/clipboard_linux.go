@@ -32,7 +32,7 @@ func clipboardGetDef() *toolDef {
 				if err != nil {
 					return mcp.CallResult{}, err
 				}
-				c.ReapGroup = true // wl-paste only reads: nothing it starts may outlive it
+				c.Lifetime = ReapGroup // wl-paste only reads: nothing it starts may outlive it
 				res, timedOut, err := r.execute(ctx, c, clipboardTimeout)
 				switch {
 				case err != nil:

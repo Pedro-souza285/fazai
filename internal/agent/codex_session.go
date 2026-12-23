@@ -204,7 +204,7 @@ func runCodexStartup(ctx context.Context, proc *rpcProcess, opts Options, spec *
 	} else if opts.Model != "" && thread.effectiveModel != opts.Model {
 		fallback = &codexModelFallback{asked: opts.Model, effective: thread.effectiveModel}
 	}
-	effort := supportedCodexEffort(effectiveModel, opts.Effort)
+	effort := supportedCodexEffort(effectiveModel, string(opts.Effort))
 	c.threadID = thread.id
 	if c.notifiedThreadID != "" && c.notifiedThreadID != thread.id {
 		return nil, codexInitError("startup notifications named a different thread")

@@ -157,7 +157,7 @@ func TestApprovalAllow(t *testing.T) {
 		t.Fatalf("events %s", seq(evs))
 	}
 	ap := evs[1].Approval
-	if ap.Detail != "exact send detail" || ap.StepID == "" || ap.Allowed != nil || ap.Risk == "" ||
+	if ap.Detail != "exact send detail" || ap.StepID == "" || ap.Outcome != core.ApprovalPending || ap.Risk == "" ||
 		ap.Expires.Sub(time.Now()) < 110*time.Second {
 		t.Fatalf("approval %+v", ap)
 	}
@@ -175,12 +175,25 @@ func TestApprovalAllow(t *testing.T) {
 	}
 	evs = h.until(func(e core.Event) bool { return e.Kind == core.EvState && e.State == core.StateThinking })
 	if seq(evs) != "approval_resolved state:acting step_started step_finished:ok state:thinking" ||
-		*evs[0].Approval.Allowed != true || evs[2].Step.ID != ap.StepID {
+		evs[0].Approval.Outcome != core.ApprovalAllowed || evs[2].Step.ID != ap.StepID {
 		t.Fatalf("events %s", seq(evs))
 	}
 	h.wantEffects("send")
 	h.finish(ft, agent.Result{}, nil)
 	h.untilState(core.StateDone)
+}
+
+// A refused step never ran, but it still has both times: history shows when it happened.
+func TestRefusedStepHasItsTimes(t *testing.T) {
+	h := newHarness(t)
+	a, _ := h.startTurn("send it")
+	out := h.call(a, "r1", "send")
+	h.c.Answer(h.untilKind(core.EvApprovalRequested).Approval.ID, false)
+	st := h.untilKind(core.EvStepFinished).Step
+	if st.Status != core.StepDenied || st.Start.IsZero() || !st.Start.Equal(st.End) {
+		t.Fatalf("step %+v", st)
+	}
+	h.result(out)
 }
 
 func TestApprovalDeny(t *testing.T) {
@@ -193,7 +206,7 @@ func TestApprovalDeny(t *testing.T) {
 		t.Fatalf("denied call %+v", r)
 	}
 	evs := h.untilState(core.StateThinking)
-	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || *evs[0].Approval.Allowed {
+	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || evs[0].Approval.Outcome != core.ApprovalDenied {
 		t.Fatalf("events %s", seq(evs))
 	}
 	h.c.Answer(ap.ID, true) // too late: resolved
@@ -214,7 +227,7 @@ func TestApprovalTimeout(t *testing.T) {
 		t.Fatalf("expired call %+v", r)
 	}
 	evs := h.untilState(core.StateThinking)
-	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || !evs[0].Approval.Expired || *evs[0].Approval.Allowed {
+	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || evs[0].Approval.Outcome != core.ApprovalExpired {
 		t.Fatalf("events %s %+v", seq(evs), evs[0].Approval)
 	}
 	h.wantEffects()
@@ -233,7 +246,7 @@ func TestAnswerAfterDeadlineExpires(t *testing.T) {
 		t.Fatalf("late answer %+v", r)
 	}
 	res := h.untilKind(core.EvApprovalResolved)
-	if !res.Approval.Expired || *res.Approval.Allowed {
+	if res.Approval.Outcome != core.ApprovalExpired {
 		t.Fatalf("resolved %+v", res.Approval)
 	}
 	h.wantEffects()
@@ -289,7 +302,7 @@ func TestTargetedCancelDeniesItsApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	evs := h.untilState(core.StateThinking)
-	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || *evs[0].Approval.Allowed {
+	if seq(evs) != "approval_resolved step_finished:denied state:thinking" || evs[0].Approval.Outcome != core.ApprovalDenied {
 		t.Fatalf("events %s", seq(evs))
 	}
 	if r := h.result(out); text(r.res) != errToolCancelled.text {
@@ -387,7 +400,7 @@ func TestAgentFinishesWhileApprovalPending(t *testing.T) {
 	h.untilKind(core.EvApprovalRequested)
 	h.finish(ft, agent.Result{}, nil)
 	evs := h.untilState(core.StateDone)
-	if seq(evs) != "approval_resolved step_finished:denied turn_done state:done" || *evs[0].Approval.Allowed {
+	if seq(evs) != "approval_resolved step_finished:denied turn_done state:done" || evs[0].Approval.Outcome != core.ApprovalDenied {
 		t.Fatalf("events %s", seq(evs))
 	}
 	if r := h.result(out); text(r.res) != cancelledText {
