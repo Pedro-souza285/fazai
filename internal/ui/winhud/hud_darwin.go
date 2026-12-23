@@ -48,6 +48,9 @@ type Options struct {
 	// Permissions are shown in the settings window, which asks for one only when the user clicks
 	// its button.
 	Permissions []Permission
+	// AgentProblem says why an agent can't run on this Mac, "" when it can. The settings window
+	// says so and doesn't offer it. nil offers every agent.
+	AgentProblem func(core.AgentKind) string
 }
 
 // New makes the HUD. It touches no AppKit: the overlay exists at once, so the core can hold it

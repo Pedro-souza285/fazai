@@ -119,6 +119,34 @@ func TestMacSettingsSave(t *testing.T) {
 	}
 }
 
+func TestMacSettingsRefuseAnAgent(t *testing.T) {
+	m := newFakeMac()
+	r := startMacRig(t, m, newHUD(m, Options{AgentProblem: func(k core.AgentKind) string {
+		if k == core.AgentOpenCode {
+			return "OpenCode can't run here."
+		}
+		return ""
+	}}), newMacCtl())
+	r.h.Show("settings")
+	r.until("the settings window", func() bool { return len(m.forms) == 1 && m.forms[0].visible })
+	f := m.forms[0]
+	r.main(func() {
+		if f.states[int(ctlAgent0)].Disabled || f.states[int(ctlAgent1)].Disabled || !f.states[int(ctlAgent2)].Disabled {
+			t.Error("only OpenCode must be turned off")
+		}
+		if s := f.states[int(ctlAgentHint)]; !strings.HasSuffix(s.Text, "OpenCode can't run here.") {
+			t.Errorf("the hint is %q", s.Text)
+		}
+		f.ev.Click(int(ctlAgent2), true, r.real())
+	})
+	r.idle()
+	r.main(func() {
+		if f.states[int(ctlAgent2)].On || !f.states[int(ctlSave)].Disabled {
+			t.Error("a refused agent was chosen")
+		}
+	})
+}
+
 func TestMacSettingsKeys(t *testing.T) {
 	r, f := newSettingsRig(t)
 	key := func(id ctlID, esc bool) {

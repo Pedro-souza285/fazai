@@ -189,6 +189,7 @@ func (m *macSettings) refresh() {
 	for id, s := range setupStates(m.setup.View(), m.perms, m.state) {
 		m.states[id] = s
 	}
+	m.refuseAgents()
 	var errs []error
 	for id, s := range m.states {
 		errs = append(errs, m.f.Set(int(id), cocoa.ControlState{
@@ -206,6 +207,26 @@ func (m *macSettings) refresh() {
 	if err := errors.Join(errs...); err != nil {
 		slog.Warn("winhud: update the settings window", "err", err)
 	}
+}
+
+// refuseAgents turns off the agents that can't run on this Mac and says why. One that is chosen
+// already, from an edited settings file, stays marked so that the text makes sense.
+func (m *macSettings) refuseAgents() {
+	if m.h.opts.AgentProblem == nil {
+		return
+	}
+	hint := copybook.Text(copybook.SettingsAgentHint)
+	for i, o := range settings.AgentOptions() {
+		problem := m.h.opts.AgentProblem(core.AgentKind(o.Value))
+		if problem == "" {
+			continue
+		}
+		s := m.states[ctlAgent0+ctlID(i)]
+		s.disabled = true
+		m.states[ctlAgent0+ctlID(i)] = s
+		hint += " " + problem
+	}
+	m.states[ctlAgentHint] = ctlState{text: hint, setText: true}
 }
 
 // relayout follows the window's size.
@@ -272,6 +293,9 @@ func (m *macSettings) click(id int, on bool, by cocoa.Action) {
 			m.ctl.Recheck()
 			m.readPermissions()
 			return
+		}
+		if m.states[c].disabled {
+			return // refused while the click was on its way
 		}
 		settingsClick(m.model, c, on)
 	})
