@@ -27,12 +27,12 @@ func AgentOptions() []Option {
 // EffortOptions are the effort levels; "" is the agent's default.
 func EffortOptions() []Option {
 	return []Option{
-		{Value: "", Label: copybook.SettingsEffortDefault},
-		{Value: "low", Label: copybook.SettingsEffortLow},
-		{Value: "medium", Label: copybook.SettingsEffortMedium},
-		{Value: "high", Label: copybook.SettingsEffortHigh},
-		{Value: "xhigh", Label: copybook.SettingsEffortXHigh},
-		{Value: "max", Label: copybook.SettingsEffortMax},
+		{Value: string(core.EffortDefault), Label: copybook.SettingsEffortDefault},
+		{Value: string(core.EffortLow), Label: copybook.SettingsEffortLow},
+		{Value: string(core.EffortMedium), Label: copybook.SettingsEffortMedium},
+		{Value: string(core.EffortHigh), Label: copybook.SettingsEffortHigh},
+		{Value: string(core.EffortXHigh), Label: copybook.SettingsEffortXHigh},
+		{Value: string(core.EffortMax), Label: copybook.SettingsEffortMax},
 	}
 }
 
@@ -49,7 +49,7 @@ func ApprovalOptions() []Option {
 // EdgeOptions are the screen edges the HUD can sit on.
 func EdgeOptions() []Option {
 	return []Option{
-		{Value: "top", Label: copybook.SettingsEdgeTop},
-		{Value: "bottom", Label: copybook.SettingsEdgeBottom},
+		{Value: string(core.HUDTop), Label: copybook.SettingsEdgeTop},
+		{Value: string(core.HUDBottom), Label: copybook.SettingsEdgeBottom},
 	}
 }

@@ -112,16 +112,16 @@ func choiceGroups() []choiceGroup {
 			func(v settings.View) string { return string(v.Form.Agent) },
 			func(m *settings.Model, s string) { m.SetAgent(core.AgentKind(s)) }},
 		{ctlEffort0, settings.EffortOptions(),
-			func(v settings.View) string { return v.Form.Effort },
-			func(m *settings.Model, s string) { m.Edit(func(f *settings.Form) { f.Effort = s }) }},
+			func(v settings.View) string { return string(v.Form.Effort) },
+			func(m *settings.Model, s string) { m.Edit(func(f *settings.Form) { f.Effort = core.Effort(s) }) }},
 		{ctlApprove0, settings.ApprovalOptions(),
 			func(v settings.View) string { return string(v.Form.Approvals) },
 			func(m *settings.Model, s string) {
 				m.Edit(func(f *settings.Form) { f.Approvals = core.ApprovalMode(s) })
 			}},
 		{ctlEdge0, settings.EdgeOptions(),
-			func(v settings.View) string { return v.Form.HUDEdge },
-			func(m *settings.Model, s string) { m.Edit(func(f *settings.Form) { f.HUDEdge = s }) }},
+			func(v settings.View) string { return string(v.Form.HUDEdge) },
+			func(m *settings.Model, s string) { m.Edit(func(f *settings.Form) { f.HUDEdge = core.HUDEdge(s) }) }},
 	}
 }
 

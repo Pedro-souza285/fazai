@@ -26,13 +26,13 @@ type updater interface {
 type Form struct {
 	Agent          core.AgentKind
 	Model          string
-	Effort         string
+	Effort         core.Effort
 	Approvals      core.ApprovalMode
 	NeedTakeover   bool
 	ContinueWithin string
 	Language       string
 	ShowOverlay    bool
-	HUDEdge        string
+	HUDEdge        core.HUDEdge
 
 	base core.Settings
 }

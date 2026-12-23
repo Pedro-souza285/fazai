@@ -1015,7 +1015,7 @@ func winSegment(win *gtk.Window, key copybook.Key) (*gtk.ToggleButton, error) {
 }
 
 // requireSettingsShown: the Settings page shows overlay and edge as given.
-func (w *liveWindow) requireSettingsShown(what string, overlay bool, edge string) {
+func (w *liveWindow) requireSettingsShown(what string, overlay bool, edge core.HUDEdge) {
 	w.t.Helper()
 	w.untilGTK(what+": settings controls", func(win *gtk.Window) string {
 		s, err := winOverlaySwitch(win)
@@ -1115,7 +1115,7 @@ func (w *liveWindow) save(what string) {
 // requireSaved: the controller gets its nth save, bounded (a button's activation clicks it a
 // moment later), then holds exactly n, the last with overlay and edge as given and every other
 // field as first seeded.
-func (w *liveWindow) requireSaved(n int, overlay bool, edge string) {
+func (w *liveWindow) requireSaved(n int, overlay bool, edge core.HUDEdge) {
 	w.t.Helper()
 	deadline := time.Now().Add(ovBudget)
 	saves := w.wctl.saved()

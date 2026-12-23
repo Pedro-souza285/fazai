@@ -399,7 +399,7 @@ func TestTargetedCancelDeniesThePendingApproval(t *testing.T) {
 	(<-cancels)() // the proxy sends tools.cancel; the handler's own context is untouched
 
 	res := c.until("approval resolved", func(e core.Event) bool { return e.Kind == core.EvApprovalResolved })
-	if res.Approval == nil || res.Approval.Allowed == nil || *res.Approval.Allowed || res.Approval.Expired {
+	if res.Approval == nil || res.Approval.Outcome != core.ApprovalDenied {
 		t.Errorf("approval resolution = %+v, want denied (not expired)", res.Approval)
 	}
 	select {

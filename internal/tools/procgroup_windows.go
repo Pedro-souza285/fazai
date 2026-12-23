@@ -31,7 +31,7 @@ func drainJob(p *winsys.Process) (bool, error) { return p.Job().Drain() }
 // it, so nothing it starts ever runs outside that job. A timeout, a cancel and (with ReapGroup)
 // the command's own exit terminate the job. A Contained job also ends whatever is left in it
 // once the command is reaped, so on Windows no descendant of a managed command outlives it; a
-// Detached one (Cmd.Detached) leaves a launched program running.
+// Detached one (Lifetime) leaves a launched program running.
 //
 // TerminateJobObject is asynchronous: a process it ended may still hold its working directory and
 // files for a moment. Before Run returns, a Contained job, and a Detached one that was terminated,
@@ -62,7 +62,7 @@ func runProcessWithDrain(ctx context.Context, c Cmd, drain jobDrain) (CmdResult,
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW, CmdLine: cmdLine}
 	cmd.WaitDelay = drainDelay
 	var stdout, stderr limitBuffer
-	if !c.Detached {
+	if c.Lifetime != Detached {
 		// Detached commands may leave a long-lived program behind that inherited our handles:
 		// they get the NUL device instead of pipes and report only their exit.
 		stdout.max, stderr.max = c.MaxOutput, c.MaxOutput
@@ -72,7 +72,7 @@ func runProcessWithDrain(ctx context.Context, c Cmd, drain jobDrain) (CmdResult,
 		cmd.Stdin = bytes.NewReader(c.Stdin)
 	}
 	mode := winsys.Contained
-	if c.Detached {
+	if c.Lifetime == Detached {
 		mode = winsys.Detached
 	}
 	// Resolution reads the disk and may have taken a while: a ctx that ended meanwhile must not
@@ -113,7 +113,7 @@ func runProcessWithDrain(ctx context.Context, c Cmd, drain jobDrain) (CmdResult,
 
 	werr := proc.WaitExit()
 	mu.Lock()
-	if werr == nil && c.ReapGroup {
+	if werr == nil && c.Lifetime == ReapGroup {
 		// Stragglers ("start /b ...") must not outlive the command or hold the output open.
 		if err := terminateJob(cmd, proc); err != nil {
 			killErrs = append(killErrs, err)
@@ -178,6 +178,7 @@ func runProcessWithDrain(ctx context.Context, c Cmd, drain jobDrain) (CmdResult,
 		res.OutputIncomplete = true
 	case errors.As(exitErr, &ee):
 		res.ExitCode = ee.ExitCode()
+		res.OutputIncomplete = stdout.cut || stderr.cut
 	default:
 		return res, errors.Join(fmt.Errorf("wait %s: %w", c.Argv[0], exitErr), relErr)
 	}

@@ -5,6 +5,7 @@ package takeover
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -194,12 +195,46 @@ func TestLinuxRunnerReadsDevicesAndReportsHealth(t *testing.T) {
 	}
 }
 
-func TestLinuxRunnerFailsClosedWithoutPointer(t *testing.T) {
-	r, _ := fakeEvdevTree(t, map[string]map[string]string{"event0": {"ID_INPUT": "1", "ID_INPUT_KEYBOARD": "1"}})
+// Without one device class the watcher is never healthy, but Escape from the other still counts.
+func TestLinuxRunnerKeepsWatchingWithoutPointer(t *testing.T) {
+	r, wr := fakeEvdevTree(t, map[string]map[string]string{"event0": {"ID_INPUT": "1", "ID_INPUT_KEYBOARD": "1"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	var last Health
-	err := r.Run(context.Background(), func(Event) {}, func(st Health) { last = st })
-	if err == nil || last.Fault == "" || last.Pointer {
-		t.Fatalf("err=%v status=%+v; a machine with no pointing device must not report healthy", err, last)
+	reported := make(chan struct{})
+	escaped := make(chan struct{})
+	var once, onceEsc sync.Once
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Run(ctx, func(ev Event) {
+			if ev.Kind == Escape {
+				onceEsc.Do(func() { close(escaped) })
+			}
+		}, func(st Health) { last = st; once.Do(func() { close(reported) }) })
+	}()
+	select {
+	case <-reported:
+	case err := <-done:
+		t.Fatalf("the watcher gave up: %v", err)
+	}
+	writeEvent(t, wr["event0"], evKey, keyEsc, 1)
+	select {
+	case <-escaped:
+	case err := <-done:
+		t.Fatalf("the watcher gave up before Escape: %v", err)
+	}
+	cancel()
+	<-done
+	if last.OK() || last.Fault == "" || last.Pointer || !last.Keyboard {
+		t.Fatalf("status %+v; a machine with no pointing device must not report healthy", last)
+	}
+}
+
+func TestLinuxRunnerFailsWithoutAnyDevice(t *testing.T) {
+	r, _ := fakeEvdevTree(t, map[string]map[string]string{"event0": {"ID_INPUT": "1", "ID_INPUT_KEY": "1"}})
+	var last Health
+	if err := r.Run(context.Background(), func(Event) {}, func(st Health) { last = st }); !errors.Is(err, ErrNoDevices) || last.Fault == "" {
+		t.Fatalf("err=%v status=%+v", err, last)
 	}
 }
 
@@ -242,8 +277,10 @@ func TestLinuxRunnerVirtualDevicesDoNotCountForHealth(t *testing.T) {
 		"event1": {"ID_INPUT": "1", "ID_INPUT_MOUSE": "1"},
 	})
 	var last Health
-	err := r.Run(context.Background(), func(Event) {}, func(st Health) { last = st })
-	if err == nil || last.Keyboard || last.Fault == "" {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := r.Run(ctx, func(Event) {}, func(st Health) { last = st; cancel() })
+	if last.OK() || last.Keyboard || last.Fault == "" {
 		t.Fatalf("err=%v status=%+v; a uinput keyboard alone must not make the watcher healthy", err, last)
 	}
 }

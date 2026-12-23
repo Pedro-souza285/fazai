@@ -264,7 +264,7 @@ func prepareOpenCodeLaunchWithCatalog(ctx context.Context, opts Options, run ope
 		env:     sessionEnv,
 		cwd:     dirs["cwd"],
 		model:   selection.full,
-		effort:  opts.Effort,
+		effort:  string(opts.Effort),
 		cleanup: cleanup,
 	}, nil
 }
@@ -733,7 +733,7 @@ func openCodeMissingProviderError(ctx context.Context, run openCodeProcessFunc, 
 	if provider == "" || requestedModel == "" || ctx.Err() != nil {
 		return cause
 	}
-	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, errOpenCodeLoginExpires) {
 		return cause
 	}
 	var killErr *tools.GroupKillError
@@ -821,7 +821,7 @@ func runOpenCodeCommand(ctx context.Context, run openCodeProcessFunc, cmd []stri
 		Dir:       cwd,
 		Stdin:     stdin,
 		MaxOutput: openCodeAuthMaxBytes,
-		ReapGroup: true,
+		Lifetime:  tools.ReapGroup,
 	})
 	zeroBytes(res.Stderr)
 	if err != nil {
@@ -876,6 +876,41 @@ func openCodeRunnerCause(err error) error {
 		causes = append(causes, &tools.GroupKillError{Err: errors.New("process group could not be stopped")})
 	}
 	return errors.Join(causes...)
+}
+
+// openCodeLoginLeft is how long a copied login must still last: the private session cannot renew it.
+const openCodeLoginLeft = time.Hour
+
+var errOpenCodeLoginExpires = errors.New("agent: OpenCode's login for the selected provider has expired or soon will; use OpenCode once to renew it, or log in again")
+
+// withoutOpenCodeRefresh returns a copy of an exported oauth credential that cannot be renewed.
+// Providers rotate refresh tokens, so a private session that renewed its copy would log the
+// user's own OpenCode out.
+func withoutOpenCodeRefresh(raw json.RawMessage) (json.RawMessage, error) {
+	var wire, value map[string]json.RawMessage
+	defer func() {
+		for _, m := range []map[string]json.RawMessage{wire, value} {
+			for _, field := range m {
+				zeroBytes(field)
+			}
+		}
+	}()
+	if json.Unmarshal(raw, &wire) != nil || json.Unmarshal(wire["value"], &value) != nil {
+		return nil, fmt.Errorf("agent: OpenCode auth export has malformed credential value")
+	}
+	zeroBytes(value["refresh"])
+	value["refresh"] = json.RawMessage(`"not-copied"`)
+	scoped, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("agent: encode scoped OpenCode login")
+	}
+	zeroBytes(wire["value"])
+	wire["value"] = scoped
+	out, err := json.Marshal(wire)
+	if err != nil {
+		return nil, fmt.Errorf("agent: encode scoped OpenCode login")
+	}
+	return out, nil
 }
 
 // scopeOpenCodeAuthExport validates the exact exported credential envelope and keeps stored
@@ -943,6 +978,17 @@ func scopeOpenCodeAuthExport(data []byte, integrationID string, visible *openCod
 				return nil, nil, fmt.Errorf("agent: OpenCode auth export does not match source auth metadata")
 			}
 			exportedVisible[identity] = true
+		}
+		if valueType == "oauth" {
+			// A targeted session is sure to use this login, so say now that it won't last.
+			if integrationID != "" && meta.active && meta.expires < time.Now().Add(openCodeLoginLeft).UnixMilli() {
+				return nil, nil, errOpenCodeLoginExpires
+			}
+			raw, err = withoutOpenCodeRefresh(raw)
+			if err != nil {
+				return nil, nil, err
+			}
+			entries = append(entries, raw) // scrubbed with the others
 		}
 		scoped = append(scoped, raw)
 		metadata = append(metadata, openCodeScopedCredential{id: meta.id, integrationID: meta.integrationID, method: valueType, active: meta.active})
@@ -1118,6 +1164,7 @@ type openCodeCredentialMeta struct {
 	id            string
 	integrationID string
 	active        bool
+	expires       int64 // unix milliseconds, oauth only
 }
 
 type openCodeCredentialIdentity struct {
@@ -1196,7 +1243,9 @@ func inspectOpenCodeCredential(raw json.RawMessage) (openCodeCredentialMeta, str
 			return openCodeCredentialMeta{}, "", err
 		}
 	}
-	return openCodeCredentialMeta{id: *wire.ID, integrationID: *wire.IntegrationID, active: *wire.Active}, valueType, nil
+	var expires int64 // checked above; only an oauth value has one
+	_ = json.Unmarshal(fields["expires"], &expires)
+	return openCodeCredentialMeta{id: *wire.ID, integrationID: *wire.IntegrationID, active: *wire.Active, expires: expires}, valueType, nil
 }
 
 func validateOpenCodeCredentialValue(fields map[string]json.RawMessage, valueType string) error {

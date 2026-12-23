@@ -353,7 +353,7 @@ func (g *engine[E]) Snapshot(ctx context.Context, q desktop.A11yQuery) (desktop.
 		}
 		g.seq++
 		next := &snapshot[E]{id: "uia-" + strconv.FormatUint(g.seq, 10) + "-" + rand.Text()[:12], pid: win.PID, targets: w.targets}
-		snap = desktop.A11ySnapshot{ID: next.id, App: win.AppID, Window: win.Title, PID: win.PID, Nodes: w.out}
+		snap = desktop.A11ySnapshot{ID: next.id, App: win.AppID, Window: win.Title, PID: win.PID, Nodes: w.out, Truncated: w.truncated}
 		return outcome{
 			commit: func() {
 				old := g.cur

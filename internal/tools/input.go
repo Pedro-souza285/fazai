@@ -277,6 +277,12 @@ func typeTextDef() *toolDef {
 			if text == "" {
 				return Prepared{}, errors.New("tools: type_text: \"text\" must not be empty")
 			}
+			// Text the desktop can't type is refused before the user is asked to approve it.
+			if c, ok := r.deps.Input.(desktop.TextChecker); ok {
+				if err := c.CheckText(text); err != nil {
+					return Prepared{}, fmt.Errorf("tools: type_text: %w", err)
+				}
+			}
 			g, p, err := r.keyTarget(ctx, args)
 			if err != nil {
 				return Prepared{}, err

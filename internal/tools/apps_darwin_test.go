@@ -36,7 +36,7 @@ func TestLaunchAppByNameAndBundleID(t *testing.T) {
 			t.Fatalf("%q: %d commands", tc.app, len(calls))
 		}
 		wantArgv(t, calls[0], "/usr/bin/open", tc.option, tc.want)
-		if !calls[0].Detached || calls[0].ReapGroup || calls[0].Dir != "/work" {
+		if calls[0].Lifetime != Detached || calls[0].Dir != "/work" {
 			t.Fatalf("%q: cmd %+v", tc.app, calls[0])
 		}
 		if got := resText(t, res); got != "Launched "+tc.want+"." {

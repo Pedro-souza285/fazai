@@ -102,7 +102,7 @@ func (a *App) applySettings(s core.Settings) {
 }
 
 // hudEdge is the HUD edge for s; an unset edge is the default one.
-func hudEdge(s core.Settings) string {
+func hudEdge(s core.Settings) core.HUDEdge {
 	if s.HUDEdge == "" {
 		return core.DefaultSettings().HUDEdge
 	}

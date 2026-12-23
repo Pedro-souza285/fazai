@@ -172,8 +172,7 @@ func TestLiveHUDPointerRestore(t *testing.T) {
 
 	// Return to the island through real events so the old bounds are the island again
 	// before suppressing.
-	allowed := true
-	m.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: conv, Turn: 1, Approval: &core.Approval{ID: beforeID, Allowed: &allowed}})
+	m.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: conv, Turn: 1, Approval: &core.Approval{ID: beforeID, Outcome: core.ApprovalAllowed}})
 	m.Apply(core.Event{Kind: core.EvState, Conversation: conv, Turn: 1, State: core.StateThinking})
 	h.Refresh()
 	l.settle(nil)

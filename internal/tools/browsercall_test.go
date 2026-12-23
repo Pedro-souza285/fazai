@@ -837,3 +837,21 @@ func TestBrowserCancellationDuringCall(t *testing.T) {
 	}
 	once.Do(func() { close(release) })
 }
+
+// An action that was carried out keeps its result when the connection goes right after it, or the
+// model would do it again; a read is refused, since its page may be gone.
+func TestBrowserReplySurvivesALostConnectionOnlyForActions(t *testing.T) {
+	bridge := startFakeBrowser(t, nil).bridge
+	r := newBrowserTestRegistry(t, bridge)
+	const old = "an earlier connection"
+	ctx := context.Background()
+	if err := verifyBrowserReply(ctx, r, bridge, browserRequest{name: "browser_click", method: "click"}, r.generation(), old); err != nil {
+		t.Errorf("click: %v", err)
+	}
+	if err := verifyBrowserReply(ctx, r, bridge, browserRequest{name: "browser_snapshot", method: "snapshot"}, r.generation(), old); err == nil {
+		t.Error("a read from an earlier connection was accepted")
+	}
+	if err := verifyBrowserReply(ctx, r, bridge, browserRequest{name: "browser_click", method: "click"}, r.generation()+1, old); err == nil {
+		t.Error("a click from an earlier conversation was accepted")
+	}
+}

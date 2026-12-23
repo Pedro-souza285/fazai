@@ -8,13 +8,13 @@ import "github.com/nathabonfim59/fazai/internal/core"
 // its EvSettings echo can arrive through both host hooks, so effective values are compared
 // before touching the HUD or clearing the overlay again.
 type settingsSync struct {
-	edge    string
+	edge    core.HUDEdge
 	overlay bool
 	yolo    bool
 }
 
 type settingsChange struct {
-	edge           string
+	edge           core.HUDEdge
 	edgeChanged    bool
 	overlay        bool
 	overlayChanged bool

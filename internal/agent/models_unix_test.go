@@ -320,8 +320,8 @@ func TestListModelsCodexIncompleteStdoutRejected(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "incomplete or too large") {
 				t.Fatalf("error = %v, want incomplete output rejection", err)
 			}
-			if !got.ReapGroup || got.MaxOutput != deps.maxCommand {
-				t.Errorf("shared runner options = ReapGroup %v MaxOutput %d, want true and %d", got.ReapGroup, got.MaxOutput, deps.maxCommand)
+			if got.Lifetime != tools.ReapGroup || got.MaxOutput != deps.maxCommand {
+				t.Errorf("shared runner options = Lifetime %v MaxOutput %d, want %v and %d", got.Lifetime, got.MaxOutput, tools.ReapGroup, deps.maxCommand)
 			}
 			if !reflect.DeepEqual(got.Argv, []string{exe, "debug", "models", "--bundled"}) {
 				t.Errorf("argv = %#v", got.Argv)

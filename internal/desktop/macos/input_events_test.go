@@ -334,3 +334,14 @@ func TestInputType(t *testing.T) {
 		t.Error("part of a rejected text was sent")
 	}
 }
+
+// What CheckText accepts is what Type accepts, so a refusal comes before the user is asked.
+func TestCheckText(t *testing.T) {
+	for text, ok := range map[string]bool{
+		"héllo €\r\n\t😀\rnext": true, "no\u00a0break": true, "bell\a": false, "\x1b[0m": false, "\xff": false,
+	} {
+		if err := new(Input).CheckText(text); (err == nil) != ok {
+			t.Errorf("%q: %v, want ok %v", text, err, ok)
+		}
+	}
+}

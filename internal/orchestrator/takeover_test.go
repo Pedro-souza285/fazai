@@ -231,7 +231,7 @@ func TestEscapeCancels(t *testing.T) {
 		ap := h.untilKind(core.EvApprovalRequested).Approval
 		h.c.HandleTakeover(takeover.Event{Kind: takeover.Escape})
 		evs := h.untilState(core.StateIdle)
-		if seq(evs) != "approval_resolved turn_done state:idle" || *evs[0].Approval.Allowed {
+		if seq(evs) != "approval_resolved turn_done state:idle" || evs[0].Approval.Outcome != core.ApprovalDenied {
 			t.Fatalf("events %s", seq(evs))
 		}
 		if r := h.result(out); text(r.res) != cancelledText {

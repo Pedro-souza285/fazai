@@ -300,7 +300,12 @@ func (c *Client) createDictationWithLifetime(reqParentCtx, lifeCtx context.Conte
 		return nil, fmt.Errorf("encode start dictation request: %w", err)
 	}
 
-	respBody, err := c.doRequest(reqParentCtx, "start dictation", http.MethodPost, ep.baseURL()+"/dictations", ep.token, "", reqPayload)
+	// Hex may start recording as soon as it reads this request, so a cancel must not abandon the
+	// answer: it names the lease to release. The request timeout still bounds the wait.
+	if err := reqParentCtx.Err(); err != nil {
+		return nil, err
+	}
+	respBody, err := c.doRequest(context.WithoutCancel(reqParentCtx), "start dictation", http.MethodPost, ep.baseURL()+"/dictations", ep.token, "", reqPayload)
 	if err != nil {
 		// doRequest hands back a bounded body prefix with its error only when Hex answered 2xx
 		// but the body could not be read in full (connection cut, oversized). Hex may already
@@ -309,6 +314,9 @@ func (c *Client) createDictationWithLifetime(reqParentCtx, lifeCtx context.Conte
 			if lease, _ := decodeStartResponse(respBody); isValidLeaseIdentity(lease.id, lease.ownerToken) {
 				_ = c.sendBestEffortCancel(ep, lease.id, lease.ownerToken)
 			}
+		}
+		if lifeCtx.Err() != nil {
+			return nil, lifeCtx.Err()
 		}
 		return nil, err
 	}

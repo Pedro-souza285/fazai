@@ -42,7 +42,7 @@ func clipboardGetDef() *toolDef {
 					return mcp.CallResult{}, err
 				}
 				c.Env = append(c.Env, clipboardLocale)
-				c.ReapGroup = true // pbpaste only reads: nothing it starts may outlive it
+				c.Lifetime = ReapGroup // pbpaste only reads: nothing it starts may outlive it
 				res, timedOut, err := r.execute(ctx, c, clipboardTimeout)
 				switch {
 				case err != nil:
