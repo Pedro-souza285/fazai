@@ -33,6 +33,7 @@ const (
 // fakeAX is an application with one tree of elements. It counts references, and records and can
 // stall what fazai does to it.
 type fakeAX struct {
+	reading func(attr string) // called before an application flag is read
 	mu      sync.Mutex
 	nodes   map[int]*node
 	wins    []axWindow[int]
@@ -190,6 +191,9 @@ func (f *fakeAX) menuBar(int) (int, bool, error) {
 }
 
 func (f *fakeAX) appFlag(_ int, attr string) (bool, error) {
+	if f.reading != nil {
+		f.reading(attr)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.flags[attr], f.flagErr[attr]

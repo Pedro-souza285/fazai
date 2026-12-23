@@ -1,8 +1,10 @@
 package ax
 
 import (
+	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -57,6 +59,49 @@ func TestFocusStopsWhenTheUserTakesOver(t *testing.T) {
 	fc.act = func() error { return errTookOver }
 	if err := fc.Focus(ctxBG, formWindow(), nil); !errors.Is(err, errTookOver) || len(f.done()) != 0 {
 		t.Fatalf("%v, %v", err, f.done())
+	}
+}
+
+// Reading whether an application is hidden can take a second: a takeover or a cancel meanwhile must
+// keep it hidden.
+func TestFocusKeepsAnAppHiddenAfterATakeover(t *testing.T) {
+	for _, listed := range []bool{true, false} {
+		for _, cancelled := range []bool{true, false} {
+			f := background()
+			f.flags[attrHidden] = true
+			if !listed {
+				f.wins = nil
+			}
+			ctx, cancel := context.WithCancel(ctxBG)
+			defer cancel()
+			var took atomic.Bool
+			f.reading = func(attr string) {
+				if attr != attrHidden {
+					return
+				}
+				if cancelled {
+					cancel()
+				} else {
+					took.Store(true)
+				}
+			}
+			fc := focusRig(t, f)
+			fc.act = func() error {
+				if took.Load() {
+					return errTookOver
+				}
+				return nil
+			}
+			err, want := fc.Focus(ctx, formWindow(), nil), errTookOver
+			if cancelled {
+				want = context.Canceled
+			}
+			fc.gate <- struct{}{} // the request is over
+			if got := f.done(); !errors.Is(err, want) || len(got) != 0 {
+				t.Errorf("listed %t, cancelled %t: %v, %v", listed, cancelled, err, got)
+			}
+			<-fc.gate
+		}
 	}
 }
 

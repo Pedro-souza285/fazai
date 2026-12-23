@@ -102,7 +102,7 @@ func (f *focuser[E]) focus(ctx context.Context, want Window, confirm func() (boo
 		return nil
 	}
 	steps := []func() error{
-		func() error { return f.unhide(want.PID) },
+		func() error { return f.unhide(ctx, want.PID) },
 		func() error {
 			if !minimized {
 				return nil
@@ -151,9 +151,12 @@ func (f *focuser[E]) may(ctx context.Context) error {
 	return nil
 }
 
-func (f *focuser[E]) unhide(pid int) error {
+func (f *focuser[E]) unhide(ctx context.Context, pid int) error {
 	hidden, err := f.c.appFlag(pid, attrHidden)
 	if err != nil || !hidden {
+		return err
+	}
+	if err := f.may(ctx); err != nil { // reading it may have taken a while
 		return err
 	}
 	return f.c.setAppFlag(pid, attrHidden, false)
@@ -188,7 +191,7 @@ func (f *focuser[E]) find(ctx context.Context, want Window) (E, bool, error) {
 			if err := f.may(ctx); err != nil {
 				return none, false, err
 			}
-			if err := f.unhide(want.PID); errors.Is(err, errBusy) || errors.Is(err, errGone) {
+			if err := f.unhide(ctx, want.PID); errors.Is(err, errBusy) || errors.Is(err, errGone) {
 				return none, false, fmt.Errorf("ax: activating the application: %w", err)
 			}
 			if err := f.may(ctx); err != nil {
