@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"image"
 	"os"
 	"sort"
@@ -319,11 +320,12 @@ func (s *waylandSession) captureOutput(o *waylandOutput) (*image.RGBA, error) {
 	}
 	size := int64(chosen.stride) * int64(chosen.height)
 
-	f, err := os.CreateTemp(os.Getenv("XDG_RUNTIME_DIR"), "dive-screencopy-*")
+	// A memfd never has a name, so the pixels are never reachable through a file system.
+	fd, err := unix.MemfdCreate("fazai-screencopy", unix.MFD_CLOEXEC)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("wayland: allocate screenshot memory: %w", err)
 	}
-	_ = os.Remove(f.Name()) // anonymous: only the fd keeps it alive
+	f := os.NewFile(uintptr(fd), "fazai-screencopy")
 	defer f.Close()
 	if err := f.Truncate(size); err != nil {
 		return nil, err

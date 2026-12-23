@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/tools"
@@ -44,7 +46,7 @@ const testOpenCodeExportPayload = `[
       "methodID": "oauth",
       "refresh": "` + testOpenCodeRefreshSecret + `",
       "access": "` + testOpenCodeAccessSecret + `",
-      "expires": 4102444800,
+      "expires": 4102444800000,
       "metadata": {"accountID": "acct-main"}
     }
   },
@@ -117,10 +119,10 @@ const testOpenCodeModellessSourceList = `[
 // integration list; auth export still emits it because credential.list is independent of that list.
 const testOpenCodeModellessExportPayload = `[
   {"id":"cred_stale_unregistered","integrationID":"retired-provider","label":"stale","active":false,"value":{"type":"key","key":"` + testOpenCodeStaleKeySecret + `"}},
-  {"id":"cred_opencode_suprema","integrationID":"opencode","label":"Suprema","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}},
-  {"id":"cred_openai_default","integrationID":"openai","label":"default","active":true,"value":{"type":"oauth","methodID":"oauth","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}},
+  {"id":"cred_opencode_suprema","integrationID":"opencode","label":"Suprema","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800000}},
+  {"id":"cred_openai_default","integrationID":"openai","label":"default","active":true,"value":{"type":"oauth","methodID":"oauth","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800000}},
   {"id":"cred_zai_default","integrationID":"zai-coding-plan","label":"default","active":true,"value":{"type":"key","key":"` + testOpenCodePlanKeySecret + `"}},
-  {"id":"cred_opencode_default","integrationID":"opencode","label":"Default","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}
+  {"id":"cred_opencode_default","integrationID":"opencode","label":"Default","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800000}}
 ]`
 
 func testOpenCodeModellessRegisteredIntegrations() map[string]bool {
@@ -333,7 +335,7 @@ func (s *openCodeRunnerState) run(t *testing.T) openCodeProcessFunc {
 			dir:       c.Dir,
 			stdinLive: c.Stdin,
 			maxOutput: c.MaxOutput,
-			reapGroup: c.ReapGroup,
+			reapGroup: c.Lifetime == tools.ReapGroup,
 		}
 		if c.Stdin != nil {
 			rec.stdinCopy = append([]byte(nil), c.Stdin...)
@@ -811,7 +813,27 @@ func TestScopeOpenCodeAuthExportSchemaAndScope(t *testing.T) {
 		if !bytes.Contains(entries[1]["value"], []byte(`"configuration"`)) {
 			t.Errorf("legacy key configuration field was not preserved for V2.5 import compatibility")
 		}
-		checkNoSecrets(t, "scoped export", string(out), testOpenCodeOtherKeySecret)
+		// The private session gets the login but nothing that could renew it.
+		checkNoSecrets(t, "scoped export", string(out), testOpenCodeOtherKeySecret, testOpenCodeRefreshSecret)
+		if !bytes.Contains(entries[0]["value"], []byte(testOpenCodeAccessSecret)) || !bytes.Contains(entries[0]["value"], []byte(`"refresh":"not-copied"`)) {
+			t.Error("the scoped login lost its access token or its refresh marker")
+		}
+	})
+
+	t.Run("refuses a login that is about to expire", func(t *testing.T) {
+		payload := func(left time.Duration) []byte {
+			return fmt.Appendf(nil, `[{"id":"c","integrationID":"anthropic","label":"x","active":true,"value":{"type":"oauth","methodID":"m","refresh":"malformed-secret-never-leak","access":"malformed-secret-never-leak","expires":%d}}]`, time.Now().Add(left).UnixMilli())
+		}
+		if _, _, err := scopeOpenCodeAuthExport(payload(openCodeLoginLeft-time.Minute), "anthropic", nil); !errors.Is(err, errOpenCodeLoginExpires) {
+			t.Fatalf("expiring login: %v", err)
+		}
+		if _, _, err := scopeOpenCodeAuthExport(payload(openCodeLoginLeft+time.Minute), "anthropic", nil); err != nil {
+			t.Fatalf("lasting login: %v", err)
+		}
+		// Without a chosen provider the login may never be used, so it doesn't stop the session.
+		if _, _, err := scopeOpenCodeAuthExport(payload(0), "", nil); err != nil {
+			t.Fatalf("unscoped session: %v", err)
+		}
 	})
 
 	t.Run("visible intersection rejects method and active mismatches", func(t *testing.T) {

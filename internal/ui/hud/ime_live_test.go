@@ -946,8 +946,7 @@ func (l *imeLive) checkApproval() {
 	l.lost, l.ready = true, nil
 
 	// The core resolves the question; the HUD must then give the keyboard back.
-	allowed := false
-	m.Apply(core.Event{Kind: core.EvApprovalResolved, Turn: 1, Approval: &core.Approval{ID: id, Allowed: &allowed}})
+	m.Apply(core.Event{Kind: core.EvApprovalResolved, Turn: 1, Approval: &core.Approval{ID: id, Outcome: core.ApprovalDenied}})
 	m.Apply(core.Event{Kind: core.EvState, State: core.StateDone, Turn: 1})
 	l.h.Refresh()
 	if !l.returned() {

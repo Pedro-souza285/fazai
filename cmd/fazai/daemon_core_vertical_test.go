@@ -754,7 +754,7 @@ func TestVerticalTargetedCancelThroughMCPChild(t *testing.T) {
 	}
 	e.signal(t, "approval-shown") // the fake now withdraws the click with notifications/cancelled
 	res := c.until("approval resolved", func(ev core.Event) bool { return ev.Kind == core.EvApprovalResolved })
-	if res.Approval == nil || res.Approval.Allowed == nil || *res.Approval.Allowed || res.Approval.Expired {
+	if res.Approval == nil || res.Approval.Outcome != core.ApprovalDenied {
 		t.Errorf("approval resolution = %+v, want denied (not expired)", res.Approval)
 	}
 	// Resolved while the turn is still running: the cancel did it, not the end of the turn.

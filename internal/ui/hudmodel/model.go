@@ -12,6 +12,10 @@ const (
 	resultHold  = 8 * time.Second
 	minimumHold = 100 * time.Millisecond
 
+	// allowDelay ignores an allow this soon after the question appears: a click or an Enter
+	// already on its way was meant for something else. A denial always counts.
+	allowDelay = 500 * time.Millisecond
+
 	// A finished reply stays for dwellBase plus dwellPerWord per word, at most
 	// dwellMax. A reply with more words than still fit under the cap
 	// (dwellTimedWords) stays until dismissed or superseded, so the timed range
@@ -37,6 +41,7 @@ type Model struct {
 	noticeAt        time.Time
 	holdRemaining   time.Duration
 	noticeRemaining time.Duration
+	approvalAt      time.Time // when the pending approval appeared
 	catchupPending  bool
 
 	// terminal is set once the turn reached Idle, Done or Error, so late
@@ -387,9 +392,10 @@ func (m *Model) setApproval(approval core.Approval) {
 	m.view.Approval = Approval{
 		ID: approval.ID, StepID: approval.StepID, Title: approval.Title,
 		Detail: approval.Detail, Risk: approval.Risk, Expires: approval.Expires,
-		Expired: approval.Expired,
+		Expired: approval.Outcome == core.ApprovalExpired,
 	}
 	m.view.HasApproval = true
+	m.approvalAt = m.now()
 	m.clearHold()
 }
 

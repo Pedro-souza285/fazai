@@ -111,14 +111,16 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 	return err
 }
 
-func linuxButton(b desktop.Button) uint32 {
+func linuxButton(b desktop.Button) (uint32, error) {
 	switch b {
+	case desktop.ButtonLeft:
+		return btnLeft, nil
 	case desktop.ButtonRight:
-		return btnRight
+		return btnRight, nil
 	case desktop.ButtonMiddle:
-		return btnMiddle
+		return btnMiddle, nil
 	}
-	return btnLeft
+	return 0, fmt.Errorf("wayland: unknown mouse button %v", b)
 }
 
 // Move glides the pointer to p.
@@ -134,12 +136,15 @@ func (e *Input) Click(ctx context.Context, p desktop.Point, b desktop.Button, co
 	if count < 1 || count > 3 {
 		return fmt.Errorf("wayland: click count %d out of range", count)
 	}
+	code, err := linuxButton(b)
+	if err != nil {
+		return err
+	}
 	return e.run(ctx, func() error {
 		ptr, err := e.moveTo(ctx, p)
 		if err != nil {
 			return err
 		}
-		code := linuxButton(b)
 		for i := 0; i < count; i++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -256,12 +261,23 @@ func (e *Input) Keys(ctx context.Context, keys []string) error {
 	})
 }
 
+// CheckText reports whether Type can enter text.
+func (e *Input) CheckText(text string) error {
+	for _, r := range text {
+		if textKeysymName(r) == "" {
+			return fmt.Errorf("wayland: character %U cannot be typed", r)
+		}
+	}
+	return nil
+}
+
 // Type types text exactly, independent of the user's keyboard layout. When the focused field takes
 // input-method text it goes in that way, as an IME would send it: key events cannot carry
 // characters outside the BMP to Chromium (its KeyEvent holds one UTF-16 unit, so emoji vanish).
-// Newlines and tabs are always real Return and Tab presses, so "url\n" still submits.
+// Newlines (LF, CRLF or a lone CR) and tabs are always real Return and Tab presses, so "url\n"
+// still submits.
 func (e *Input) Type(ctx context.Context, text string) error {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	maps, err := buildKeymaps(text)
 	if err != nil {
 		return err
@@ -301,12 +317,17 @@ func (e *Input) ReleaseAll(ctx context.Context) error {
 				}
 			}
 		}
+		pointers := []uint32{e.anyPointer}
 		for _, o := range e.outputs {
-			if o.pointer != 0 {
-				for _, b := range []uint32{btnLeft, btnRight, btnMiddle} {
-					if err := e.button(o.pointer, b, false); err != nil {
-						return err
-					}
+			pointers = append(pointers, o.pointer)
+		}
+		for _, ptr := range pointers {
+			if ptr == 0 {
+				continue
+			}
+			for _, b := range []uint32{btnLeft, btnRight, btnMiddle} {
+				if err := e.button(ptr, b, false); err != nil {
+					return err
 				}
 			}
 		}
