@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -89,11 +90,12 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 		defer close(cancelled)
 		_ = conn.SetDeadline(time.Now())
 	})
-	defer func() {
+	unguard := sync.OnceFunc(func() {
 		if !stop() {
 			<-cancelled
 		}
-	}()
+	})
+	defer unguard()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -101,12 +103,26 @@ func (e *Input) run(ctx context.Context, fn func() error) error {
 		e.OnActive(true)
 		defer e.OnActive(false)
 	}
+	// An earlier session may have ended with a button down.
+	if err := e.releaseHeld(); err != nil {
+		e.reset()
+		return err
+	}
 	err := fn()
+	if len(e.held) > 0 && (err != nil || ctx.Err() != nil) {
+		// The action was cut short, so the connection's deadline may be over. Letting go of the
+		// button must still reach the compositor, and closing right after sending could lose it.
+		unguard()
+		_ = conn.SetDeadline(time.Now().Add(releaseTimeout))
+		err = errors.Join(err, e.releaseHeld())
+	}
 	if rtErr := e.conn.Roundtrip(e.handleEvent); rtErr != nil {
 		e.reset()
 		if err == nil {
 			err = rtErr
 		}
+	} else {
+		clear(e.held)
 	}
 	return err
 }
@@ -172,8 +188,7 @@ func (e *Input) Drag(ctx context.Context, from, to desktop.Point) error {
 		_ = sleepContext(ctx, 40*time.Millisecond)
 		end, err := e.moveTo(ctx, to)
 		if err != nil {
-			_ = e.button(ptr, btnLeft, false)
-			return err
+			return err // run releases the button
 		}
 		return e.button(end, btnLeft, false)
 	})
@@ -301,10 +316,14 @@ func (e *Input) ReleaseAll(ctx context.Context) error {
 				}
 			}
 		}
+		pointers := []uint32{e.anyPointer}
 		for _, o := range e.outputs {
-			if o.pointer != 0 {
+			pointers = append(pointers, o.pointer)
+		}
+		for _, ptr := range pointers {
+			if ptr != 0 {
 				for _, b := range []uint32{btnLeft, btnRight, btnMiddle} {
-					if err := e.button(o.pointer, b, false); err != nil {
+					if err := e.button(ptr, b, false); err != nil {
 						return err
 					}
 				}

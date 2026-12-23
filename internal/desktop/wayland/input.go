@@ -59,6 +59,8 @@ const (
 	scrollStepValue   = 15.0 // logical scroll distance per wheel detent, as libinput reports it
 
 	textKeyDelay = 2 * time.Millisecond
+	// releaseTimeout bounds letting go of a button after the action itself was canceled.
+	releaseTimeout = time.Second
 )
 
 type wlOutput struct {
@@ -103,6 +105,9 @@ type Input struct {
 	imTimer    *time.Timer
 	mods       uint32
 	start      time.Time
+	// held are the buttons fazai pressed whose release the compositor has not confirmed. It
+	// survives reset: the next session must still let go of them.
+	held map[uint32]struct{}
 
 	// StepDelay overrides the pause between path points (tests).
 	StepDelay time.Duration
@@ -394,11 +399,49 @@ func (e *Input) button(ptr, code uint32, pressed bool) error {
 	state := uint32(0)
 	if pressed {
 		state = 1
+		if e.held == nil {
+			e.held = map[uint32]struct{}{}
+		}
+		e.held[code] = struct{}{}
 	}
 	if err := e.conn.Send(ptr, vpButton, (&wire.Args{}).U32(e.now()).U32(code).U32(state)); err != nil {
 		return err
 	}
 	return e.conn.Send(ptr, vpFrame, nil)
+}
+
+// releaseHeld lets go of every button in held. On a new session that takes a new virtual pointer:
+// the compositor tracks buttons per seat, not per device.
+func (e *Input) releaseHeld() error {
+	if len(e.held) == 0 {
+		return nil
+	}
+	ptr, err := e.somePointer()
+	if err != nil {
+		return err
+	}
+	for code := range e.held {
+		if err := e.button(ptr, code, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// somePointer returns a virtual pointer without moving it, preferably the one last used.
+func (e *Input) somePointer() (uint32, error) {
+	if e.hasCursor {
+		if ptr, _, _, _, _, err := e.pointerFor(e.cursor); !errors.Is(err, errPointOffscreen) {
+			return ptr, err
+		}
+	}
+	for _, o := range e.outputs {
+		ptr, _, _, _, _, err := e.pointerFor(desktop.Point{X: float64(o.x), Y: float64(o.y)})
+		if !errors.Is(err, errPointOffscreen) {
+			return ptr, err
+		}
+	}
+	return 0, errPointOffscreen
 }
 
 func (e *Input) key(keycode uint32, pressed bool) error {

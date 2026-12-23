@@ -629,3 +629,72 @@ func TestChunkEndKeepsRunesWhole(t *testing.T) {
 		t.Fatalf("chunkEnd short = %d", n)
 	}
 }
+
+// waitEvent waits until the compositor has seen an event with the prefix.
+func waitEvent(t *testing.T, fc *fakeCompositor, prefix string) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if len(filterEvents(fc.Events(), prefix)) > 0 {
+			return
+		}
+	}
+	t.Fatalf("no %q event: %v", prefix, fc.Events())
+}
+
+// A takeover or Esc in the middle of a drag must not leave the button down on the user's desktop.
+func TestCanceledDragReleasesTheButton(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		fc := startFakeCompositor(t, 2)
+		e := newTestExecutor()
+		e.GlobalPointer = global
+		e.StepDelay = 50 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- e.Drag(ctx, desktop.Point{X: 10, Y: 10}, desktop.Point{X: 900, Y: 600}) }()
+		waitEvent(t, fc, "button ")
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("global %v: err %v, want canceled", global, err)
+		}
+		got := filterEvents(fc.Events(), "button ")
+		if len(got) != 2 || !strings.HasSuffix(got[0], " 1") || !strings.HasSuffix(got[1], " 0") {
+			t.Fatalf("global %v: buttons %v, want one press and one release", global, got)
+		}
+	}
+}
+
+// When the release cannot be confirmed the session is dropped, and ReleaseAll must let go of the
+// button on the next one, where no virtual pointer exists yet.
+func TestReleaseAllReleasesAButtonHeldByALostSession(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		fc := startFakeCompositor(t, 2)
+		e := newTestExecutor()
+		e.GlobalPointer = global
+		e.StepDelay = 50 * time.Millisecond
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- e.Drag(ctx, desktop.Point{X: 10, Y: 10}, desktop.Point{X: 900, Y: 600}) }()
+		waitEvent(t, fc, "button ")
+		fc.stall.Store(true)
+		start := time.Now()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("global %v: err %v, want canceled", global, err)
+		}
+		if d := time.Since(start); d > 2*releaseTimeout {
+			t.Fatalf("global %v: the canceled drag took %v", global, d)
+		}
+		fc.stall.Store(false)
+		before := len(fc.Events())
+		if err := e.ReleaseAll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		got := filterEvents(fc.Events()[before:], "button ")
+		if len(got) == 0 || !strings.HasSuffix(got[0], " 0") {
+			t.Fatalf("global %v: buttons %v, want a release", global, got)
+		}
+		if len(e.held) != 0 {
+			t.Fatalf("global %v: still held after a confirmed release: %v", global, e.held)
+		}
+	}
+}
