@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 
-	"github.com/nathabonfim59/fazai/internal/health"
+	"github.com/nathabonfim59/fazai/internal/desktop"
+	"github.com/nathabonfim59/fazai/internal/takeover"
 )
 
 // The accessibility check's texts from internal/health on macOS and the exact lines doctor prints
@@ -16,30 +19,51 @@ const (
 	a11yMissingLine = "  warn  Accessibility      Accessibility isn't available\n"
 )
 
-// Until macOS has a desktop backend and a takeover watcher, only the demo without a UI may start.
-func TestOnlyTheHeadlessDemoStarts(t *testing.T) {
-	for _, tt := range []struct {
-		opts daemonOptions
-		ok   bool
-	}{
-		{daemonOptions{Demo: true, Headless: true}, true},
-		{daemonOptions{Demo: true}, false},
-		{daemonOptions{Headless: true}, false},
-		{daemonOptions{}, false},
+func TestHeadlessNeedsTheDemo(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin")
+	if err := preparePlatform(daemonOptions{Headless: true}); !errors.Is(err, errHeadlessMac) {
+		t.Errorf("a real daemon without its interface: %v", err)
+	}
+	for _, opts := range []daemonOptions{{Demo: true, Headless: true}, {Demo: true}} {
+		if err := preparePlatform(opts); err != nil || os.Getenv("PATH") != "/usr/bin:/bin" {
+			t.Errorf("preparePlatform(%+v) = %v, PATH %q", opts, err, os.Getenv("PATH"))
+		}
+	}
+	if err := preparePlatform(daemonOptions{}); err != nil || !strings.Contains(os.Getenv("PATH"), "/usr/local/bin") {
+		t.Errorf("a real daemon: %v, PATH %q", err, os.Getenv("PATH"))
+	}
+}
+
+// The real backends, with no watcher running in this process: every way to act must refuse before
+// it reaches the desktop. The points and ids would be valid ones.
+func TestNothingActsWithoutTheWatcher(t *testing.T) {
+	if takeover.Ready() == nil {
+		t.Fatal("a watcher is healthy inside a unit test")
+	}
+	b, ctx, p := desktopBackends(), t.Context(), desktop.Point{X: 10, Y: 10}
+	for name, act := range map[string]func() error{
+		"move":   func() error { return b.Input.Move(ctx, p) },
+		"click":  func() error { return b.Input.Click(ctx, p, desktop.ButtonLeft, 1) },
+		"drag":   func() error { return b.Input.Drag(ctx, p, p) },
+		"scroll": func() error { return b.Input.Scroll(ctx, p, 0, 1) },
+		"keys":   func() error { return b.Input.Keys(ctx, []string{"esc"}) },
+		"type":   func() error { return b.Input.Type(ctx, "x") },
 	} {
-		if err := preparePlatform(tt.opts); (err == nil) != tt.ok {
-			t.Errorf("preparePlatform(%+v) = %v, want ok %v", tt.opts, err, tt.ok)
+		if err := act(); err == nil {
+			t.Errorf("%s went through without a takeover watcher", name)
 		}
 	}
 }
 
-// doctor must not look healthy on a platform that can't see or control the screen.
-func TestDoctorReportsMissingBackends(t *testing.T) {
-	rep := (&health.Checker{Probes: desktopProbes()}).Run(t.Context())
-	for _, c := range []health.Check{health.Input, health.Capture} {
-		r, ok := rep.Result(c)
-		if !ok || !r.Required || r.Status != health.Failed || !strings.Contains(r.Summary, "macOS") {
-			t.Errorf("%v = %+v (found %v), want a required failure that names macOS", c, r, ok)
+// The settings window drops a permission that lacks a function, and those after it.
+func TestPermissionsAreComplete(t *testing.T) {
+	ps := macPermissions()
+	if len(ps) != 3 {
+		t.Fatalf("%d permissions, want 3", len(ps))
+	}
+	for _, p := range ps {
+		if p.Title == "" || p.Why == "" || p.Granted == nil || p.Request == nil {
+			t.Errorf("incomplete permission %+v", p.Title)
 		}
 	}
 }
