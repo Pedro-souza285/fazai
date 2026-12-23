@@ -30,7 +30,7 @@ counterpart, `sync-upstream.ps1` names it as a hint (its `$counterparts` table):
 - CI has a `windows` job (`windows-latest`, `CGO_ENABLED=0`). It runs the script tests, gofmt, `go vet`, `go test`, and a
   release build that must not embed local paths (`scripts/windows/build.ps1 -Check`).
 - CI has a `macos` job on Apple silicon and on Intel: `go vet`, `go test`, the race detector on the
-  packages that start processes, and the headless demo.
+  packages with macOS code of their own, `scripts/macos/build.sh`, and the headless demo.
 - The Linux job is unchanged: `make check` in the Arch container.
 
 ## Linux → Windows: bringing upstream in
