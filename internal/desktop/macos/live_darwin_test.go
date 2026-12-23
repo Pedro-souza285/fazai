@@ -17,7 +17,7 @@ func live(t *testing.T) Desktop {
 	if os.Getenv("FAZAI_LIVE_MACOS_DESKTOP") != "1" {
 		t.Skip("set FAZAI_LIVE_MACOS_DESKTOP=1 to read the real screen and windows")
 	}
-	d := NewDesktop()
+	d := NewDesktop(nil)
 	t.Cleanup(func() { d.A11y.Close() })
 	return d
 }

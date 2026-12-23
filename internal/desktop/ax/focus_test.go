@@ -66,7 +66,7 @@ func TestMatchHiddenWindow(t *testing.T) {
 
 func focusRig(t *testing.T, f *fakeAX) *focuser[int] {
 	t.Helper()
-	fc := newFocuser[int](f, nil, selfPID)
+	fc := newFocuser[int](f, nil, nil, selfPID)
 	fc.limit = 400 * time.Millisecond
 	t.Cleanup(func() {
 		fc.gate <- struct{}{} // the last request is over

@@ -1,6 +1,12 @@
 package ax
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// errNoActCheck refuses every change of a backend that can't tell whether it may act.
+var errNoActCheck = errors.New("no check of whether fazai may act was given")
 
 // AXError codes (AXError.h).
 const (

@@ -76,6 +76,7 @@ type engine[E comparable] struct {
 	c         client[E]
 	windows   desktop.Windows
 	session   func() error
+	act       func() error // nil only in tests
 	self      int
 	timeout   time.Duration
 	opTimeout time.Duration
@@ -90,7 +91,7 @@ type engine[E comparable] struct {
 
 func newEngine[E comparable](c client[E], cfg Config, self int) *engine[E] {
 	g := &engine[E]{
-		c: c, windows: cfg.Windows, session: cfg.Session, self: self,
+		c: c, windows: cfg.Windows, session: cfg.Session, act: cfg.Act, self: self,
 		timeout: cfg.Timeout, opTimeout: cfg.OpTimeout,
 		gate: make(chan struct{}, 1), quit: make(chan struct{}),
 	}
@@ -212,6 +213,17 @@ func (g *engine[E]) allowed() error {
 		return ErrPermission
 	}
 	return nil
+}
+
+// start is the last step before a change: whether fazai may act is asked here and not earlier,
+// because reading a slow application takes long enough for the user to take over.
+func (g *engine[E]) start(begin func() error) error {
+	if g.act != nil {
+		if err := g.act(); err != nil {
+			return fmt.Errorf("ax: %w", err)
+		}
+	}
+	return begin()
 }
 
 // Snapshot reads the pruned tree of the focused window (q.PID 0) or of a window of q.PID, and the
@@ -552,7 +564,7 @@ func (g *engine[E]) Do(ctx context.Context, snapshotID string, ref int, action s
 			}
 			return outcome{err: fmt.Errorf("ax: action %q is not available on the %s (available: %s)", action, describe(t.info), avail)}
 		}
-		if err := begin(); err != nil {
+		if err := g.start(begin); err != nil {
 			return outcome{err: err}
 		}
 		return outcome{err: failed(t.info, call(), want)}
@@ -564,7 +576,7 @@ func (g *engine[E]) focus(t target[E], ok, begin func() error) error {
 	if !t.info.canKey {
 		return fmt.Errorf("ax: the %s cannot take keyboard focus", describe(t.info))
 	}
-	if err := begin(); err != nil {
+	if err := g.start(begin); err != nil {
 		return err
 	}
 	if err := failed(t.info, g.c.setBool(t.el, attrFocused, true), "focus"); err != nil {
@@ -631,7 +643,7 @@ func (g *engine[E]) SetText(ctx context.Context, snapshotID string, ref int, tex
 			before, err = read()
 			known = err == nil
 		}
-		if err := begin(); err != nil {
+		if err := g.start(begin); err != nil {
 			return outcome{err: err}
 		}
 		if err := failed(t.info, g.c.setText(t.el, text), "set text"); err != nil {

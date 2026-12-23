@@ -17,13 +17,14 @@ const (
 type focuser[E comparable] struct {
 	c       client[E]
 	session func() error
+	act     func() error // nil only in tests
 	self    int
 	limit   time.Duration
 	gate    chan struct{}
 }
 
-func newFocuser[E comparable](c client[E], session func() error, self int) *focuser[E] {
-	return &focuser[E]{c: c, session: session, self: self, limit: focusTime, gate: make(chan struct{}, 1)}
+func newFocuser[E comparable](c client[E], session, act func() error, self int) *focuser[E] {
+	return &focuser[E]{c: c, session: session, act: act, self: self, limit: focusTime, gate: make(chan struct{}, 1)}
 }
 
 // Focus un-minimizes and raises a window and activates its application, then checks that the
@@ -91,7 +92,7 @@ func (f *focuser[E]) focus(ctx context.Context, want Window, confirm func() (boo
 	// step sends one request unless the caller left. Only a missing permission or a stuck or
 	// vanished application ends it early: the check below decides what counts.
 	step := func(call func() error) error {
-		if err := ctx.Err(); err != nil {
+		if err := f.may(ctx); err != nil {
 			return err
 		}
 		err := call()
@@ -137,6 +138,19 @@ func (f *focuser[E]) focus(ctx context.Context, want Window, confirm func() (boo
 	}
 }
 
+// may is asked right before every request: the caller is still there and fazai may act.
+func (f *focuser[E]) may(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.act != nil {
+		if err := f.act(); err != nil {
+			return fmt.Errorf("ax: %w", err)
+		}
+	}
+	return nil
+}
+
 func (f *focuser[E]) unhide(pid int) error {
 	hidden, err := f.c.appFlag(pid, attrHidden)
 	if err != nil || !hidden {
@@ -171,10 +185,13 @@ func (f *focuser[E]) find(ctx context.Context, want Window) (E, bool, error) {
 			return none, false, fmt.Errorf("ax: %w", err)
 		}
 		if try == 0 {
+			if err := f.may(ctx); err != nil {
+				return none, false, err
+			}
 			if err := f.unhide(want.PID); errors.Is(err, errBusy) || errors.Is(err, errGone) {
 				return none, false, fmt.Errorf("ax: activating the application: %w", err)
 			}
-			if err := ctx.Err(); err != nil {
+			if err := f.may(ctx); err != nil {
 				return none, false, err
 			}
 			_ = f.c.activate(want.PID) // a refusal shows as a window that never appears

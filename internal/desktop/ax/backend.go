@@ -15,6 +15,9 @@ type Config struct {
 	// Session says why fazai must not act in this login session (a locked screen), or nil. It is
 	// asked before every request.
 	Session func() error
+	// Act says why fazai must not act right now, such as takeover detection being down, or nil. It
+	// is asked right before every change. New refuses every change without one.
+	Act func() error
 	// Timeout bounds one snapshot (default 8 s); OpTimeout one Do or SetText (default 10 s).
 	Timeout   time.Duration
 	OpTimeout time.Duration
@@ -30,6 +33,7 @@ var _ desktop.A11y = (*Backend)(nil)
 
 // New returns a Backend. Nothing is contacted before the first call.
 func New(cfg Config) *Backend {
+	cfg.Act = required(cfg.Act)
 	return &Backend{e: newEngine[element](native{}, cfg, os.Getpid())}
 }
 
@@ -58,9 +62,17 @@ type Focuser struct {
 	f *focuser[element]
 }
 
-// NewFocuser returns a Focuser. session is as in Config.
-func NewFocuser(session func() error) *Focuser {
-	return &Focuser{f: newFocuser[element](native{}, session, os.Getpid())}
+// NewFocuser returns a Focuser. session and act are as in Config.
+func NewFocuser(session, act func() error) *Focuser {
+	return &Focuser{f: newFocuser[element](native{}, session, required(act), os.Getpid())}
+}
+
+// required is act, or a refusal when nobody supplied one.
+func required(act func() error) func() error {
+	if act != nil {
+		return act
+	}
+	return func() error { return errNoActCheck }
 }
 
 // Focus raises and focuses a window and checks that it really has the focus. confirm, if set, must
