@@ -89,6 +89,9 @@ func runDaemon(args []string) (retErr error) {
 	if err := srv.Listen(ipc.SocketPath()); err != nil {
 		return err
 	}
+	if err := releaseConsole(opts); err != nil {
+		slog.Warn("console window stays open", "err", err)
+	}
 	go func() {
 		if err := srv.Serve(ctx); err != nil {
 			slog.Error("socket", "err", err)
