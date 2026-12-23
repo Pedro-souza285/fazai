@@ -240,8 +240,12 @@ func TestCheckCodexVersionPreservesContextAndGroupKillIdentity(t *testing.T) {
 	}
 }
 
+// codexTestDeadline must still be ahead when the check starts, also on a busy CI machine: one that
+// has passed ends it before the probe runs, with another error.
+const codexTestDeadline = 250 * time.Millisecond
+
 func TestCheckCodexVersionRejectsLateSuccess(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), codexTestDeadline)
 	defer cancel()
 	run := func(ctx context.Context, _ tools.Cmd) (tools.CmdResult, error) {
 		<-ctx.Done()
@@ -260,7 +264,7 @@ func TestCheckCodexVersionRejectsLateSuccess(t *testing.T) {
 }
 
 func TestCheckCodexVersionContextDeadlineIsPreserved(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), codexTestDeadline)
 	defer cancel()
 	run := func(ctx context.Context, _ tools.Cmd) (tools.CmdResult, error) {
 		<-ctx.Done()
