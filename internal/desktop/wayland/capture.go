@@ -467,19 +467,19 @@ func outputToBuffer(x, y, w, h float64, t Transform) (p [2]float64, ok bool) {
 	case WlTransformNormal:
 		return [2]float64{x, y}, true
 	case WlTransform90:
-		return [2]float64{h - y, x}, true
+		return [2]float64{y, w - x}, true
 	case WlTransform180:
 		return [2]float64{w - x, h - y}, true
 	case WlTransform270:
-		return [2]float64{y, w - x}, true
+		return [2]float64{h - y, x}, true
 	case WlTransformFlipped:
 		return [2]float64{w - x, y}, true
 	case WlTransformFlipped90:
-		return [2]float64{h - y, w - x}, true
+		return [2]float64{y, x}, true
 	case WlTransformFlipped180:
 		return [2]float64{x, h - y}, true
 	case WlTransformFlipped270:
-		return [2]float64{y, x}, true
+		return [2]float64{h - y, w - x}, true
 	}
 	return p, false
 }
