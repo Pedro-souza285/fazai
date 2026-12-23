@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -19,7 +20,8 @@ type Partial struct {
 	Tentative string `json:"tentative"`
 }
 
-// Level is a live microphone level update from Hex's levels SSE stream.
+// Level is a live microphone level update from Hex's levels SSE stream. A level Hex leaves out or
+// sends as null is negative infinity: silence, not full loudness.
 type Level struct {
 	RMSDB  float64 `json:"rmsDb"`
 	PeakDB float64 `json:"peakDb"`
@@ -136,7 +138,7 @@ func (d *Dictation) Partials(ctx context.Context, fn func(Partial)) error {
 // mid-event EOF wrapped as io.ErrUnexpectedEOF).
 func (d *Dictation) Levels(ctx context.Context, fn func(Level)) error {
 	return d.consumeSSE(ctx, "levels", "levels stream", func(data string) error {
-		var lv Level
+		lv := Level{RMSDB: math.Inf(-1), PeakDB: math.Inf(-1)}
 		if err := json.Unmarshal([]byte(data), &lv); err != nil {
 			return fmt.Errorf("levels stream: decode JSON: %s", sanitizeDetail(err.Error(), d.ep.token, d.ownerToken))
 		}

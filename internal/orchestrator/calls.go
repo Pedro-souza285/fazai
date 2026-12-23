@@ -67,14 +67,11 @@ func (cl *call) stopped() bool {
 
 // approvalWait is the approval a call is blocked on; it is resolved exactly once.
 type approvalWait struct {
-	a        core.Approval
-	step     core.Step
-	call     *call
-	acts     bool
-	decided  chan struct{}
-	resolved bool
-	allowed  bool
-	expired  bool
+	a       core.Approval // a.Outcome is set once it is resolved
+	step    core.Step
+	call    *call
+	acts    bool
+	decided chan struct{}
 }
 
 func errResult(text string) mcp.CallResult {
@@ -450,15 +447,19 @@ func (c *Controller) awaitApproval(cl *call, aw *approvalWait, acts bool) (mcp.C
 		c.mu.Unlock()
 		return interrupted(cl), true
 	}
-	if !aw.resolved {
-		c.resolveLocked(aw, false, cl.ctx.Err() == nil)
+	if aw.a.Outcome == core.ApprovalPending {
+		outcome := core.ApprovalExpired
+		if cl.ctx.Err() != nil {
+			outcome = core.ApprovalDenied
+		}
+		c.resolveLocked(aw, outcome)
 	}
-	if !aw.allowed {
+	if aw.a.Outcome != core.ApprovalAllowed {
 		c.mu.Unlock()
 		switch {
 		case cl.ctx.Err() != nil:
 			return interrupted(cl), true
-		case aw.expired:
+		case aw.a.Outcome == core.ApprovalExpired:
 			return errResult(expiredText), true
 		}
 		return errResult(deniedText), true
@@ -474,26 +475,24 @@ func (c *Controller) awaitApproval(cl *call, aw *approvalWait, acts bool) (mcp.C
 }
 
 // resolveLocked records the answer to aw once. A denial finishes its step as denied.
-func (c *Controller) resolveLocked(aw *approvalWait, allowed, expired bool) {
-	if aw.resolved {
+func (c *Controller) resolveLocked(aw *approvalWait, outcome core.ApprovalOutcome) {
+	if aw.a.Outcome != core.ApprovalPending {
 		return
 	}
-	aw.resolved, aw.allowed, aw.expired = true, allowed, expired
+	aw.a.Outcome = outcome
 	close(aw.decided)
 	if c.pending == aw {
 		c.pending = nil
 	}
-	a := aw.a
-	a.Allowed = &allowed
-	a.Expired = expired
-	c.emitLocked(core.Event{Kind: core.EvApprovalResolved, Approval: copyApproval(&a)})
-	if allowed {
+	c.emitLocked(core.Event{Kind: core.EvApprovalResolved, Approval: copyApproval(&aw.a)})
+	if outcome == core.ApprovalAllowed {
 		return
 	}
 	st := aw.step
 	st.Status = core.StepDenied
-	st.End = c.now()
-	if expired {
+	st.Start = c.now() // it never ran: it starts and ends with the answer
+	st.End = st.Start
+	if outcome == core.ApprovalExpired {
 		st.Error = "No answer in time"
 	}
 	c.addMessageLocked(core.Message{Role: core.RoleStep, Step: &st})
@@ -508,15 +507,19 @@ func (c *Controller) Answer(approvalID string, allow bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	aw := c.pending
-	if c.closed || aw == nil || aw.resolved || aw.a.ID != approvalID {
+	if c.closed || aw == nil || aw.a.Outcome != core.ApprovalPending || aw.a.ID != approvalID {
 		return
 	}
 	if !c.now().Before(aw.a.Expires) {
 		// Too late, even if the timer hasn't fired yet.
-		c.resolveLocked(aw, false, true)
+		c.resolveLocked(aw, core.ApprovalExpired)
 		return
 	}
-	c.resolveLocked(aw, allow, false)
+	outcome := core.ApprovalDenied
+	if allow {
+		outcome = core.ApprovalAllowed
+	}
+	c.resolveLocked(aw, outcome)
 }
 
 // CancelTool handles the proxy's private tools.cancel: it cancels only the matching admitted
@@ -546,7 +549,7 @@ func (c *Controller) CancelTool(p mcp.CancelParams) error {
 	if cl := s.live[p.RequestID]; cl != nil {
 		cl.cancel(errToolCancelled)
 		if aw := cl.approval; aw != nil && c.currentLocked(cl.tr) {
-			c.resolveLocked(aw, false, false)
+			c.resolveLocked(aw, core.ApprovalDenied)
 		}
 	}
 	return nil

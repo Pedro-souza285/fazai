@@ -174,7 +174,7 @@ var ErrOutputIncomplete = errors.New("program output incomplete or truncated")
 func runProgram(ctx context.Context, exe string, args, env []string, dir string) ([]byte, error) {
 	res, err := tools.RunProcess(ctx, tools.Cmd{
 		Argv: append([]string{exe}, args...), Dir: dir, Env: env,
-		MaxOutput: maxCapture, ReapGroup: true,
+		MaxOutput: maxCapture, Lifetime: tools.ReapGroup,
 	})
 	if err != nil {
 		return res.Stdout, err

@@ -370,9 +370,9 @@ func traceOf(ev core.Event) (traceRecord, bool) {
 		}
 	case core.EvApprovalRequested, core.EvApprovalResolved:
 		if a := ev.Approval; a != nil {
-			r.Approval = &traceApproval{ID: traceToken(a.ID), StepID: traceToken(a.StepID), Expires: a.Expires, Expired: a.Expired}
-			if a.Allowed != nil {
-				allowed := *a.Allowed
+			r.Approval = &traceApproval{ID: traceToken(a.ID), StepID: traceToken(a.StepID), Expires: a.Expires, Expired: a.Outcome == core.ApprovalExpired}
+			if a.Outcome != core.ApprovalPending {
+				allowed := a.Outcome == core.ApprovalAllowed
 				r.Approval.Allowed = &allowed
 			}
 		}

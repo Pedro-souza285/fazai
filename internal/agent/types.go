@@ -33,7 +33,7 @@ type Options struct {
 	// for OpenCode it selects the first positive-vision catalog model in fazai's shared default
 	// order. Effort is one of low, medium, high, xhigh, max.
 	Model  string
-	Effort string
+	Effort core.Effort
 	// OpenCodeFallbackFrom is the complete original OpenCode model reference rejected before any
 	// model effect. Only the controller sets it, and only together with an empty Model after that
 	// typed rejection: OpenCode then chooses the first different vision-capable catalog base rather

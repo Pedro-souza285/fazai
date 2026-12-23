@@ -172,11 +172,35 @@ func TestAnswerRequiresCurrentWaitingApproval(t *testing.T) {
 		t.Fatal("answered while paused")
 	}
 	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateWaiting})
+	clock.Advance(time.Second)
 	if !m.Answer("a", true) || m.Answer("a", true) {
 		t.Fatal("valid answer did not succeed exactly once")
 	}
 	if len(actions.answers) != 1 || actions.answers[0] != (answerCall{id: "a", allow: true}) {
 		t.Fatalf("answers = %#v", actions.answers)
+	}
+}
+
+// A click or an Enter already on its way when the question appears was meant for something else.
+func TestAllowIsIgnoredJustAfterTheQuestionAppears(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		m, actions, clock := newModel()
+		m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateWaiting})
+		requestApproval(m, "a", clock.now.Add(time.Minute))
+		clock.Advance(499 * time.Millisecond)
+		if got := m.Answer("a", allow); got == allow {
+			t.Fatalf("Answer(%v) right after the question = %v", allow, got)
+		}
+		if !allow {
+			continue // a denial counts at once
+		}
+		if m.View().Approval.Answered || len(actions.answers) != 0 {
+			t.Fatal("an early allow used up the question")
+		}
+		clock.Advance(time.Millisecond)
+		if !m.Answer("a", true) {
+			t.Fatal("a deliberate allow was refused")
+		}
 	}
 }
 
@@ -193,7 +217,7 @@ func TestAnswerRejectsExpiredAndDuplicateSeed(t *testing.T) {
 	t.Run("resolved expiry flag", func(t *testing.T) {
 		clock := newClock()
 		actions := &actionRecorder{}
-		pending := &core.Approval{ID: "a", Expires: clock.now.Add(time.Minute), Expired: true}
+		pending := &core.Approval{ID: "a", Expires: clock.now.Add(time.Minute), Outcome: core.ApprovalExpired}
 		m := hudmodel.New(core.Status{State: core.StateWaiting, Conversation: core.Conversation{ID: "c"}, Pending: pending}, actions, clock.Now)
 		if m.Answer("a", true) || len(actions.answers) != 0 {
 			t.Fatal("answered approval marked expired")
@@ -316,6 +340,7 @@ func TestSeedPendingSurvivesTurnNumberGap(t *testing.T) {
 	status := core.Status{State: core.StateWaiting, Conversation: core.Conversation{ID: "c", Messages: []core.Message{{Role: core.RoleUser, Text: "request"}}}, Pending: pending}
 	m := hudmodel.New(status, actions, clock.Now)
 	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 3, State: core.StateWaiting})
+	clock.Advance(time.Second)
 	if !m.View().HasApproval || !m.Answer("current", true) {
 		t.Fatal("turn gap discarded seeded pending approval")
 	}
@@ -330,6 +355,7 @@ func TestRealNewTurnDoesNotCarryPending(t *testing.T) {
 		t.Fatal("new turn accepted old pending approval")
 	}
 	m.Apply(core.Event{Kind: core.EvApprovalRequested, Conversation: "c", Turn: 2, Approval: &core.Approval{ID: "new", Expires: clock.now.Add(time.Minute)}})
+	clock.Advance(time.Second)
 	if !m.Answer("new", true) || len(actions.answers) != 1 || actions.answers[0].id != "new" {
 		t.Fatalf("new approval answers = %#v", actions.answers)
 	}
@@ -454,7 +480,7 @@ func TestApprovalExpiryNeverAnswers(t *testing.T) {
 	if len(actions.answers) != 0 || m.HandleKey(hudmodel.KeyPress{Key: hudmodel.KeyEnter}) || m.HandleKey(hudmodel.KeyPress{Key: hudmodel.KeyEscape}) {
 		t.Fatal("expiry caused an approval answer")
 	}
-	m.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: "c", Turn: 1, Approval: &core.Approval{ID: "a", Expired: true}})
+	m.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: "c", Turn: 1, Approval: &core.Approval{ID: "a", Outcome: core.ApprovalExpired}})
 	if m.View().HasApproval || m.Answer("a", true) || len(actions.answers) != 0 {
 		t.Fatal("expired resolution did not retire the approval")
 	}
@@ -516,6 +542,7 @@ func TestTakeoverPauseKeepsPendingApproval(t *testing.T) {
 		t.Fatal("resume during takeover pause rejected")
 	}
 	m.Apply(core.Event{Kind: core.EvState, Conversation: "c", Turn: 1, State: core.StateWaiting})
+	clock.Advance(time.Second)
 	if !m.Answer("a", true) || len(actions.answers) != 1 {
 		t.Fatal("restored approval did not answer")
 	}

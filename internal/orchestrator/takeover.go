@@ -78,7 +78,7 @@ func (c *Controller) stopForWatcherLocked(why string) {
 	}
 	if aw := c.pending; aw != nil && aw.acts {
 		aw.call.cancel(errUnhealthy)
-		c.resolveLocked(aw, false, false)
+		c.resolveLocked(aw, core.ApprovalDenied)
 		stopped = true
 	}
 	if stopped {

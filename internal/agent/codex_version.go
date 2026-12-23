@@ -180,7 +180,7 @@ func checkCodexVersion(ctx context.Context, spec *codexLaunchSpec, run codexVers
 		Dir:       spec.cwd,
 		Env:       append([]string(nil), spec.env...),
 		MaxOutput: codexVersionMaxOutput,
-		ReapGroup: true,
+		Lifetime:  tools.ReapGroup,
 	})
 	if err != nil {
 		zeroBytes(res.Stdout)

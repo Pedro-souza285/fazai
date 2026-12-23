@@ -925,10 +925,10 @@ func TestPrepareOpenCodeLaunchOpenCodeGoScopesCredentialIntegration(t *testing.T
 		{"id":"opencode","name":"OpenCode","connections":[{"type":"credential","id":"cred_opencode_console","label":"Console","method":"oauth"}]},
 		{"id":"openai","name":"OpenAI","connections":[{"type":"credential","id":"cred_other","label":"other","method":"key"}]}
 	]`
-	consoleCredential := `{"id":"cred_opencode_console","integrationID":"opencode","label":"Console","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}`
+	consoleCredential := `{"id":"cred_opencode_console","integrationID":"opencode","label":"Console","active":true,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800000}}`
 	otherCredential := `{"id":"cred_other","integrationID":"openai","label":"other","active":true,"value":{"type":"key","key":"` + testOpenCodeOtherKeySecret + `"}}`
 	directCredential := `{"id":"cred_go_direct","integrationID":"opencode-go","label":"Direct","active":true,"value":{"type":"key","key":"` + testOpenCodeGoKeySecret + `"}}`
-	inactiveConsoleCredential := `{"id":"cred_console_inactive","integrationID":"opencode","label":"Inactive Console","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800}}`
+	inactiveConsoleCredential := `{"id":"cred_console_inactive","integrationID":"opencode","label":"Inactive Console","active":false,"value":{"type":"oauth","methodID":"device","refresh":"` + testOpenCodeRefreshSecret + `","access":"` + testOpenCodeAccessSecret + `","expires":4102444800000}}`
 	directSource := `[
 		{"id":"opencode-go","name":"OpenCode Go","connections":[{"type":"credential","id":"cred_go_direct","label":"Direct","method":"key"}]},
 		{"id":"opencode","name":"OpenCode","connections":[

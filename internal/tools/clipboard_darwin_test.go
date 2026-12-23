@@ -16,7 +16,7 @@ func TestClipboardGet(t *testing.T) {
 	}
 	call := c.cmds.Calls()[0]
 	wantArgv(t, call, "/usr/bin/pbpaste", "-Prefer", "txt")
-	if !call.ReapGroup || call.Detached || call.MaxOutput != maxClipboardBytes {
+	if call.Lifetime != ReapGroup || call.MaxOutput != maxClipboardBytes {
 		t.Fatalf("cmd %+v", call)
 	}
 	if call.Env[len(call.Env)-1] != "LC_ALL=en_US.UTF-8" {
@@ -59,7 +59,7 @@ func TestClipboardSet(t *testing.T) {
 	}
 	call := c.cmds.Calls()[0]
 	wantArgv(t, call, "/usr/bin/pbcopy") // the text travels on stdin, never in argv
-	if string(call.Stdin) != text || !call.Detached || !slices.Contains(call.Env, "LC_ALL=en_US.UTF-8") {
+	if string(call.Stdin) != text || call.Lifetime != Detached || !slices.Contains(call.Env, "LC_ALL=en_US.UTF-8") {
 		t.Fatalf("cmd %+v", call)
 	}
 }
