@@ -210,7 +210,8 @@ Classes on the root: `.fazai-hud` plus at most one state class — `.fazai-liste
 Element classes: `.fazai-label`, `.fazai-tentative` (unstable words, still ≥ 4.5:1),
 `.fazai-meta`, `.fazai-tabular` (numbers that change in place), `.fazai-command`,
 `.fazai-approval-title`, `.fazai-approval-risk`, `.fazai-approval-detail` (exact text on a
-raised fill), `button` (+`.fazai-primary` for the one primary action), `entry.fazai-entry`.
+raised fill, with hidden characters shown as U+FFFD), `button` (+`.fazai-primary` for the one
+primary action), `entry.fazai-entry`.
 Focus is a 2 px `@fazai_focus` ring on interactive children only.
 
 ## Copy
