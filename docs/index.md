@@ -33,7 +33,7 @@ install:
     command: |-
       git clone https://github.com/nathabonfim59/fazai
       cd fazai && scripts/macos/build.sh
-    note: Early preview. Voice needs Apple silicon and macOS 15.
+    note: Beta. Voice needs Apple silicon and macOS 15.
     link: { text: macOS guide, link: /macos }
 steps:
   - title: Listens

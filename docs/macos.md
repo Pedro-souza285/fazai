@@ -1,6 +1,6 @@
 # fazai on macOS
 
-The macOS build runs the same agent, tools and approvals as the Linux build, with native code for the screen, input, windows and capsule. It is an early preview for macOS 14 or newer, on Apple silicon and Intel. Read [what hasn't been tested](#not-tested-yet) before you rely on it.
+The macOS build runs the same agent, tools and approvals as the Linux build, with native code for the screen, input, windows and capsule. macOS support is in beta, for macOS 14 or newer on Apple silicon and Intel. Read [what hasn't been tested](#not-tested-yet) before you rely on it.
 
 Two parts depend on your Mac.
 
@@ -163,7 +163,7 @@ To uninstall, quit fazai and delete the app and the folders above that belong to
 
 ## Not tested yet
 
-The macOS build was written on one Intel Mac with macOS 26 and a single screen. Its automatic tests use stand-ins for the parts that see or control the screen. These still need a check on a real desktop.
+The macOS build was written on one Intel Mac with macOS 26 and a single screen. Its automatic tests use stand-ins for the parts that see or control the screen. The beta was built and tested on that Mac, and its demo was tried by hand there. The real sessions below ran on a slightly older build. These still need a check on a real desktop.
 
 - Everything on Apple silicon. The app is built for it, and no one has run it there.
 - macOS 14, 15 and 27, and Macs with a camera housing.
