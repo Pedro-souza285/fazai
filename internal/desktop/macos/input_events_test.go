@@ -334,18 +334,3 @@ func TestInputType(t *testing.T) {
 		t.Error("part of a rejected text was sent")
 	}
 }
-
-func TestInputAllowed(t *testing.T) {
-	f := newInputFake()
-	if err := inputAllowed(f); err != nil {
-		t.Error(err)
-	}
-	f.noPost = true
-	if err := inputAllowed(f); !errors.Is(err, macinput.ErrAccessibility) {
-		t.Errorf("no post permission: %v", err)
-	}
-	f.st.SecureInput = true
-	if err := inputAllowed(f); !errors.Is(err, macinput.ErrSecureInput) {
-		t.Errorf("secure input: %v", err)
-	}
-}

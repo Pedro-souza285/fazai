@@ -9,6 +9,7 @@ import (
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop/macos"
 	"github.com/nathabonfim59/fazai/internal/health"
+	"github.com/nathabonfim59/fazai/internal/macinput"
 	"github.com/nathabonfim59/fazai/internal/takeover"
 	"github.com/nathabonfim59/fazai/internal/ui/winhud"
 )
@@ -35,9 +36,17 @@ func preparePlatform(opts daemonOptions) error {
 // the backends check it every time they are used.
 func checkSession(daemonOptions, func(string) string) error { return nil }
 
+// platformSettings keeps takeover detection required, whatever the settings file says: input is
+// refused without it on macOS, and an opt-out would leave only the tools nobody can interrupt.
+func platformSettings(s core.Settings) core.Settings {
+	s.NeedTakeover = true
+	return s
+}
+
 // desktopBackends builds the ScreenCaptureKit screen, the window list, Accessibility and CGEvent
-// input. Nothing is opened and no permission is asked for here. Everything that acts asks the
-// takeover watcher first and refuses unless it is healthy.
+// input. Nothing is opened and no permission is asked for here. Input, window focus and
+// Accessibility ask the takeover watcher right before they act and refuse unless it is healthy.
+// The other tools rely on the orchestrator, which platformSettings makes just as strict.
 func desktopBackends() backends {
 	d := macos.NewDesktop(takeover.Ready)
 	return backends{Screen: d.Screen, Windows: d.Windows, A11y: d.A11y, Input: macos.NewInput(takeover.Ready)}
@@ -51,19 +60,19 @@ func desktopProbes() []health.Probe {
 	}
 }
 
-// macCapabilities takes the input answer from the backend that sends it, which also needs the
-// permission to post events and no password field hiding the keyboard.
+// macCapabilities adds the permission to post events. A password field that hides the keyboard is
+// no setup problem: the takeover watcher reports it while it lasts.
 func macCapabilities(ctx context.Context) (input, capture error) {
 	input, capture = macos.ProbeCapabilities(ctx)
-	if input == nil {
-		input = macos.InputAllowed()
+	if input == nil && !macinput.PostAllowed() {
+		input = macinput.ErrAccessibility
 	}
 	return input, capture
 }
 
 // newUI is the capsule, the menu bar item and the settings window.
 func newUI(daemonOptions) uiPart {
-	return winhud.NewWith(winhud.Options{Permissions: macPermissions(), AgentProblem: macAgentProblem})
+	return winhud.NewWith(winhud.Options{Permissions: macPermissions(), AgentProblem: macAgentProblem, TakeoverRequired: true})
 }
 
 // macAgentProblem keeps the settings window from offering OpenCode, which fazai refuses here.
@@ -81,7 +90,7 @@ func macPermissions() []winhud.Permission {
 		return func() error { request(); return nil }
 	}
 	return []winhud.Permission{
-		{Title: "Screen & System Audio Recording", Why: "Lets fazai see the screen. It records no audio. Open fazai again after you allow it.",
+		{Title: "Screen & System Audio Recording", Why: "Lets fazai see the screen. It records no audio. After you allow it, quit fazai and open it again.",
 			Granted: func() bool { return macos.CheckPermissions().ScreenRecording }, Request: ask(macos.RequestScreenRecording)},
 		{Title: "Accessibility", Why: "Lets fazai click, type and read buttons and fields.",
 			Granted: func() bool { return macos.CheckPermissions().Accessibility }, Request: ask(macos.RequestAccessibility)},

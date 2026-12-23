@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nathabonfim59/fazai/internal/config"
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
 	"github.com/nathabonfim59/fazai/internal/takeover"
 )
@@ -52,6 +54,29 @@ func TestNothingActsWithoutTheWatcher(t *testing.T) {
 		if err := act(); err == nil {
 			t.Errorf("%s went through without a takeover watcher", name)
 		}
+	}
+}
+
+func TestTakeoverCantBeTurnedOff(t *testing.T) {
+	isolateProfile(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	st, err := config.New(config.Dirs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := core.DefaultSettings()
+	s.NeedTakeover = false
+	if err := st.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	c, err := newCore(t.Context(), core.NopOverlay{}, daemonOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.Controller().Settings().NeedTakeover {
+		t.Fatal("the settings file turned takeover detection off")
 	}
 }
 

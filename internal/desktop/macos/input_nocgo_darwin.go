@@ -14,9 +14,6 @@ var errInputNoCgo = errors.New("this build can't send input (built without cgo)"
 // NewInput returns an Input that refuses every action.
 func NewInput(ready func() error) *Input { return newInput(inputNone{}, ready) }
 
-// InputAllowed always fails without cgo.
-func InputAllowed() error { return errInputNoCgo }
-
 type inputNone struct{}
 
 func (inputNone) state() macinput.State              { return macinput.State{} }

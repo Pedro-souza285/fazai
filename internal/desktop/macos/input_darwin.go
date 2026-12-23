@@ -28,10 +28,6 @@ var _ = func() bool { C.fz_input_set_tag(C.int64_t(macinput.EventTag)); return t
 // layout, which needs the process's main run loop to be running.
 func NewInput(ready func() error) *Input { return newInput(inputNative{}, ready) }
 
-// InputAllowed reports why macOS wouldn't let fazai send input now, or nil. It sends nothing and
-// never prompts.
-func InputAllowed() error { return inputAllowed(inputNative{}) }
-
 type inputNative struct{}
 
 func inputFailed(msg *C.char) error {

@@ -523,17 +523,6 @@ func (e *Input) ReleaseAll(context.Context) error {
 	return e.releaseLocked()
 }
 
-// inputAllowed is what a health check may say without sending anything.
-func inputAllowed(sys inputSystem) error {
-	if err := sys.state().ActErr(); err != nil {
-		return err
-	}
-	if !sys.postAllowed() {
-		return macinput.ErrAccessibility
-	}
-	return nil
-}
-
 func inputSleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()

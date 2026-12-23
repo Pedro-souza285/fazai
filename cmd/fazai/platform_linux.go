@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop/atspi"
 	"github.com/nathabonfim59/fazai/internal/desktop/niri"
 	"github.com/nathabonfim59/fazai/internal/desktop/wayland"
@@ -42,3 +43,6 @@ func dialA11y(ctx context.Context) error {
 	}
 	return t.Close()
 }
+
+// platformSettings has nothing to change here.
+func platformSettings(s core.Settings) core.Settings { return s }

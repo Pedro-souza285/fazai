@@ -61,7 +61,7 @@ macOS asks for each of these separately. You find them in System Settings, under
 | **Accessibility** | To click and type, bring windows to the front, and read buttons and fields by name. |
 | **Input Monitoring** | To notice when you use your mouse or keyboard, so it can pause. It never records what you type. |
 
-fazai asks for a permission only when you choose to, never on its own or because the agent wants it. Without Screen Recording or Accessibility it can't work. Without Input Monitoring it doesn't act, because it couldn't stop when you take over. macOS applies Screen Recording only after fazai starts again.
+fazai asks for a permission only when you choose to, never on its own or because the agent wants it. Without Screen Recording or Accessibility it can't work. Without Input Monitoring it doesn't act, because it couldn't stop when you take over. **Require takeover detection** can't be turned off on macOS. macOS applies Screen Recording only after fazai starts again.
 
 These permissions are broad. An app that has them can see your screen and control your Mac, and macOS may treat a command you approved as part of fazai. Read a command before you allow it.
 
@@ -75,7 +75,9 @@ fazai doesn't add itself to your login items. To start it with your Mac, add Faz
 
 ## Talk and type
 
-You can use the menu bar icon, or bind a key to one of these commands with a tool of your choice.
+Press **Control-Option-Space** in any app to open or close the text prompt. macOS uses the same keys to switch between input sources if you have several, and then both happen. fazai's shortcut can't be changed yet, but you can change the macOS one in System Settings, under **Keyboard**, **Keyboard Shortcuts**, **Input Sources**.
+
+You can also use the menu bar icon, or bind a key to one of these commands with a tool of your choice.
 
 | command | what it does |
 |---|---|

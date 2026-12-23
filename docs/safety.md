@@ -4,7 +4,7 @@ fazai lets an AI move your mouse and type on your real desktop. These are the ru
 
 ## You can always stop it
 
-- **Touch the mouse or keyboard** and fazai pauses before its next step. It watches your real input devices for activity (that's what the `input` group is for), never their content. With **Require takeover detection** on (the default), fazai won't act at all if it can't watch.
+- **Touch the mouse or keyboard** and fazai pauses before its next step. It watches your real input devices for activity (that's what the `input` group is for), never their content. With **Require takeover detection** on (the default), fazai won't act at all if it can't watch. On macOS you can't turn it off.
 - **Esc** in the capsule, or `fazai ctl cancel`, ends the turn at once, including a command that's running.
 - **Approvals** show exactly what will happen before it happens. See [How steps are approved](./tools.md#how-steps-are-approved) for what they can and can't catch.
 
