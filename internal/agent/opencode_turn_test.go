@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -275,12 +276,33 @@ func TestOpenCodeTurnLateBenignMetadataAllowsWarmTurn(t *testing.T) {
 	if _, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "one"); err != nil {
 		t.Fatalf("first Turn: %v", err)
 	}
-	waitForOpenCodeReaderQueue(t, started.session, 2)
+	waitForOpenCodeReaderQueue(t, started.session, 4)
 	if _, err, _ := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "two"); err != nil {
 		t.Fatalf("second warm Turn after benign metadata: %v", err)
 	}
 	if got := len(openCodePromptFrames(readOpenCodeACPLog(t, started.logPath))); got != 2 {
 		t.Fatalf("prompt count = %d, want two warm prompts", got)
+	}
+}
+
+// Each message arrives before what follows it, and one that grows late adds only its new text.
+func TestOpenCodeMessagesKeepTheirPlace(t *testing.T) {
+	started := startOpenCodeTurnFake(t, "turn-text-tool-text", nil)
+	_, err, events := runOpenCodeTurn(started.session, openCodeTurnTestContext(t), "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, ev := range events {
+		switch e := ev.(type) {
+		case AssistantText:
+			got = append(got, e.ID+":"+e.Text)
+		case ToolUse:
+			got = append(got, "tool")
+		}
+	}
+	if want := []string{"a:Looking now.", "tool", "b:Done.", "a: Really.", "msg-1:Hello"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("events %q, want %q", got, want)
 	}
 }
 

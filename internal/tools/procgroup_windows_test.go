@@ -250,7 +250,7 @@ func shellCmd(t *testing.T, dir, line string, env ...string) Cmd {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Cmd{Argv: argv, Dir: dir, Env: append([]string{"SystemRoot=" + os.Getenv("SystemRoot")}, env...), MaxOutput: 1 << 16, ReapGroup: true}
+	return Cmd{Argv: argv, Dir: dir, Env: append([]string{"SystemRoot=" + os.Getenv("SystemRoot")}, env...), MaxOutput: 1 << 16, Lifetime: ReapGroup}
 }
 
 func crlfTrim(b []byte) string {
@@ -486,7 +486,7 @@ func TestWindowsTimeoutEndsTheDescendants(t *testing.T) {
 	ctx, cancel := context.WithTimeout(winCtx(t), 3*time.Second)
 	defer cancel()
 	c := helperCmd(t, dir, "spawn-wait", pidFile)
-	c.ReapGroup = true
+	c.Lifetime = ReapGroup
 	done := runAsync(t, ctx, c)
 	h := openDescendant(t, pidFile)
 	o := await(t, done)
@@ -523,7 +523,7 @@ func TestWindowsReapGroupEndsLeftovers(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
 	c := helperCmd(t, dir, "spawn-exit", pidFile)
-	c.ReapGroup = true
+	c.Lifetime = ReapGroup
 	done := runAsync(t, winCtx(t), c)
 	h := openDescendant(t, pidFile)
 	start := time.Now()
@@ -562,7 +562,7 @@ func TestWindowsDetachedLeavesTheLaunchedProgram(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
 	c := helperCmd(t, dir, "spawn-exit", pidFile)
-	c.Detached = true
+	c.Lifetime = Detached
 	done := runAsync(t, winCtx(t), c)
 	h := openDescendant(t, pidFile)
 	start := time.Now()
@@ -586,7 +586,7 @@ func TestWindowsDetachedCancelEndsTheJob(t *testing.T) {
 	ctx, cancel := context.WithCancel(winCtx(t))
 	defer cancel()
 	c := helperCmd(t, dir, "spawn-wait", pidFile)
-	c.Detached = true
+	c.Lifetime = Detached
 	done := runAsync(t, ctx, c)
 	h := openDescendant(t, pidFile)
 	cancel()
@@ -719,10 +719,10 @@ func cwdRun(t *testing.T, role string) (c Cmd, dir, pidFile string) {
 // removes it at once, with no wait or retry. TerminateJobObject alone is asynchronous, so this
 // needs the drain before the job is closed.
 func TestWindowsExitLetsTheCallerRemoveTheDirectoryAtOnce(t *testing.T) {
-	for _, reap := range []bool{true, false} {
-		t.Run(fmt.Sprintf("reap=%v", reap), func(t *testing.T) {
+	for name, lifetime := range map[string]Lifetime{"reap": ReapGroup, "keep": KeepGroup} {
+		t.Run(name, func(t *testing.T) {
 			c, dir, pidFile := cwdRun(t, "spawn-exit")
-			c.ReapGroup = reap
+			c.Lifetime = lifetime
 			done := runAsync(t, winCtx(t), c)
 			h := openDescendant(t, pidFile)
 			release(t, pidFile)
@@ -742,10 +742,10 @@ func TestWindowsExitLetsTheCallerRemoveTheDirectoryAtOnce(t *testing.T) {
 // A cancel ends a Contained command and an explicitly terminated Detached one completely before
 // Run returns, so their working directory can be removed at once too.
 func TestWindowsCancelLetsTheCallerRemoveTheDirectoryAtOnce(t *testing.T) {
-	for _, detached := range []bool{false, true} {
-		t.Run(fmt.Sprintf("detached=%v", detached), func(t *testing.T) {
+	for name, lifetime := range map[string]Lifetime{"contained": ReapGroup, "detached": Detached} {
+		t.Run(name, func(t *testing.T) {
 			c, dir, pidFile := cwdRun(t, "spawn-wait")
-			c.Detached = detached
+			c.Lifetime = lifetime
 			ctx, cancel := context.WithCancel(winCtx(t))
 			defer cancel()
 			done := runAsync(t, ctx, c)
@@ -800,7 +800,7 @@ func TestWindowsDrainOnlyWhereTheJobIsEnded(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
 	c := helperCmd(t, dir, "spawn-exit", pidFile)
-	c.Detached = true
+	c.Lifetime = Detached
 	done := runWith(t, winCtx(t), c, drain)
 	h := openDescendant(t, pidFile)
 	release(t, pidFile)
@@ -820,7 +820,7 @@ func TestWindowsDrainOnlyWhereTheJobIsEnded(t *testing.T) {
 	ctx, cancel := context.WithCancel(winCtx(t))
 	defer cancel()
 	c = helperCmd(t, dir, "spawn-wait", pidFile)
-	c.Detached = true
+	c.Lifetime = Detached
 	done = runWith(t, ctx, c, drain)
 	h = openDescendant(t, pidFile)
 	cancel()

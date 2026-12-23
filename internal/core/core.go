@@ -51,7 +51,7 @@ const (
 	EvStepStarted       EventKind = "step_started"       // Step
 	EvStepFinished      EventKind = "step_finished"      // Step (Status ok/failed/denied)
 	EvApprovalRequested EventKind = "approval_requested" // Approval
-	EvApprovalResolved  EventKind = "approval_resolved"  // Approval (Allowed set; Expired if it timed out)
+	EvApprovalResolved  EventKind = "approval_resolved"  // Approval (Outcome set)
 	EvNotice            EventKind = "notice"             // Text: non-fatal warning for the HUD (e.g. takeover off)
 	EvError             EventKind = "error"              // Text: what failed, in plain words
 	EvTurnDone          EventKind = "turn_done"          // Usage
@@ -111,9 +111,18 @@ type Approval struct {
 	Detail  string // exactly what will happen (command line, recipient + text, …)
 	Risk    string // short reason it needs approval
 	Expires time.Time
-	Allowed *bool // set when resolved
-	Expired bool  // resolved by timeout (denied)
+	Outcome ApprovalOutcome
 }
+
+// ApprovalOutcome is how an approval ended. Everything but ApprovalAllowed refuses the step.
+type ApprovalOutcome string
+
+const (
+	ApprovalPending ApprovalOutcome = ""        // still waiting for an answer
+	ApprovalAllowed ApprovalOutcome = "allowed" // the user said yes
+	ApprovalDenied  ApprovalOutcome = "denied"  // the user said no, or the task ended first
+	ApprovalExpired ApprovalOutcome = "expired" // nobody answered in time
+)
 
 // Usage summarizes a finished turn.
 type Usage struct {
@@ -139,15 +148,44 @@ type Health struct {
 type Settings struct {
 	Agent          AgentKind     `json:"agent"`           // which CLI does the work; "" = claude
 	Model          string        `json:"model"`           // for Agent; "" = that CLI's default. OpenCode: "provider/model", vision models only
-	Effort         string        `json:"effort"`          // "" = default; low|medium|high|xhigh|max (agents that support it)
+	Effort         Effort        `json:"effort"`          // for agents that support it
 	Approvals      ApprovalMode  `json:"approvals"`       // when to ask before acting
 	NeedTakeover   bool          `json:"need_takeover"`   // refuse to act without the evdev watcher
 	ContinueWithin time.Duration `json:"continue_within"` // follow-ups within this keep the conversation
 	Language       string        `json:"language"`        // dictation language hint, "" = Hex's setting
 	ShowOverlay    bool          `json:"show_overlay"`    // draw click markers and annotations
-	HUDEdge        string        `json:"hud_edge"`        // "top" or "bottom"
+	HUDEdge        HUDEdge       `json:"hud_edge"`        // where the HUD sits
 	SpeakReplies   bool          `json:"speak_replies"`   // reserved (no TTS yet)
 }
+
+// Effort is how hard the model thinks, for agents that support it.
+type Effort string
+
+const (
+	EffortDefault Effort = "" // the agent's own default
+	EffortLow     Effort = "low"
+	EffortMedium  Effort = "medium"
+	EffortHigh    Effort = "high"
+	EffortXHigh   Effort = "xhigh"
+	EffortMax     Effort = "max"
+)
+
+// Valid reports whether e is one of the levels above.
+func (e Effort) Valid() bool {
+	switch e {
+	case EffortDefault, EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax:
+		return true
+	}
+	return false
+}
+
+// HUDEdge is the screen edge the HUD sits on.
+type HUDEdge string
+
+const (
+	HUDTop    HUDEdge = "top"
+	HUDBottom HUDEdge = "bottom"
+)
 
 // ApprovalMode is how often fazai asks before acting.
 type ApprovalMode string
@@ -192,7 +230,7 @@ func DefaultSettings() Settings {
 		NeedTakeover:   true,
 		ContinueWithin: 3 * time.Minute,
 		ShowOverlay:    true,
-		HUDEdge:        "top",
+		HUDEdge:        HUDTop,
 	}
 }
 

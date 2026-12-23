@@ -836,7 +836,7 @@ func TestSandboxHUD(t *testing.T) {
 		}
 		sbWaitEvent(ctx, t, events, "the approval allowed", func(e core.Event) bool {
 			return e.Kind == core.EvApprovalResolved && e.Approval != nil && e.Approval.ID == btn.t.ApprovalID &&
-				e.Approval.Allowed != nil && *e.Approval.Allowed
+				e.Approval.Outcome == core.ApprovalAllowed
 		})
 		tp.noDown(t, 300*time.Millisecond)
 		checkForeground(t, "click on Allow")

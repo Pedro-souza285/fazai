@@ -422,6 +422,18 @@ func (f *fakeOpenCodeACP) prompt(id json.RawMessage, raw json.RawMessage) {
 		f.simplePrompt(id, "end_turn", true)
 		f.notify(map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": openCodeFakeAvailableCommands()})
 		f.notify(map[string]any{"sessionUpdate": "config_option_update", "configOptions": f.configOptions()})
+		f.notify(map[string]any{"sessionUpdate": "session_info_update", "title": "A title"})
+		f.notify(map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 100})
+	case "turn-text-tool-text":
+		say := func(id, text string) {
+			f.notify(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": id, "content": map[string]any{"type": "text", "text": text}})
+		}
+		say("a", "Looking")
+		say("a", " now.")
+		f.validToolFlow("call-1")
+		say("b", "Done.")
+		say("a", " Really.")
+		f.simplePrompt(id, "end_turn", false)
 	case "turn-late-stale-activity":
 		f.simplePrompt(id, "end_turn", true)
 		f.textChunks()
@@ -870,7 +882,7 @@ func startOpenCodeFakeWithProcessStarter(t *testing.T, scenario string, mutate f
 			},
 			cwd:    cwd,
 			model:  choice.full,
-			effort: launchOpts.Effort,
+			effort: string(launchOpts.Effort),
 			cleanup: func() error {
 				cleanups.Add(1)
 				return nil

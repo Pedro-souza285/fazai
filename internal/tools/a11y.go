@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/desktop"
@@ -298,6 +299,13 @@ func prepareElements(r *Registry, _ context.Context, args map[string]any) (Prepa
 	}, nil
 }
 
+func truncatedNote(snap desktop.A11ySnapshot) string {
+	if !snap.Truncated {
+		return ""
+	}
+	return "The list may be incomplete: narrow it with filter, or ask for more with max_nodes (at most 1000).\n"
+}
+
 func formatA11ySnapshot(snap desktop.A11ySnapshot) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Snapshot: %s\n", snap.ID)
@@ -311,7 +319,7 @@ func formatA11ySnapshot(snap desktop.A11ySnapshot) string {
 		fmt.Fprintf(&b, "PID: %d\n", snap.PID)
 	}
 	if len(snap.Nodes) == 0 {
-		b.WriteString("Elements: none.\n")
+		b.WriteString("Elements: none.\n" + truncatedNote(snap))
 		return b.String()
 	}
 	b.WriteString("Elements (bounds are desktop logical coordinates, not screenshot image pixels):\n")
@@ -334,6 +342,7 @@ func formatA11ySnapshot(snap desktop.A11ySnapshot) string {
 		}
 		b.WriteByte('\n')
 	}
+	b.WriteString(truncatedNote(snap))
 	fmt.Fprintf(&b, "Use snapshot %q and an element ref with click_element or set_text. Do not pass logical bounds as screenshot pixels to pointer tools.\n", snap.ID)
 	return b.String()
 }
@@ -425,6 +434,9 @@ func setTextDef() *toolDef {
 				return Prepared{}, fmt.Errorf("tools: set_text: ref %d (%s) is read-only", node.Ref, nodeSummary(node))
 			}
 			text := argStr(args, "text")
+			if err := checkSetText(text); err != nil {
+				return Prepared{}, err
+			}
 			target := r.resolveNodeTarget(ctx, node)
 			display := elementDisplay(node, argStr(args, "label"))
 			actual := fmt.Sprintf("set text %q on %s", text, elementDesc(snap, node))
@@ -451,6 +463,20 @@ func setTextDef() *toolDef {
 			}}, nil
 		},
 	}
+}
+
+// maxSetTextLen is the most text both accessibility backends accept for one element.
+const maxSetTextLen = 64 << 10
+
+// checkSetText refuses text no backend would set, before the user is asked to approve it.
+func checkSetText(text string) error {
+	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		return errors.New("tools: set_text: \"text\" must be valid UTF-8 without NUL characters")
+	}
+	if len(text) > maxSetTextLen {
+		return fmt.Errorf("tools: set_text: \"text\" is %d bytes; the limit is %d", len(text), maxSetTextLen)
+	}
+	return nil
 }
 
 var defaultA11yActions = []string{"click", "press", "activate", "jump", "toggle"}

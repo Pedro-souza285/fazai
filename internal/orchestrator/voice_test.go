@@ -176,6 +176,9 @@ func TestVoiceFailures(t *testing.T) {
 		if evs[len(evs)-1].Text != "Nothing was heard" || seq(evs) != "state:listening state:transcribing state:idle" {
 			t.Fatalf("events %s", seq(evs))
 		}
+		if n := h.untilKind(core.EvNotice); n.Text != "Nothing was heard" { // idle hides the HUD
+			t.Fatalf("notice %q", n.Text)
+		}
 		h.noAgent()
 	})
 	t.Run("partials stream fails", func(t *testing.T) {
