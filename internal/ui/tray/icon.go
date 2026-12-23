@@ -35,6 +35,11 @@ func (s Snapshot) Pixmaps() []Pixmap {
 	return out
 }
 
+// AppIcon is the program's own icon, the idle tray icon at any size. It is not cached.
+func AppIcon(size int32) Pixmap {
+	return Pixmap{Width: size, Height: size, Data: renderIcon(core.StateIdle, false, size)}
+}
+
 type iconKey struct {
 	state core.State
 	yolo  bool
