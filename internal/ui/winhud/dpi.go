@@ -3,6 +3,7 @@ package winhud
 import (
 	"fmt"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
@@ -65,13 +66,13 @@ func (s scale) boundsIn(work pxRect) Bounds {
 func (s scale) logicalLen(n int) int { return int(floorDiv(int64(n)*baseDPI, int64(s.dpi))) }
 
 // place is the device origin of a w×h capsule in a monitor work area: centred, at the HUD
-// margin from the top or, when edge is "bottom", from the bottom. Origins are signed, as
+// margin from the top or, when edge is HUDBottom, from the bottom. Origins are signed, as
 // monitors left of or above the primary have negative coordinates. A capsule larger than the
 // work area keeps its top-left corner inside it.
-func (s scale) place(work pxRect, w, h int, edge string) (x, y int) {
+func (s scale) place(work pxRect, w, h int, edge core.HUDEdge) (x, y int) {
 	x = work.x0 + (work.w()-w)/2
 	y = work.y0 + s.dev(style.HUDMarginTop)
-	if edge == "bottom" {
+	if edge == core.HUDBottom {
 		y = work.y1 - h - s.dev(style.HUDMarginBottom)
 	}
 	return max(x, work.x0), max(y, work.y0)

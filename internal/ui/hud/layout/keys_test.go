@@ -80,7 +80,10 @@ func press(m *hudmodel.Model, h *layout.Held, keyval uint, text string) {
 
 func newModel(r *recorder) *hudmodel.Model {
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
-	return hudmodel.New(core.Status{State: core.StateIdle}, r, func() time.Time { return now })
+	return hudmodel.New(core.Status{State: core.StateIdle}, r, func() time.Time {
+		now = now.Add(time.Second) // every question is past the allow delay when it is answered
+		return now
+	})
 }
 
 func ask(m *hudmodel.Model, id string) {

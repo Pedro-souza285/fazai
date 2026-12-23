@@ -1316,7 +1316,7 @@ func TestLiveSway(t *testing.T) {
 			d.h.ask(clickScript)
 			c.untilKind(core.EvApprovalRequested)
 			res := c.until("approval expiry", func(e core.Event) bool { return e.Kind == core.EvApprovalResolved })
-			if res.Approval == nil || !res.Approval.Expired || res.Approval.Allowed == nil || *res.Approval.Allowed {
+			if res.Approval == nil || res.Approval.Outcome != core.ApprovalExpired {
 				t.Errorf("resolution = %+v, want expired and denied", res.Approval)
 			}
 			c.untilState(core.StateDone)

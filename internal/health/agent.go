@@ -60,7 +60,7 @@ func agentResult(label string, status Status, summary, fix, detail string) Resul
 func runCapture(ctx context.Context, exe string, args, env []string, dir string) (stdout, stderr []byte, err error) {
 	res, err := tools.RunProcess(ctx, tools.Cmd{
 		Argv: append([]string{exe}, args...), Dir: dir, Env: env,
-		MaxOutput: maxCapture, ReapGroup: true,
+		MaxOutput: maxCapture, Lifetime: tools.ReapGroup,
 	})
 	if err != nil {
 		return res.Stdout, res.Stderr, err

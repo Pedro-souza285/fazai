@@ -81,7 +81,7 @@ func (l *testMainLoop) run(
 		return l.startErr
 	}
 
-	makeHUD := func(model *hudmodel.Model, edge string) (hudSurface, error) {
+	makeHUD := func(model *hudmodel.Model, edge core.HUDEdge) (hudSurface, error) {
 		h, err := newSpyHUD(capCoord, model, edge)
 		if err != nil {
 			return nil, err
@@ -163,7 +163,7 @@ type spyHUD struct {
 	mu           sync.Mutex
 	model        *hudmodel.Model
 	surface      *capture.Surface
-	edge         string
+	edge         core.HUDEdge
 	edges        []string // every SetEdge call, in order
 	reduced      []reducedCall
 	refreshes    int
@@ -173,7 +173,7 @@ type spyHUD struct {
 	onSetVisible func(bool)
 }
 
-func newSpyHUD(capCoord *capture.Coordinator, model *hudmodel.Model, edge string) (*spyHUD, error) {
+func newSpyHUD(capCoord *capture.Coordinator, model *hudmodel.Model, edge core.HUDEdge) (*spyHUD, error) {
 	h := &spyHUD{model: model, edge: edge}
 	surf, err := capCoord.RegisterSurface(func(v bool) {
 		h.mu.Lock()
@@ -216,10 +216,10 @@ func (h *spyHUD) Close() {
 
 // SetEdge records the edge exactly as given: the host normalizes an unset edge, and a spy
 // that normalized too would hide a host that stopped doing it.
-func (h *spyHUD) SetEdge(edge string) {
+func (h *spyHUD) SetEdge(edge core.HUDEdge) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.edges = append(h.edges, edge)
+	h.edges = append(h.edges, string(edge))
 	h.edge = edge
 }
 
@@ -258,7 +258,7 @@ func (h *spyHUD) Raise() bool { return false }
 func (h *spyHUD) snapshot() (hudmodel.View, int, string, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.lastView, h.refreshes, h.edge, h.actualVis, h.closed
+	return h.lastView, h.refreshes, string(h.edge), h.actualVis, h.closed
 }
 
 // testController embeds *fake.Controller and overrides Subscribe/Status to inject
@@ -750,9 +750,8 @@ func TestAppSubscribeBeforeStatusAndPendingApprovalRecovery(t *testing.T) {
 		t.Fatalf("overlap duplicated state: StepCount=%d Turn=%d, want 1 and 1", v.StepCount, v.Turn)
 	}
 
-	allow := true
 	resolved := *pending
-	resolved.Allowed = &allow
+	resolved.Outcome = core.ApprovalAllowed
 	ctl.Publish(core.Event{Kind: core.EvApprovalResolved, Conversation: "c-recover", Turn: 1, Approval: &resolved})
 	waitCondition(t, 2*time.Second, func() bool {
 		v, _, _, _, _ := h.snapshot()

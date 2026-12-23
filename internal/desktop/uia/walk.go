@@ -214,9 +214,10 @@ type walker[E comparable] struct {
 	clip      desktop.Rect
 	stop      func() error // non-nil once the snapshot must end (deadline, cancellation)
 
-	visits  int
-	out     []desktop.A11yNode
-	targets []target[E]
+	visits    int
+	truncated bool // a limit left something out
+	out       []desktop.A11yNode
+	targets   []target[E]
 }
 
 // load reads an element's cached properties and, only when it is not protected, its value.
@@ -300,8 +301,9 @@ func (w *walker[E]) visit(e E, n info, depth, parent int) error {
 			w.t.release(e)
 		}
 	}()
-	if len(w.out) >= w.maxNodes || depth >= w.maxDepth || w.visits >= w.maxVisits {
-		return nil
+	limited := len(w.out) >= w.maxNodes || depth >= w.maxDepth || w.visits >= w.maxVisits
+	if limited && w.truncated {
+		return nil // nothing left to learn from the children
 	}
 	if err := w.stop(); err != nil {
 		return err
@@ -310,12 +312,20 @@ func (w *walker[E]) visit(e E, n info, depth, parent int) error {
 	if err != nil {
 		return nil // children that cannot be listed are left out; the rest of the tree stays
 	}
+	if limited {
+		if ok {
+			w.truncated = true
+			w.t.release(child)
+		}
+		return nil
+	}
 	for i := 0; ok; i++ {
 		if err := w.stop(); err != nil {
 			w.t.release(child)
 			return err
 		}
 		if i >= maxChildren || len(w.out) >= w.maxNodes || w.visits >= w.maxVisits {
+			w.truncated = true
 			w.t.release(child)
 			return nil
 		}
