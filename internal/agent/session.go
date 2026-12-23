@@ -35,6 +35,8 @@ var (
 	errSendCancelled    = errors.New("the message was cancelled while it was being sent")
 	errNotReaped        = errors.New("Claude did not exit after being killed")
 	errWriteTimeout     = errors.New("Claude stopped reading its input and was ended")
+	// It never names the tool: that text is Claude's.
+	errClaudeForbiddenTool = fmt.Errorf("Claude tried to use a tool outside the allowlist: %w", ErrForbiddenTool)
 )
 
 // inbound is one decoded stream message handed from the reader to the running Turn, tagged with
@@ -103,6 +105,7 @@ type Session struct {
 
 const (
 	modelNotFoundMarker = "model_not_found"
+	lostImagePrefix     = "API Error: an image in the conversation could not be processed"
 	modelIssuePrefix    = "There's an issue with the selected model ("
 )
 
@@ -160,6 +163,24 @@ func (e *closedError) Unwrap() []error {
 		return []error{ErrClosed}
 	}
 	return []error{ErrClosed, e.cause}
+}
+
+// CloseCause is why the agent process ended, for the user, or "" when unknown. It leaves out the
+// process's own diagnostics.
+func CloseCause(err error) string {
+	var claude *closedError
+	var rpc *rpcClosedError
+	var cause error
+	switch {
+	case errors.As(err, &claude):
+		cause = claude.cause
+	case errors.As(err, &rpc):
+		cause = rpc.cause
+	}
+	if cause == nil {
+		return ""
+	}
+	return clip(sanitizeDiag(cause.Error()), 200)
 }
 
 // New starts a process without waiting for initialization or sending a paid model request. ctx
@@ -644,7 +665,7 @@ func (s *Session) handleTurnMessage(line []byte, typ string) error {
 			return errors.New("Claude started nested agent activity")
 		}
 		if cb := m.Event.ContentBlock; m.Event.Type == "content_block_start" && isToolBlock(cb.Type) && !s.toolSet[cb.Name] {
-			return fmt.Errorf("Claude tried to use a tool outside the allowlist: %q", clip(cb.Name, 60))
+			return errClaudeForbiddenTool
 		}
 		msg.stream = &m
 	case "assistant":
@@ -657,7 +678,7 @@ func (s *Session) handleTurnMessage(line []byte, typ string) error {
 		}
 		for _, b := range m.Message.Content {
 			if isToolBlock(b.Type) && !s.toolSet[b.Name] {
-				return fmt.Errorf("Claude tried to use a tool outside the allowlist: %q", clip(b.Name, 60))
+				return errClaudeForbiddenTool
 			}
 		}
 		msg.assistant = &m
@@ -927,7 +948,16 @@ func (s *Session) runTurn(ctx context.Context, gen uint64, fn func(Event)) (Resu
 		return res, nil
 	}
 	killed := func() (Result, error) {
-		if err := s.waitReaped(); err != nil {
+		reapErr := s.waitReaped()
+		s.mu.Lock()
+		forbidden := errors.Is(s.failErr, ErrForbiddenTool)
+		s.mu.Unlock()
+		if forbidden {
+			// Reported even when the turn is being cancelled: a paused turn must not resume.
+			fn(ForbiddenTool{})
+			return Result{Cancelled: cancelled}, errors.Join(s.closedErr(), reapErr)
+		}
+		if err := reapErr; err != nil {
 			return Result{Cancelled: cancelled}, &closedError{cause: err, diag: s.diag.Text(s.secrets...)}
 		}
 		if cancelled {
@@ -965,6 +995,11 @@ func (s *Session) runTurn(ctx context.Context, gen uint64, fn func(Event)) (Resu
 				if b.Type == "text" {
 					sb.WriteString(b.Text)
 				}
+			}
+			if strings.HasPrefix(sb.String(), lostImagePrefix) {
+				// Claude Code's own remark about a picture the API refused, not a reply.
+				emit(ImageLost{})
+				break
 			}
 			for _, ev := range rec.assistant(m.assistant.Message.ID, sb.String()) {
 				sawText = true

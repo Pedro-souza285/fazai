@@ -31,7 +31,7 @@ func TestLaunchApp(t *testing.T) {
 		t.Fatalf("%d calls", len(calls))
 	}
 	wantArgv(t, calls[0], "gtk-launch", "org.mozilla.firefox")
-	if !calls[0].Detached || calls[0].ReapGroup || calls[0].Dir != "/work" {
+	if calls[0].Lifetime != Detached || calls[0].Dir != "/work" {
 		t.Fatalf("cmd %+v", calls[0])
 	}
 	if resText(t, res) != "Launched org.mozilla.firefox." {
@@ -158,7 +158,7 @@ func TestOpenURL(t *testing.T) {
 			t.Fatalf("%q: %d calls", u, len(calls))
 		}
 		wantArgv(t, calls[0], "xdg-open", want)
-		if !calls[0].Detached || calls[0].ReapGroup {
+		if calls[0].Lifetime != Detached {
 			t.Fatalf("%q: cmd %+v", u, calls[0])
 		}
 	}

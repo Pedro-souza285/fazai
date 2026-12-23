@@ -147,7 +147,7 @@ func TestCheckCodexVersionDiscardsOutputAfterParsing(t *testing.T) {
 		if !reflect.DeepEqual(c.Argv, wantArgv) {
 			t.Fatalf("argv = %v, want %v", c.Argv, wantArgv)
 		}
-		if !reflect.DeepEqual(c.Env, spec.env) || c.Dir != spec.cwd || !c.ReapGroup || c.MaxOutput <= 0 {
+		if !reflect.DeepEqual(c.Env, spec.env) || c.Dir != spec.cwd || c.Lifetime != tools.ReapGroup || c.MaxOutput <= 0 {
 			t.Fatalf("command does not use the exact isolated launch: %+v", c)
 		}
 		return tools.CmdResult{Stdout: stdout, Stderr: stderr}, nil

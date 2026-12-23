@@ -537,10 +537,9 @@ func TestAllowNeedsTheExactTextShown(t *testing.T) {
 }
 
 func TestAResolvedOrExpiredPendingTakesNoAnswer(t *testing.T) {
-	yes := true
 	for name, change := range map[string]func(*core.Approval){
-		"resolved":       func(a *core.Approval) { a.Allowed = &yes },
-		"expired":        func(a *core.Approval) { a.Expired = true },
+		"resolved":       func(a *core.Approval) { a.Outcome = core.ApprovalAllowed },
+		"expired":        func(a *core.Approval) { a.Outcome = core.ApprovalExpired },
 		"past its limit": func(a *core.Approval) { a.Expires = loopExpiry.AddDate(-1, 0, 0) },
 	} {
 		t.Run(name, func(t *testing.T) {

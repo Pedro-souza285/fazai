@@ -17,8 +17,6 @@ const toolPrefix = "mcp__fazai__"
 
 const mcpServerName = "fazai"
 
-var validEfforts = map[string]bool{"low": true, "medium": true, "high": true, "xhigh": true, "max": true}
-
 // validate rejects option values that could change the shape of the command line.
 func (o *Options) validate() error {
 	if o.Socket == "" {
@@ -30,7 +28,7 @@ func (o *Options) validate() error {
 	if o.Model != "" && !validToken(o.Model) {
 		return fmt.Errorf("agent: invalid model %q", o.Model)
 	}
-	if o.Effort != "" && !validEfforts[o.Effort] {
+	if !o.Effort.Valid() {
 		return fmt.Errorf("agent: invalid effort %q", o.Effort)
 	}
 	return nil
@@ -116,7 +114,7 @@ func buildArgs(o Options, mcpJSON string) []string {
 		args = append(args, "--model", o.Model)
 	}
 	if o.Effort != "" {
-		args = append(args, "--effort", o.Effort)
+		args = append(args, "--effort", string(o.Effort))
 	}
 	return args
 }

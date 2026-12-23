@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"time"
 )
 
@@ -20,9 +21,6 @@ func (execRunner) Run(ctx context.Context, c Cmd) (CmdResult, error) {
 	if len(c.Argv) == 0 {
 		return CmdResult{}, errors.New("empty command")
 	}
-	if c.Detached && c.ReapGroup {
-		return CmdResult{}, errors.New("a detached command cannot also reap its group")
-	}
 	if err := ctx.Err(); err != nil {
 		return CmdResult{}, err
 	}
@@ -35,6 +33,15 @@ type limitBuffer struct {
 	buf     bytes.Buffer
 	max     int
 	dropped int64
+	cut     bool // reading ended before the end of the output
+}
+
+// ReadFrom is what os/exec copies a command's pipe with. It notes a read that failed, which is
+// how a pipe closed after drainDelay ends: Wait reports that itself only for exit code 0.
+func (l *limitBuffer) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(struct{ io.Writer }{l}, r)
+	l.cut = l.cut || err != nil
+	return n, err
 }
 
 func (l *limitBuffer) Write(p []byte) (int, error) {

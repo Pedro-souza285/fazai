@@ -980,7 +980,7 @@ func newLiveAgentsHarness(t *testing.T, env liveAgentsEnv, kind core.AgentKind, 
 	settings := core.DefaultSettings()
 	settings.Agent = kind
 	settings.Model = os.Getenv("FAZAI_LIVE_AGENT_MODEL")
-	settings.Effort = os.Getenv("FAZAI_LIVE_AGENT_EFFORT")
+	settings.Effort = core.Effort(os.Getenv("FAZAI_LIVE_AGENT_EFFORT"))
 
 	store, err := config.New(config.Dirs{
 		Config: filepath.Join(env.Work, "config"),
@@ -1459,12 +1459,10 @@ type liveDiagStep struct {
 }
 
 type liveDiagApproval struct {
-	stepID     string
-	requested  bool
-	resolved   bool
-	allowedSet bool
-	allowed    bool
-	expired    bool
+	stepID    string
+	requested bool
+	resolved  bool
+	outcome   core.ApprovalOutcome
 }
 
 type liveDiagData struct {
@@ -1534,11 +1532,7 @@ func collectLiveDiagnostic(evs []core.Event) liveDiagData {
 				continue
 			}
 			approval.resolved = true
-			approval.expired = ev.Approval.Expired
-			if ev.Approval.Allowed != nil {
-				approval.allowedSet = true
-				approval.allowed = *ev.Approval.Allowed
-			}
+			approval.outcome = ev.Approval.Outcome
 		}
 	}
 	return data
@@ -1748,13 +1742,12 @@ func liveDiagApprovalOutcome(approval liveDiagApproval) string {
 		}
 		return "outcome absent"
 	}
-	if !approval.allowedSet {
+	switch approval.outcome {
+	case core.ApprovalPending:
 		return "resolution unknown"
-	}
-	if approval.allowed {
+	case core.ApprovalAllowed:
 		return "allowed"
-	}
-	if approval.expired {
+	case core.ApprovalExpired:
 		return "refused: expired"
 	}
 	return "refused"
@@ -1851,7 +1844,7 @@ func liveApprovalRefusal(a core.Approval, at time.Time) string {
 		return "the request has no valid approval id"
 	case a.StepID == "":
 		return "the request has no valid step id"
-	case a.Allowed != nil || a.Expired:
+	case a.Outcome != core.ApprovalPending:
 		return "the request is already resolved"
 	case a.Title != liveApprovalConsequentialTitle:
 		return "the request is not the controller's consequential approval title"
@@ -1971,7 +1964,7 @@ func liveApprovalProof(evs []core.Event, ap *liveApprover) (string, error) {
 	if resolution.index <= request.index {
 		return "", errors.New("the approval was resolved before it was requested")
 	}
-	if resolution.a.Allowed == nil || !*resolution.a.Allowed || resolution.a.Expired {
+	if resolution.a.Outcome != core.ApprovalAllowed {
 		return "", errors.New("the answered approval did not resolve as allowed and unexpired")
 	}
 	started, _, err := liveApprovedStepEvents(evs, record.stepID)
@@ -3292,13 +3285,12 @@ func TestLivePositiveFailureDiagnosticActualNoClickPath(t *testing.T) {
 }
 
 func TestLivePositiveDiagnosticRefusalOmitsApprovalArguments(t *testing.T) {
-	no := false
 	requested := core.Approval{
 		ID: "approval-id-marker-do-not-print", StepID: "step-1-2",
 		Title: "permission-title-marker-do-not-print", Detail: "approval-argument-marker-do-not-print", Risk: "risk-marker-do-not-print",
 	}
 	resolved := requested
-	resolved.Allowed = &no
+	resolved.Outcome = core.ApprovalDenied
 	evs := []core.Event{
 		{Kind: core.EvApprovalRequested, Approval: &requested},
 		{Kind: core.EvApprovalResolved, Approval: &resolved},
@@ -3865,10 +3857,9 @@ func liveTestApprovalEvent(kind core.EventKind, a core.Approval) core.Event {
 	return core.Event{Kind: kind, Approval: &cpy}
 }
 
-func liveResolvedTestApproval(a core.Approval, allowed, expired bool) core.Approval {
+func liveResolvedTestApproval(a core.Approval, outcome core.ApprovalOutcome) core.Approval {
 	resolved := a
-	resolved.Allowed = &allowed
-	resolved.Expired = expired
+	resolved.Outcome = outcome
 	return resolved
 }
 
@@ -3881,7 +3872,7 @@ func liveAnsweredApprover(a core.Approval) *liveApprover {
 func liveApprovedClickEvents(a core.Approval) []core.Event {
 	return []core.Event{
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalAllowed)),
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
 		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""),
 		{Kind: core.EvState, State: core.StateDone},
@@ -3927,7 +3918,6 @@ func TestLiveApprovalRefusal(t *testing.T) {
 	if got := liveApprovalRefusal(valid, future); got != "" {
 		t.Fatalf("valid request refused: %s", got)
 	}
-	yes := true
 	tests := []struct {
 		name   string
 		mutate func(*core.Approval)
@@ -3936,8 +3926,8 @@ func TestLiveApprovalRefusal(t *testing.T) {
 		{"empty approval id", func(a *core.Approval) { a.ID = "" }, future},
 		{"overlong approval id", func(a *core.Approval) { a.ID = strings.Repeat("a", liveMaxIDLen+1) }, future},
 		{"empty step id", func(a *core.Approval) { a.StepID = "" }, future},
-		{"already allowed", func(a *core.Approval) { a.Allowed = &yes }, future},
-		{"already expired flag", func(a *core.Approval) { a.Expired = true }, future},
+		{"already allowed", func(a *core.Approval) { a.Outcome = core.ApprovalAllowed }, future},
+		{"already expired flag", func(a *core.Approval) { a.Outcome = core.ApprovalExpired }, future},
 		{"run-command title", func(a *core.Approval) { a.Title = "Run this command?" }, future},
 		{"mutating title", func(a *core.Approval) { a.Title = "Allow this step?" }, future},
 		{"model-written title", func(a *core.Approval) { a.Title = "harmless preview" }, future},
@@ -4015,14 +4005,13 @@ func TestLiveApproverAnswersExactlyOneValidClick(t *testing.T) {
 }
 
 func TestLiveApproverFailClosedMatrix(t *testing.T) {
-	yes := true
 	tests := []struct {
 		name   string
 		mutate func(*core.Approval)
 		nilApr bool
 	}{
 		{"nil approval", nil, true},
-		{"already resolved", func(a *core.Approval) { a.Allowed = &yes }, false},
+		{"already resolved", func(a *core.Approval) { a.Outcome = core.ApprovalAllowed }, false},
 		{"run command title", func(a *core.Approval) { a.Title = "Run this command?" }, false},
 		{"no click effect", func(a *core.Approval) { a.Detail = "type \"x\"" }, false},
 		{"already expired", func(a *core.Approval) { a.Expires = time.Now().Add(-time.Second) }, false},
@@ -4072,9 +4061,9 @@ func TestLiveApprovalProofMatrix(t *testing.T) {
 
 	deniedEvents := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, false, false)))
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalDenied)))
 
-	expiredResolved := liveResolvedTestApproval(a, true, true)
+	expiredResolved := liveResolvedTestApproval(a, core.ApprovalExpired)
 	expiredEvents := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
 		liveTestApprovalEvent(core.EvApprovalResolved, expiredResolved),
@@ -4095,7 +4084,7 @@ func TestLiveApprovalProofMatrix(t *testing.T) {
 		o := a
 		o.ID = "ap-other"
 		return o
-	}(), true, false))
+	}(), core.ApprovalAllowed))
 	mismatchedResolution := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a), otherID,
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
@@ -4103,19 +4092,19 @@ func TestLiveApprovalProofMatrix(t *testing.T) {
 
 	wrongTool := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalAllowed)),
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "move", core.StepRunning, ""),
 		liveDiagStepEvent(core.EvStepFinished, a.StepID, "move", core.StepOK, ""))
 
 	failedClick := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalAllowed)),
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
 		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepFailed, "Cancelled"))
 
 	noFinish := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalAllowed)),
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""))
 
 	twoRequests := append(append([]core.Event(nil),
@@ -4127,7 +4116,7 @@ func TestLiveApprovalProofMatrix(t *testing.T) {
 	spoofed.Detail = "move to logical (1, 1) on eDP-1 — left click at logical (120, 80) on eDP-1"
 	spoofedEvents := append([]core.Event(nil),
 		liveTestApprovalEvent(core.EvApprovalRequested, spoofed),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, true, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalAllowed)),
 		liveDiagStepEvent(core.EvStepStarted, a.StepID, "click", core.StepRunning, ""),
 		liveDiagStepEvent(core.EvStepFinished, a.StepID, "click", core.StepOK, ""))
 
@@ -4193,7 +4182,7 @@ func TestLiveNoApprovalProof(t *testing.T) {
 	a := liveValidTestApproval()
 	for _, ev := range []core.Event{
 		liveTestApprovalEvent(core.EvApprovalRequested, a),
-		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, false, false)),
+		liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(a, core.ApprovalDenied)),
 	} {
 		if err := liveNoApprovalProof([]core.Event{ev}); err == nil {
 			t.Fatalf("%s was accepted in a turn the harness never approves", ev.Kind)
@@ -4282,7 +4271,7 @@ func TestLiveApprovalHandlerErrorEndsWait(t *testing.T) {
 	bad.Title = "Run this command?"
 
 	ch <- liveTestApprovalEvent(core.EvApprovalRequested, bad)
-	ch <- liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(bad, false, false))
+	ch <- liveTestApprovalEvent(core.EvApprovalResolved, liveResolvedTestApproval(bad, core.ApprovalDenied))
 
 	_, err := c.awaitTerminal(time.Second)
 	if err == nil || !strings.Contains(err.Error(), "approval responder") {

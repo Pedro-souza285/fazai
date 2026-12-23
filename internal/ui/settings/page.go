@@ -220,7 +220,7 @@ func (p *Page) buildAgent() *gtk.Box {
 	})
 	p.picker = newModelPicker(p)
 	p.effort = p.newChoice(copybook.SettingsEffort, copybook.SettingsEffortHint, EffortOptions(),
-		func(f *Form, v string) { f.Effort = v })
+		func(f *Form, v string) { f.Effort = core.Effort(v) })
 
 	g := gtk.NewBox(gtk.OrientationVertical, style.LabelGap)
 	g.Append(newLabel(copybook.Text(copybook.SettingsGroupAgent), style.ClassTitle))
@@ -265,7 +265,7 @@ func (p *Page) buildScreen() *gtk.Box {
 	p.overlay = p.newSwitch(copybook.SettingsOverlay, copybook.SettingsOverlayHint,
 		func(f *Form, on bool) { f.ShowOverlay = on })
 	p.edge = p.newChoice(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, EdgeOptions(),
-		func(f *Form, v string) { f.HUDEdge = v })
+		func(f *Form, v string) { f.HUDEdge = core.HUDEdge(v) })
 	return group(copybook.SettingsGroupScreen,
 		inlineRow(copybook.SettingsOverlay, copybook.SettingsOverlayHint, p.overlay),
 		inlineRow(copybook.SettingsHUDEdge, copybook.SettingsHUDEdgeHint, p.edge.box))
@@ -477,9 +477,9 @@ func (p *Page) load() {
 		p.agent.set(string(agent))
 		setText(p.picker.search, p.st.catalogView(agent).Query)
 	}
-	p.effort.set(f.Effort)
+	p.effort.set(string(f.Effort))
 	p.approvals.set(string(f.Approvals))
-	p.edge.set(f.HUDEdge)
+	p.edge.set(string(f.HUDEdge))
 	p.takeover.SetActive(f.NeedTakeover)
 	p.overlay.SetActive(f.ShowOverlay)
 }

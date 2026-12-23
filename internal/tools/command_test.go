@@ -163,7 +163,7 @@ func TestRunCommandExactArgvAndEnv(t *testing.T) {
 		t.Fatalf("%d calls", len(calls))
 	}
 	wantArgv(t, calls[0], wantShellArgv(t, cmd)...)
-	if calls[0].Dir != testWorkDir || calls[0].MaxOutput != 32<<10 || !calls[0].ReapGroup || calls[0].Detached || calls[0].Stdin != nil {
+	if calls[0].Dir != testWorkDir || calls[0].MaxOutput != 32<<10 || calls[0].Lifetime != ReapGroup || calls[0].Stdin != nil {
 		t.Fatalf("cmd %+v", calls[0])
 	}
 	if strings.Join(calls[0].Env, ",") != "PATH=/bin,HOME=/home/u" {
