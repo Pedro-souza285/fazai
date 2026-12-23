@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func serverPort(t *testing.T, srv *httptest.Server) int {
@@ -719,7 +721,7 @@ func TestFullLifecyclePartialsLevelsHeartbeatFinish(t *testing.T) {
 			flusher := w.(http.Flusher)
 			_, _ = io.WriteString(w, "data: {\"rmsDb\":-24.5,\"peakDb\":-12.0}\n\n")
 			flusher.Flush()
-			_, _ = io.WriteString(w, "data: {\"rmsDb\":-18.25,\"peakDb\":-6.5}\n\n")
+			_, _ = io.WriteString(w, "data: {\"rmsDb\":-18.25,\"peakDb\":-6.5}\n\ndata: {\"rmsDb\":null}\n\n")
 			flusher.Flush()
 			<-r.Context().Done()
 
@@ -858,7 +860,7 @@ func TestFullLifecyclePartialsLevelsHeartbeatFinish(t *testing.T) {
 	lvMu.Lock()
 	levelsCopy := append([]Level(nil), levels...)
 	lvMu.Unlock()
-	if len(levelsCopy) != 2 || levelsCopy[0].RMSDB != -24.5 || levelsCopy[0].PeakDB != -12.0 || levelsCopy[1].RMSDB != -18.25 || levelsCopy[1].PeakDB != -6.5 {
+	if len(levelsCopy) != 3 || !math.IsInf(levelsCopy[2].RMSDB, -1) || levelsCopy[0].RMSDB != -24.5 || levelsCopy[0].PeakDB != -12.0 || levelsCopy[1].RMSDB != -18.25 || levelsCopy[1].PeakDB != -6.5 {
 		t.Fatalf("unexpected levels: %+v", levelsCopy)
 	}
 }
@@ -1749,5 +1751,40 @@ func TestLifecycleCancelStopsBackgroundAndPermitsIndependentCleanup(t *testing.T
 
 	if cancelCalls.Load() != 1 || finishCalls.Load() != 0 {
 		t.Fatalf("expected 1 cancel and 0 finish requests, got cancel=%d finish=%d", cancelCalls.Load(), finishCalls.Load())
+	}
+}
+
+// Hex may record from the moment it reads the request, so a cancel that lands while its answer is
+// on the way still releases the lease.
+func TestCancelBeforeStartAnswersStillReleasesTheLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	released := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dictations":
+			cancel()
+			time.Sleep(50 * time.Millisecond)
+			_, _ = io.WriteString(w, `{"id":"late-1","ownerToken":"own-late","sampleRate":16000}`)
+		case "/dictations/late-1/cancel":
+			released <- struct{}{}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	c := New(Options{DiscoveryPath: writeServerDiscovery(t, t.TempDir(), srv, "tok"), DisableAutoStart: true})
+	if d, err := c.Start(ctx, ""); !errors.Is(err, context.Canceled) || d != nil {
+		t.Fatalf("Start = %v, %v; want context.Canceled", d, err)
+	}
+	select {
+	case <-released:
+	default:
+		t.Fatal("Hex was left recording")
+	}
+}
+
+func TestSanitizeDetailCutsBetweenCharacters(t *testing.T) {
+	got := sanitizeDetail(strings.Repeat("a", maxErrorDetailLen-1) + "éé")
+	if !utf8.ValidString(got) || got != strings.Repeat("a", maxErrorDetailLen-1)+"…" {
+		t.Fatalf("detail %q", got)
 	}
 }

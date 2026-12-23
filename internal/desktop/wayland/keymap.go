@@ -205,7 +205,8 @@ func textKeysymName(r rune) string {
 	case '\t':
 		return "Tab"
 	}
-	if !unicode.IsPrint(r) {
+	// IsPrint takes no space but U+0020; the others (no-break, thin, ideographic) have keysyms too.
+	if !unicode.IsPrint(r) && !unicode.Is(unicode.Zs, r) {
 		return ""
 	}
 	// xkbcommon resolves Uxxxx names to the Latin-1 keysym below 0x100 and to 0x1000000+cp above.
