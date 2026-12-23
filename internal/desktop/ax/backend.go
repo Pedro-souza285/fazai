@@ -69,6 +69,11 @@ func (f *Focuser) Focus(ctx context.Context, w Window, confirm func() (bool, err
 	return f.f.Focus(ctx, w, confirm)
 }
 
+// Lists tells which of an application's windows Accessibility lists too. See focuser.Lists.
+func (f *Focuser) Lists(ctx context.Context, ws []Window) ([]bool, error) {
+	return f.f.Lists(ctx, ws)
+}
+
 // Trusted reports whether macOS lets fazai use Accessibility. It never prompts.
 func Trusted() bool { return native{}.trusted() }
 
