@@ -95,7 +95,7 @@ const (
 type modelFallbackState struct {
 	kind      core.AgentKind
 	requested string
-	effort    string
+	effort    core.Effort
 }
 
 // fallbackRetry pins the selection and original failure of the single fallback attempt. The
@@ -121,7 +121,7 @@ type session struct {
 	kind             core.AgentKind // normalized; empty settings and "claude" share a process
 	requested        string         // the model in settings when the process was started
 	model            string         // the effective model passed to the CLI after any verified fallback
-	effort           string
+	effort           core.Effort
 	selectionGen     uint64 // selectionGen when this session was acquired for the original attempt
 	turns            int
 	fallbackNotice   bool                // an adapter already reported its native fallback for this process
@@ -227,16 +227,14 @@ func (c *Controller) denyPendingLocked(withStep bool) {
 		return
 	}
 	c.pending = nil
-	aw.resolved = true
+	aw.a.Outcome = core.ApprovalDenied
 	close(aw.decided)
-	a := aw.a
-	no := false
-	a.Allowed = &no
-	c.emitLocked(core.Event{Kind: core.EvApprovalResolved, Approval: &a})
+	c.emitLocked(core.Event{Kind: core.EvApprovalResolved, Approval: copyApproval(&aw.a)})
 	if withStep {
 		st := aw.step
 		st.Status = core.StepDenied
-		st.End = c.now()
+		st.Start = c.now() // it never ran: it starts and ends here
+		st.End = st.Start
 		st.Error = "The task ended first"
 		c.addMessageLocked(core.Message{Role: core.RoleStep, Step: &st})
 		c.emitLocked(core.Event{Kind: core.EvStepFinished, Step: copyStep(&st)})
@@ -741,6 +739,8 @@ func (c *Controller) onAgentEvent(tr *turn, sub *subturn, s *session, ev agent.E
 		c.forbiddenToolLocked(tr, s)
 	case agent.ToolUse:
 		tr.agentTool = true
+	case agent.ImageLost:
+		c.noticeLocked(agentDisplayName(s.kind) + " couldn't read a screenshot and goes on without it")
 	case agent.ModelFallback:
 		requested := e.Requested
 		if requested == "" {
@@ -879,6 +879,9 @@ func agentErrText(kind core.AgentKind, err error) string {
 		}
 		return name + " failed: " + te.Message
 	case errors.Is(err, agent.ErrClosed):
+		if cause := agent.CloseCause(err); cause != "" {
+			return name + " stopped unexpectedly: " + cause
+		}
 		return name + " stopped unexpectedly"
 	}
 	return name + " failed: " + err.Error()

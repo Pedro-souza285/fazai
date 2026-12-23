@@ -338,10 +338,9 @@ func TestLiveNiriPassThrough(t *testing.T) {
 		t.Fatalf("the Deny click reached the receiving button under the HUD: clicks = %d, want 2", n)
 	}
 
-	denied := false
 	ctl.Publish(core.Event{
 		Kind: core.EvApprovalResolved, Conversation: "ptr-1", Turn: 1,
-		Approval: &core.Approval{ID: "ptr-ap-1", Allowed: &denied},
+		Approval: &core.Approval{ID: "ptr-ap-1", Outcome: core.ApprovalDenied},
 	})
 	if !ptrUntil(ptrBudget, func() bool {
 		c, err := shot()

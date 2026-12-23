@@ -42,6 +42,7 @@ func TestFakeVoiceTurnAllow(t *testing.T) {
 	}
 	controller.StopListening()
 	driveFake(t, model, events, func(view hudmodel.View) bool { return view.HasApproval })
+	clock.Advance(time.Second)
 	if !model.HandleKey(hudmodel.KeyPress{Key: hudmodel.KeyEnter}) || !model.View().Approval.Answered {
 		t.Fatal("approval Enter did not answer")
 	}
@@ -176,8 +177,7 @@ func TestFakeCancellationWithoutApprovalResolution(t *testing.T) {
 	if view.HasApproval || !view.HasUsage || !view.Usage.Cancelled {
 		t.Fatalf("cancelled view = %#v", view)
 	}
-	allowed := true
-	model.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: view.Conversation, Turn: view.Turn, Approval: &core.Approval{ID: approvalID, Allowed: &allowed}})
+	model.Apply(core.Event{Kind: core.EvApprovalResolved, Conversation: view.Conversation, Turn: view.Turn, Approval: &core.Approval{ID: approvalID, Outcome: core.ApprovalAllowed}})
 	model.Apply(core.Event{Kind: core.EvApprovalRequested, Conversation: view.Conversation, Turn: view.Turn, Approval: &core.Approval{ID: approvalID}})
 	if model.View().HasApproval || model.View().Visible {
 		t.Fatal("stale approval reopened cancelled HUD")

@@ -60,7 +60,8 @@ func prepareBrowserCall(r *Registry, bridge *browser.Bridge, req browserRequest,
 		if err != nil {
 			return mcp.CallResult{}, browserToolError(req.name, err)
 		}
-		if err := verifyBrowserCall(ctx, r, bridge, req.name, gen, connection); err != nil {
+		verify := func() error { return verifyBrowserReply(ctx, r, bridge, req, gen, connection) }
+		if err := verify(); err != nil {
 			return mcp.CallResult{}, err
 		}
 		if convert != nil {
@@ -68,7 +69,7 @@ func prepareBrowserCall(r *Registry, bridge *browser.Bridge, req browserRequest,
 			if err != nil {
 				return mcp.CallResult{}, browserToolError(req.name, err)
 			}
-			if err := verifyBrowserCall(ctx, r, bridge, req.name, gen, connection); err != nil {
+			if err := verify(); err != nil {
 				return mcp.CallResult{}, err
 			}
 			return out, nil
@@ -77,11 +78,27 @@ func prepareBrowserCall(r *Registry, bridge *browser.Bridge, req browserRequest,
 		if err != nil {
 			return mcp.CallResult{}, err
 		}
-		if err := verifyBrowserCall(ctx, r, bridge, req.name, gen, connection); err != nil {
+		if err := verify(); err != nil {
 			return mcp.CallResult{}, err
 		}
 		return out, nil
 	}}, nil
+}
+
+// verifyBrowserReply checks that a reply still belongs to this conversation. A read must also come
+// from the current connection; an action that was carried out reports its result even when the
+// connection went right after it, or the model would do it again.
+func verifyBrowserReply(ctx context.Context, r *Registry, bridge *browser.Bridge, req browserRequest, gen uint64, connection string) error {
+	if !browser.Mutates(req.method) {
+		return verifyBrowserCall(ctx, r, bridge, req.name, gen, connection)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.generation() != gen {
+		return fmt.Errorf("tools: %s: conversation reset since this call was prepared; prepare again", req.name)
+	}
+	return nil
 }
 
 func verifyBrowserCall(ctx context.Context, r *Registry, bridge *browser.Bridge, name string, gen uint64, connection string) error {

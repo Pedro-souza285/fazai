@@ -5,6 +5,7 @@ package atspi
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,6 +161,7 @@ func truncate(s string, limit int) string {
 // that would exceed it, so a hostile or enormous tree costs bounded time and memory.
 type walker struct {
 	tr          Transport
+	truncated   bool // a limit left something out
 	maxNodes    int
 	maxDepth    int
 	maxChildren int
@@ -188,6 +190,10 @@ func (w *walker) fetch(ctx context.Context, o Object, isRoot bool) nodeInfo {
 		if isFatal(err) {
 			info.err = err
 			info.skip = true
+			return true
+		}
+		if errors.Is(err, errSlowElement) {
+			info.skip = true // every further call would wait as long
 			return true
 		}
 		return false
@@ -402,8 +408,15 @@ func (w *walker) visit(ctx context.Context, n *nodeInfo, depth, parent int) erro
 			focusable: n.ifaces[ifComponent] && n.st.has(stFocusable),
 		})
 	}
-	if len(w.out) >= w.maxNodes || depth >= w.maxDepth || n.childCount <= 0 || w.visits >= w.maxVisits {
+	if n.childCount <= 0 {
 		return nil
+	}
+	if len(w.out) >= w.maxNodes || depth >= w.maxDepth || w.visits >= w.maxVisits {
+		w.truncated = true
+		return nil
+	}
+	if n.childCount > w.maxChildren {
+		w.truncated = true
 	}
 
 	kids, err := w.children(ctx, n.obj, n.childCount, w.maxChildren, false)
@@ -412,8 +425,12 @@ func (w *walker) visit(ctx context.Context, n *nodeInfo, depth, parent int) erro
 	}
 	fresh := kids[:0]
 	for _, k := range kids {
-		if w.seen[k] || w.visits+len(fresh) >= w.maxVisits {
+		if w.seen[k] {
 			continue
+		}
+		if w.visits+len(fresh) >= w.maxVisits {
+			w.truncated = true
+			break
 		}
 		w.seen[k] = true
 		fresh = append(fresh, k)
@@ -445,11 +462,12 @@ func (w *walker) visit(ctx context.Context, n *nodeInfo, depth, parent int) erro
 		if infos[i].skip {
 			continue
 		}
+		if len(w.out) >= w.maxNodes {
+			w.truncated = true
+			return nil
+		}
 		if err := w.visit(ctx, &infos[i], depth+1, ref); err != nil {
 			return err
-		}
-		if len(w.out) >= w.maxNodes {
-			return nil
 		}
 	}
 	return nil

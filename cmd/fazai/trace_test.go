@@ -259,7 +259,6 @@ func TestTraceRecordsScriptedTurn(t *testing.T) {
 const traceSecret = "SECRET path /home/u/.ssh"
 
 func TestTraceOfKeepsOnlyAllowlistedFields(t *testing.T) {
-	allowed := true
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	step := &core.Step{ID: "toolu_01", Tool: "click", Title: traceSecret, Detail: traceSecret, Status: core.StepFailed,
 		Error: traceSecret, Start: now, End: now.Add(1500 * time.Millisecond)}
@@ -270,7 +269,7 @@ func TestTraceOfKeepsOnlyAllowlistedFields(t *testing.T) {
 		{Kind: core.EvStepStarted, Step: step},
 		{Kind: core.EvStepFinished, Step: step},
 		{Kind: core.EvApprovalRequested, Approval: &core.Approval{ID: "ap-1", StepID: "toolu_01", Title: traceSecret, Detail: traceSecret, Risk: traceSecret, Expires: now}},
-		{Kind: core.EvApprovalResolved, Approval: &core.Approval{ID: "ap-1", Title: traceSecret, Detail: traceSecret, Risk: traceSecret, Allowed: &allowed}},
+		{Kind: core.EvApprovalResolved, Approval: &core.Approval{ID: "ap-1", Title: traceSecret, Detail: traceSecret, Risk: traceSecret, Outcome: core.ApprovalAllowed}},
 		{Kind: core.EvNotice, Text: traceSecret},
 		{Kind: core.EvError, Text: traceSecret},
 		{Kind: core.EvTurnDone, Usage: &core.Usage{Duration: 2 * time.Second, Steps: 3, Model: traceSecret}},

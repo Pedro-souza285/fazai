@@ -295,23 +295,36 @@ func (r *Runner) Run(ctx context.Context, emit func(Event), report func(Health))
 		return st
 	}
 
+	// fault says what st lacks, or "". One missing class doesn't end the run: the devices that can
+	// be read still report Escape and takeovers, while health stays not OK.
+	healthy := false
+	fault := func(st Health, denied []string) string {
+		switch {
+		case st.Keyboard && st.Pointer:
+			healthy = true
+			return ""
+		case len(denied) > 0:
+			return "takeover: permission denied reading /dev/input (add your user to the 'input' group and log in again)"
+		case healthy:
+			return "takeover: keyboard or pointing device disappeared"
+		}
+		return "takeover: no readable keyboard and pointing device"
+	}
+
 	denied, err := scan()
 	if err != nil {
 		report(Health{Fault: "takeover: cannot list input devices"})
 		return fmt.Errorf("takeover: %w", err)
 	}
-	if st := status(); !st.Keyboard || !st.Pointer {
-		reason := "takeover: no readable keyboard and pointing device"
+	st := status()
+	st.Fault = fault(st, denied)
+	report(st)
+	if !st.Keyboard && !st.Pointer {
 		if len(denied) > 0 {
-			reason = "takeover: permission denied reading /dev/input (add your user to the 'input' group and log in again)"
+			return fmt.Errorf("%w: %s", ErrPermission, st.Fault)
 		}
-		report(Health{Alive: true, Keyboard: st.Keyboard, Pointer: st.Pointer, Fault: reason})
-		if len(denied) > 0 {
-			return fmt.Errorf("%w: %s", ErrPermission, reason)
-		}
-		return fmt.Errorf("%w: %s", ErrNoDevices, reason)
+		return fmt.Errorf("%w: %s", ErrNoDevices, st.Fault)
 	}
-	report(status())
 
 	beat := time.NewTicker(linuxHeartbeat)
 	defer beat.Stop()
@@ -329,18 +342,17 @@ func (r *Runner) Run(ctx context.Context, emit func(Event), report func(Health))
 			}
 			mu.Unlock()
 		case <-rescan.C:
-			if _, err := scan(); err != nil {
+			if denied, err = scan(); err != nil {
 				report(Health{Fault: "takeover: input device rescan failed"})
 				return fmt.Errorf("takeover: %w", err)
 			}
 		case <-beat.C:
 			st := status()
-			if !st.Keyboard || !st.Pointer {
-				st.Fault = "takeover: keyboard or pointing device disappeared"
-				report(st)
+			st.Fault = fault(st, denied)
+			report(st)
+			if !st.Keyboard && !st.Pointer {
 				return errors.New(st.Fault)
 			}
-			report(st)
 		}
 	}
 }

@@ -311,6 +311,26 @@ func TestProcInitGateFailsClosed(t *testing.T) {
 	}
 }
 
+func TestLostImageRemarkIsNotTheReply(t *testing.T) {
+	s, _ := startSession(t, "lostimage", nil)
+	evs, _, err := doTurn(t, s, "hi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost, texts := 0, []string{}
+	for _, e := range evs {
+		switch e := e.(type) {
+		case ImageLost:
+			lost++
+		case AssistantText:
+			texts = append(texts, e.Text)
+		}
+	}
+	if lost != 1 || len(texts) != 1 || texts[0] != "Done." {
+		t.Fatalf("lost %d, replies %q", lost, texts)
+	}
+}
+
 func TestProcUnexpectedActivityKills(t *testing.T) {
 	for scenario, want := range map[string]string{
 		"badtool":    "outside the allowlist", // final assistant message
@@ -323,11 +343,20 @@ func TestProcUnexpectedActivityKills(t *testing.T) {
 			if !errors.Is(err, ErrClosed) || !strings.Contains(err.Error(), want) {
 				t.Fatalf("err = %v, want %q", err, want)
 			}
+			forbidden := 0
 			for _, e := range evs {
 				switch e.(type) {
+				case ForbiddenTool:
+					forbidden++
 				case ToolUse, AssistantText:
 					t.Fatalf("%T delivered", e)
 				}
+			}
+			if isTool := scenario != "nested"; errors.Is(err, ErrForbiddenTool) != isTool || (forbidden == 1) != isTool {
+				t.Fatalf("forbidden events %d, err %v", forbidden, err)
+			}
+			if strings.Contains(CloseCause(err), "Bash") || CloseCause(err) == "" {
+				t.Fatalf("cause %q", CloseCause(err))
 			}
 			waitDone(t, s)
 		})

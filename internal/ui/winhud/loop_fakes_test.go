@@ -257,6 +257,7 @@ func newLoopRig(t testing.TB, st core.Status) *loopRig {
 			t.Errorf("window misuse: %v", r.plat.log)
 		}
 	})
+	r.clock.advance(time.Second) // a question on screen from the start is past the allow delay
 	return r
 }
 
