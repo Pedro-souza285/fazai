@@ -119,9 +119,9 @@ func TestMacSettingsSave(t *testing.T) {
 	}
 }
 
-func TestMacSettingsRefuseAnAgent(t *testing.T) {
+func TestMacSettingsThatAreFixed(t *testing.T) {
 	m := newFakeMac()
-	r := startMacRig(t, m, newHUD(m, Options{AgentProblem: func(k core.AgentKind) string {
+	r := startMacRig(t, m, newHUD(m, Options{TakeoverRequired: true, AgentProblem: func(k core.AgentKind) string {
 		if k == core.AgentOpenCode {
 			return "OpenCode can't run here."
 		}
@@ -137,12 +137,16 @@ func TestMacSettingsRefuseAnAgent(t *testing.T) {
 		if s := f.states[int(ctlAgentHint)]; !strings.HasSuffix(s.Text, "OpenCode can't run here.") {
 			t.Errorf("the hint is %q", s.Text)
 		}
+		if s := f.states[int(ctlTakeover)]; !s.On || !s.Disabled || !strings.Contains(f.states[int(ctlTakeoverHint)].Text, "can't be turned off") {
+			t.Errorf("takeover detection shows as %+v", s)
+		}
 		f.ev.Click(int(ctlAgent2), true, r.real())
+		f.ev.Click(int(ctlTakeover), false, r.real())
 	})
 	r.idle()
 	r.main(func() {
 		if f.states[int(ctlAgent2)].On || !f.states[int(ctlSave)].Disabled {
-			t.Error("a refused agent was chosen")
+			t.Error("a control that is turned off changed the draft")
 		}
 	})
 }
@@ -256,6 +260,31 @@ func TestMacPermissionsOnTheUsersClickOnly(t *testing.T) {
 	if a11y.asked.Load() != 0 {
 		t.Error("asked for the wrong permission")
 	}
+}
+
+// The checks may be older than the window, and a permission can be taken away: both must run them
+// again, or the window says that everything works when nothing does.
+func TestMacPermissionChangesRunTheChecks(t *testing.T) {
+	p := newTestPermission()
+	p.granted.Store(true)
+	r, f := newSettingsRig(t, p.as("Accessibility"))
+	checks := func(n int) func() bool {
+		return func() bool {
+			got := 0
+			for _, c := range r.ctl.calls() {
+				if c == "recheck" {
+					got++
+				}
+			}
+			return got == n
+		}
+	}
+	r.until("the checks after the first read", checks(1))
+	r.main(func() { f.ev.Keyed() })
+	r.idle()
+	p.granted.Store(false)
+	r.main(func() { f.ev.Keyed() })
+	r.until("the checks after it was taken away, and none without a change", checks(2))
 }
 
 // Assistive technology uses a control with no click behind it. So could the agent, so that only

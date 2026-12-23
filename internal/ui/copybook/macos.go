@@ -6,6 +6,9 @@ const (
 	// SetupCheckMacA11y is SetupCheckA11y where there is no bus.
 	SetupCheckMacA11y Key = "Accessibility"
 
+	// SettingsTakeoverRequired follows SettingsTakeoverHint.
+	SettingsTakeoverRequired Key = "It can't be turned off on macOS."
+
 	SetupPermissionAllowed   Key = "Allowed"
 	SetupPermissionMissing   Key = "Not allowed yet"
 	SetupPermissionUnchecked Key = SetupMarkUnchecked

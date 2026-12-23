@@ -190,6 +190,10 @@ func (m *macSettings) refresh() {
 		m.states[id] = s
 	}
 	m.refuseAgents()
+	if m.h.opts.TakeoverRequired {
+		m.states[ctlTakeover] = ctlState{disabled: true, checked: true}
+		m.states[ctlTakeoverHint] = ctlState{setText: true, text: copybook.Text(copybook.SettingsTakeoverHint) + " " + copybook.Text(copybook.SettingsTakeoverRequired)}
+	}
 	var errs []error
 	for id, s := range m.states {
 		errs = append(errs, m.f.Set(int(id), cocoa.ControlState{
@@ -360,7 +364,7 @@ func (m *macSettings) request(i int) {
 }
 
 // readPermissions reads whether each permission is granted, off the main thread since macOS may
-// take its time, and has the checks run again when one arrived.
+// take its time, and has the checks run again when one changed.
 func (m *macSettings) readPermissions() {
 	if len(m.perms) == 0 {
 		return
@@ -377,14 +381,14 @@ func (m *macSettings) readPermissions() {
 			granted[i] = p.Granted()
 		}
 		m.h.later("show the permissions", func() {
-			arrived := false
+			changed := false // or read for the first time: the checks may be older
 			for i, g := range granted {
 				s := &m.state[i]
-				arrived = arrived || (s.known && !s.granted && g)
+				changed = changed || !s.known || s.granted != g
 				s.known, s.granted = true, g
 			}
 			m.checking = false
-			if arrived {
+			if changed {
 				m.ctl.Recheck()
 			}
 			if m.again {
