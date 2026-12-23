@@ -216,3 +216,30 @@ func TestFocusCancelled(t *testing.T) {
 		t.Fatalf("went on after the caller left: %v", got)
 	}
 }
+
+func TestLists(t *testing.T) {
+	f := background()
+	f.wins[0].bounds = winRect
+	fc := focusRig(t, f)
+	near, bubble := winRect, desktop.Rect{X: 1, Y: 2, W: 83, H: 45}
+	near.X += 0.5
+	pid := formWindow().PID
+	ws := []Window{{PID: pid, Bounds: bubble}, {PID: pid, Bounds: near}}
+	if got, err := fc.Lists(ctxBG, ws); err != nil || !slices.Equal(got, []bool{false, true}) {
+		t.Fatalf("%v %v", got, err)
+	}
+	if got, err := fc.Lists(ctxBG, nil); err != nil || got != nil {
+		t.Fatalf("%v %v", got, err)
+	}
+	ctx, cancel := context.WithCancel(ctxBG)
+	cancel()
+	if _, err := fc.Lists(ctx, ws); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	// While a window is being focused the answer is "busy", at once.
+	fc.gate <- struct{}{}
+	if _, err := fc.Lists(ctxBG, ws); !errors.Is(err, errBusy) {
+		t.Fatal(err)
+	}
+	<-fc.gate
+}

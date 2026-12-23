@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -111,6 +112,7 @@ func (d *desk) frontWindow(recs []windowRecord, front int) (windowRecord, bool) 
 // focuser is ax.Focuser.
 type focuser interface {
 	Focus(ctx context.Context, w ax.Window, confirm func() (bool, error)) error
+	Lists(ctx context.Context, ws []ax.Window) ([]bool, error)
 }
 
 // Windows lists and focuses the windows of other applications. IDs are "mac:<window number>". It is
@@ -143,6 +145,18 @@ func (w *Windows) look(ctx context.Context, hidden bool) (listing, error) {
 		seen[recs[i].id] = true
 	}
 	focused, hasFocus := w.d.frontWindow(recs, front)
+	if hasFocus {
+		var helpers int
+		if focused, helpers = w.behindHelpers(ctx, recs, focused); helpers > 0 {
+			recs = slices.DeleteFunc(recs, func(r windowRecord) bool {
+				if helpers > 0 && r.pid == focused.pid && r.id != focused.id && switchable(r, w.d.sys.app(r.pid), w.d.self) {
+					helpers--
+					return true
+				}
+				return false
+			})
+		}
+	}
 	if hidden {
 		all, err := w.d.sys.windowList(false)
 		if err != nil {
@@ -174,6 +188,41 @@ func (w *Windows) look(ctx context.Context, hidden bool) (listing, error) {
 		l.windows = append(l.windows, win)
 	}
 	return l, nil
+}
+
+// behindHelpers returns the window that front belongs to, and how many helpers lie before it. A
+// sheet or the spelling suggestion under a word is a window of its own to the window server, in
+// front of the one the user works in, and it has no title. Accessibility knows it is no window.
+// When that can't be told, front stays the answer.
+func (w *Windows) behindHelpers(ctx context.Context, recs []windowRecord, front windowRecord) (windowRecord, int) {
+	if strings.TrimSpace(front.title) != "" || !w.d.sys.allows(accessibility) {
+		return front, 0
+	}
+	var mine []windowRecord
+	var ask []ax.Window
+	a := w.d.sys.app(front.pid)
+	for _, r := range recs {
+		if r.pid == front.pid && switchable(r, a, w.d.self) {
+			mine = append(mine, r)
+			ask = append(ask, ax.Window{PID: r.pid, Title: r.title, Bounds: r.bounds})
+		}
+	}
+	if len(mine) < 2 {
+		return front, 0
+	}
+	listed, err := w.focus.Lists(ctx, ask)
+	if err != nil || len(listed) != len(mine) {
+		return front, 0
+	}
+	for i, r := range mine {
+		if listed[i] {
+			return r, i
+		}
+		if strings.TrimSpace(r.title) != "" {
+			break // a real window Accessibility doesn't list, such as a background tab
+		}
+	}
+	return front, 0
 }
 
 func appID(r windowRecord, a appInfo) string {
@@ -249,29 +298,39 @@ func (w *Windows) Focus(ctx context.Context, id string) error {
 }
 
 // inFront reports whether the window server shows the window in front of the others of its
-// application. A sheet or a dialog attached to it lies in front of it and inside it.
+// application. A sheet or a dialog attached to it lies in front of it and inside it, and a spelling
+// suggestion may stick out of it.
 func (w *Windows) inFront(id uint32, pid int) (bool, error) {
 	recs, err := w.d.sys.windowList(true)
 	if err != nil {
 		return false, err
 	}
-	var above []desktop.Rect
+	var above []windowRecord
 	for _, r := range recs {
 		if r.pid != pid || r.layer != 0 || r.alpha <= 0 || r.bounds.W < minWindowSide || r.bounds.H < minWindowSide {
 			continue
 		}
 		if r.id != id {
-			above = append(above, r.bounds)
+			above = append(above, r)
 			continue
 		}
 		for _, a := range above {
-			if a.X < r.bounds.X || a.Y < r.bounds.Y || a.X+a.W > r.bounds.X+r.bounds.W || a.Y+a.H > r.bounds.Y+r.bounds.H {
+			helper := a.title == "" && r.title != "" && overlap(a.bounds, r.bounds)
+			if !helper && !within(a.bounds, r.bounds) {
 				return false, nil
 			}
 		}
 		return true, nil
 	}
 	return false, nil
+}
+
+func within(a, b desktop.Rect) bool {
+	return a.X >= b.X && a.Y >= b.Y && a.X+a.W <= b.X+b.W && a.Y+a.H <= b.Y+b.H
+}
+
+func overlap(a, b desktop.Rect) bool {
+	return a.X < b.X+b.W && b.X < a.X+a.W && a.Y < b.Y+b.H && b.Y < a.Y+a.H
 }
 
 func formatWindowID(id uint32) string { return windowIDPrefix + strconv.FormatUint(uint64(id), 10) }
