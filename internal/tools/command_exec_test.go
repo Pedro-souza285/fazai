@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
 )
 
 // These tests start real processes: run them on a Boat VM, never on the laptop. Rules they keep:
