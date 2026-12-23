@@ -253,6 +253,9 @@ func actionCancelError(method string, delivered bool, cause error) error {
 	return fmt.Errorf("%w: %w", errUnknownAction, cause)
 }
 
+// Mutates reports whether a browser method changes something in the page or the browser.
+func Mutates(method string) bool { return browserMethods[method] }
+
 func jsonNumber(n uint64) string { return strconv.FormatUint(n, 10) }
 
 func sameToken(a, b string) bool {
@@ -309,8 +312,13 @@ func (b *Bridge) dropSessionLocked(sess *session, err error) {
 		completeCallLocked(call, callResult{err: err})
 	}
 	sess.queue = nil
-	if sess.active != nil {
-		completeCallLocked(sess.active, callResult{err: err})
+	if call := sess.active; call != nil {
+		// The extension may have carried out a delivered action before the connection went:
+		// "not connected" alone would invite the model to do it again another way.
+		if errors.Is(err, errDisconnected) {
+			err = actionCancelError(call.method, call.delivered, err)
+		}
+		completeCallLocked(call, callResult{err: err})
 		sess.active = nil
 	}
 	sess.cancels = nil

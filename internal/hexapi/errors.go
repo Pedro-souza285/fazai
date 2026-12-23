@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 var (
@@ -168,7 +169,11 @@ func sanitizeDetail(s string, secrets ...string) string {
 	s = redactTokens(s, secrets...)
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > maxErrorDetailLen {
-		s = s[:maxErrorDetailLen] + "…"
+		end := maxErrorDetailLen
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		s = s[:end] + "…"
 	}
 	return s
 }

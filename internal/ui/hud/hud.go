@@ -18,6 +18,7 @@ import (
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/capture"
 	"github.com/nathabonfim59/fazai/internal/ui/capture/pointergtk"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/dots"
@@ -105,9 +106,8 @@ type HUD struct {
 	resized  coreglib.SignalHandle // watched's geometry notify
 }
 
-// New builds the capsule, hidden, as a layer surface on the overlay layer at edge ("top"
-// or "bottom"), and registers it with the capture coordinator.
-func New(app *gtk.Application, coord *capture.Coordinator, model *hudmodel.Model, edge string) (*HUD, error) {
+// New builds the capsule, hidden, as a layer surface on the overlay layer at edge, and registers it with the capture coordinator.
+func New(app *gtk.Application, coord *capture.Coordinator, model *hudmodel.Model, edge core.HUDEdge) (*HUD, error) {
 	switch {
 	case app == nil:
 		return nil, ErrNilApplication
@@ -184,8 +184,8 @@ func (h *HUD) Refresh() {
 	}
 }
 
-// SetEdge moves the capsule to the "top" or "bottom" edge.
-func (h *HUD) SetEdge(edge string) {
+// SetEdge moves the capsule to edge.
+func (h *HUD) SetEdge(edge core.HUDEdge) {
 	if h.closed {
 		return
 	}

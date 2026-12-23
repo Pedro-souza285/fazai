@@ -32,6 +32,7 @@ Start with `fazai doctor`. It reads your settings and checks the selected agent 
 | OpenCode isn't logged in | Run `opencode auth login` and connect a provider. |
 | OpenCode only has credentials from the environment, not a saved login | Run `opencode auth login` and store the provider account in OpenCode. fazai never treats an environment key as an OpenCode login. |
 | OpenCode only has an unsupported credential, not a saved login | Run `opencode auth login` and choose an OAuth account or a key stored in OpenCode. Credentials that only point to an external secret store aren't supported. |
+| OpenCode's login has expired or soon will | Use OpenCode once so it renews the login, or run `opencode auth login` again. fazai's private copy can't renew it. |
 | OpenCode didn't answer in time | Run `opencode auth list` in a terminal to see what it's waiting for. |
 
 **A CLI works in your terminal but the service says it isn't installed.** A systemd user service doesn't read your shell's startup files, so its `PATH` is usually just `/usr/local/bin:/usr/bin`. fazai also looks in the usual per-user install folders: `~/.local/bin`, `~/.claude/local`, `~/.opencode/bin`, `~/.bun/bin`, `~/.npm-global/bin`, `~/.volta/bin` and mise's shims. If yours is somewhere else, give the service your `PATH` with `systemctl --user edit fazai`:

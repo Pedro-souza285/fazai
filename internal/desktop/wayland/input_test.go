@@ -698,3 +698,37 @@ func TestReleaseAllReleasesAButtonHeldByALostSession(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseAllCoversTheLayoutWidePointer(t *testing.T) {
+	fc := startFakeCompositor(t, 1)
+	e := newTestExecutor()
+	if err := e.Move(context.Background(), desktop.Point{X: 2000, Y: 400}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ReleaseAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ups := filterEvents(fc.Events(), "button"); len(ups) != 3 {
+		t.Fatalf("button events %v, want left, right and middle released", ups)
+	}
+}
+
+func TestUnknownButtonIsRefused(t *testing.T) {
+	if err := newTestExecutor().Click(context.Background(), desktop.Point{}, desktop.Button(9), 1); err == nil {
+		t.Fatal("an unknown button was clicked")
+	}
+}
+
+func TestCheckTextMatchesWhatTypeAccepts(t *testing.T) {
+	e := newTestExecutor()
+	for text, ok := range map[string]bool{
+		"héllo €\r\n\t😀": true, "no\u00a0break\u3000wide": true, "bell\a": false, "zero\u200bwidth": false,
+	} {
+		if err := e.CheckText(text); (err == nil) != ok {
+			t.Errorf("CheckText(%q) = %v, want ok %v", text, err, ok)
+		}
+		if _, err := buildKeymaps(text); (err == nil) != ok {
+			t.Errorf("buildKeymaps(%q) = %v, want ok %v", text, err, ok)
+		}
+	}
+}

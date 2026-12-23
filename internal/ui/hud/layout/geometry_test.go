@@ -4,12 +4,13 @@ import (
 	"math"
 	"testing"
 
+	"github.com/nathabonfim59/fazai/internal/core"
 	"github.com/nathabonfim59/fazai/internal/ui/hud/layout"
 	"github.com/nathabonfim59/fazai/internal/ui/style"
 )
 
 func TestParseEdge(t *testing.T) {
-	for in, want := range map[string]layout.Edge{"top": layout.EdgeTop, "bottom": layout.EdgeBottom, "": layout.EdgeTop, "left": layout.EdgeTop} {
+	for in, want := range map[core.HUDEdge]layout.Edge{"top": layout.EdgeTop, "bottom": layout.EdgeBottom, "": layout.EdgeTop, "left": layout.EdgeTop} {
 		if got := layout.ParseEdge(in); got != want {
 			t.Errorf("ParseEdge(%q) = %d, want %d", in, got, want)
 		}

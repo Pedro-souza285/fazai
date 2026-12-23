@@ -211,11 +211,6 @@ func TestExecRunnerStartError(t *testing.T) {
 	if _, err := (execRunner{}).Run(boundedCtx(t), Cmd{}); err == nil {
 		t.Fatal("want an error for an empty argv")
 	}
-	bad := realCmd(t.TempDir(), "true")
-	bad.Detached, bad.ReapGroup = true, true
-	if _, err := (execRunner{}).Run(boundedCtx(t), bad); err == nil {
-		t.Fatal("want an error for Detached with ReapGroup")
-	}
 }
 
 func TestLookPathUsesTheGivenEnvironment(t *testing.T) {
@@ -333,7 +328,7 @@ func TestExecRunnerReapGroupKillsBackgroundJobs(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	trackProc(t, pidFile)
 	c := sh(dir, idleJob+"trap - EXIT\n")
-	c.ReapGroup = true
+	c.Lifetime = ReapGroup
 	start := time.Now()
 	res, err := execRunner{}.Run(boundedCtx(t), c)
 	if err != nil {
@@ -366,6 +361,24 @@ func TestExecRunnerWithoutReapKeepsJobsAndFlagsIncompleteOutput(t *testing.T) {
 	}
 }
 
+// A failing command can lose output to a leftover job just as well.
+func TestExecRunnerFlagsIncompleteOutputOnFailureToo(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	trackProc(t, pidFile)
+	res, err := execRunner{}.Run(boundedCtx(t), sh(dir, idleJob+"trap - EXIT\nexit 3\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode != 3 || !res.OutputIncomplete {
+		t.Fatalf("result %+v, want exit 3 with incomplete output", res)
+	}
+	res, err = execRunner{}.Run(boundedCtx(t), sh(dir, "echo out; exit 3\n"))
+	if err != nil || res.ExitCode != 3 || res.OutputIncomplete {
+		t.Fatalf("result %+v err %v, want a plain exit 3", res, err)
+	}
+}
+
 func TestExecRunnerDetachedLeavesSurvivorAlone(t *testing.T) {
 	// A detached helper (gtk-launch, xdg-open, wl-copy) may leave a long-lived child: nothing is
 	// killed on its exit and it holds no pipe of ours.
@@ -373,7 +386,7 @@ func TestExecRunnerDetachedLeavesSurvivorAlone(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	trackProc(t, pidFile)
 	c := sh(dir, idleJob+"trap - EXIT\n")
-	c.Detached = true
+	c.Lifetime = Detached
 	start := time.Now()
 	res, err := execRunner{}.Run(boundedCtx(t), c)
 	if err != nil {

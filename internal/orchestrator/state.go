@@ -92,10 +92,6 @@ func copyApproval(a *core.Approval) *core.Approval {
 		return nil
 	}
 	out := *a
-	if a.Allowed != nil {
-		v := *a.Allowed
-		out.Allowed = &v
-	}
 	return &out
 }
 

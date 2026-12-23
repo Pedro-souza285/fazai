@@ -186,18 +186,16 @@ func Validate(s core.Settings) error {
 	default:
 		return fmt.Errorf("config: approvals %q is not one of consequential, everything, nothing, yolo", string(s.Approvals))
 	}
-	switch s.Effort {
-	case "", "low", "medium", "high", "xhigh", "max":
-	default:
-		return fmt.Errorf("config: effort %q is not one of low, medium, high, xhigh, max", s.Effort)
+	if !s.Effort.Valid() {
+		return fmt.Errorf("config: effort %q is not one of low, medium, high, xhigh, max", string(s.Effort))
 	}
 	if s.ContinueWithin < 0 {
 		return fmt.Errorf("config: continue_within %v is negative", s.ContinueWithin)
 	}
 	switch s.HUDEdge {
-	case "top", "bottom":
+	case core.HUDTop, core.HUDBottom:
 	default:
-		return fmt.Errorf("config: hud_edge %q is not top or bottom", s.HUDEdge)
+		return fmt.Errorf("config: hud_edge %q is not top or bottom", string(s.HUDEdge))
 	}
 	if err := checkNoJunk("model", s.Model, true); err != nil {
 		return err

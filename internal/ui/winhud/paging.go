@@ -124,7 +124,7 @@ func pageTarget(f *Frame, a Action) (Target, bool) {
 
 // answerable reports whether the controller's pending question still takes an answer at now.
 func answerable(p *core.Approval, id string, now time.Time) bool {
-	return p != nil && p.ID == id && p.Allowed == nil && !p.Expired && (p.Expires.IsZero() || now.Before(p.Expires))
+	return p != nil && p.ID == id && p.Outcome == core.ApprovalPending && (p.Expires.IsZero() || now.Before(p.Expires))
 }
 
 // samePayload reports whether the question on screen, the model's (which may have applied an

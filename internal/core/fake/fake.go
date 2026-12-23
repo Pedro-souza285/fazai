@@ -226,21 +226,26 @@ func (c *Controller) approve(s *core.Step) bool {
 	c.mu.Unlock()
 	c.setState(core.StateWaiting, "")
 	c.publish(core.Event{Kind: core.EvApprovalRequested, Approval: a})
-	var allow bool
+	outcome := core.ApprovalDenied
 	select {
-	case allow = <-answers:
+	case allow := <-answers:
+		if allow {
+			outcome = core.ApprovalAllowed
+		}
 	case <-c.cancelCh():
 		return false
 	case <-time.After(60 * time.Second):
+		outcome = core.ApprovalExpired
 	}
 	c.mu.Lock()
 	c.pending = nil
 	c.mu.Unlock()
 	res := *a
-	res.Allowed = &allow
+	res.Outcome = outcome
 	c.publish(core.Event{Kind: core.EvApprovalResolved, Approval: &res})
-	if !allow {
-		s.Status, s.End = core.StepDenied, time.Now()
+	if outcome != core.ApprovalAllowed {
+		s.Status, s.Start = core.StepDenied, time.Now()
+		s.End = s.Start
 		c.publish(core.Event{Kind: core.EvStepFinished, Step: s})
 		c.publish(core.Event{Kind: core.EvAssistantMessage, Text: "Okay, I didn't star it."})
 		c.setState(core.StateDone, "")
